@@ -76,6 +76,22 @@ it("releases keys on refusal and cancels coalesced callers during admission with
   connection.close();
 });
 
+it("checks the native text limit on the joined literal before submitting any part of it", async () => {
+  const { agent, native, connection } = await opened();
+  try {
+    const part = { type: "text" as const, text: "🙂".repeat(125_000) };
+    await expect(agent.request("session/prompt", { sessionId, prompt: [part, part] })).rejects.toMatchObject({
+      code: -32602,
+    });
+    expect(native.calls.some((c) => c.type === "submit_prompt")).toBe(false);
+    await expect(agent.request("session/prompt", text("a".repeat(500_000)))).resolves.toMatchObject({
+      messageId: "entry-0",
+    });
+  } finally {
+    connection.close();
+  }
+});
+
 it("rejects invalid keys and unsupported blocks atomically, sends resource links literally", async () => {
   const { native, agent, connection } = await opened();
   for (const params of [
@@ -148,6 +164,52 @@ it("returns a retained key while another run is active without queuing a second 
   expect(native.calls.filter((c) => c.type === "submit_prompt")).toHaveLength(1);
   native.finish();
   connection.close();
+});
+
+it.each(["delayed", "ended", "coalesced"])(
+  "does not abort a native run after handing off a single cancelled request: %s",
+  async (scenario) => {
+    const { native, agent, updates, connection } = await opened();
+    const hold = Promise.withResolvers<void>();
+    try {
+      native.beforeReceipt = hold.promise;
+      const controller = new AbortController();
+      const params = text("direct", scenario === "coalesced" ? "one" : undefined);
+      const first = agent.request("session/prompt", params, { cancellationSignal: controller.signal });
+      const second = scenario === "coalesced" ? agent.request("session/prompt", params) : first;
+      await vi.waitFor(() => expect(native.running).toBe(true));
+      if (scenario === "ended") native.finish();
+      controller.abort();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      hold.resolve();
+      const ids = await Promise.all([first, second]);
+      expect(ids).toEqual([{ messageId: "entry-0" }, { messageId: "entry-0" }]);
+      expect(native.aborted).toBe(false);
+      expect(native.calls.filter((c) => c.type === "submit_prompt")).toHaveLength(1);
+      if (scenario !== "ended") native.finish();
+      await vi.waitFor(() => expect(updates.at(-1)).toMatchObject({ stopReason: "end_turn" }));
+    } finally {
+      hold.resolve();
+      connection.close();
+    }
+  },
+);
+it("still withdraws a queued individual request without aborting the current run", async () => {
+  const { native, agent, connection } = await opened();
+  try {
+    await agent.request("session/prompt", text("running"));
+    const ctl = new AbortController();
+    const pending = agent.request("session/prompt", text("held"), { cancellationSignal: ctl.signal });
+    const rejected = expect(pending).rejects.toMatchObject({ code: -32800 });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    ctl.abort();
+    await rejected;
+    expect(native.aborted).toBe(false);
+    expect(native.running).toBe(true);
+    native.finish();
+  } finally {
+    connection.close();
+  }
 });
 
 it.each([false, true])(

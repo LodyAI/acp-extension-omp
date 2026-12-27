@@ -1,8 +1,8 @@
 diff --git a/docs/rpc.md b/docs/rpc.md
-index 0ceebc31ad1a7d0f6c2c24f32fe89208654fbb82..77bae533e466fc98e8013e749d59e8958bf1f46a 100644
+index 0ceebc31ad1a7d0f6c2c24f32fe89208654fbb82..48994a03648fc406d029fb6adf1aa4c12e65010e 100644
 --- a/docs/rpc.md
 +++ b/docs/rpc.md
-@@ -129,6 +129,60 @@ Important edge behavior from runtime:
+@@ -129,6 +129,114 @@ Important edge behavior from runtime:
  
  `RpcCommand` is defined in `packages/coding-agent/src/modes/rpc/rpc-types.ts`:
  
@@ -13,7 +13,7 @@ index 0ceebc31ad1a7d0f6c2c24f32fe89208654fbb82..77bae533e466fc98e8013e749d59e895
 +original event stream and prompt admission rules.
 +
 +1. Check `supportsSessionCatalog`, `supportsSessionBinding` and `supportsPromptReceipts`.
-+   Use `list_sessions` to get `{cwd,sessions:[{sessionFile,sessionId,cwd}]}` for
++   Use `list_sessions` to get `{cwd,sessions:[{sessionFile,sessionId,cwd,title?}]}` for
 +   persisted roots in the worker's workspace. Keep the exact file spelling.
 +2. Use `new_session` followed by `get_state`, or `switch_session` with
 +   `sessionPath` and the catalog's `workspaceSessionId`. The latter checks the
@@ -26,8 +26,9 @@ index 0ceebc31ad1a7d0f6c2c24f32fe89208654fbb82..77bae533e466fc98e8013e749d59e895
 +   invalidates outstanding choices.
 +4. While bound, `session_event` carries the three identifiers and an `event`.
 +   Covered events are `agent_start`, `agent_end`, `answer_delta`, `message_end`,
-+   `prompt_result`, `session_settled`, tool execution start/end and extension UI
-+   requests. `answer_delta` carries only the public text delta and the assistant
++   `prompt_result`, `session_settled`, tool execution start/update/end, `todo_updated`,
++   `goal_updated`, verified `workspace_child` events and extension UI requests.
++   `answer_delta` carries only the public text delta and the assistant
 +   `messageId`. Its retained message entry carries the same `streamMessageId`.
 +   The envelope on `agent_end` and `prompt_result` carries the current `leafId`
 +   (null for an empty branch). Bound a delayed transcript drain to that ancestor.
@@ -35,16 +36,32 @@ index 0ceebc31ad1a7d0f6c2c24f32fe89208654fbb82..77bae533e466fc98e8013e749d59e895
 +   Match its retained stream ID before attributing it to the earlier run.
 +   Treat `binding_lost` as a hard failure. Do not attribute unbound events to a
 +   different activation. Where supplied, `jobs` on a run boundary lists the
-+   owner's visible bash/eval jobs with job ID, tool call ID, name and status.
-+   Omission means that the inventory could not be verified.
++   owner's visible bash/eval/task jobs with job ID, tool call ID, name and status.
++   Omission means that the inventory could not be verified. A bash job with a
++   confirmed process carries `process: true`. Its `exitStatus` follows actual
++   completion and includes the exit code when known. A cancellation request
++   alone cannot establish process exit.
 +5. `read_session {sessionFile}` drains pending message persistence and returns
 +   the file, native ID, cwd, entries, leaf ID, foreground `running`, aggregate
 +   `settled`, and optional jobs. Select history by following parent links from
 +   the leaf. Use the live assistant's `message.completedAt` for completion time.
++   With `supportsHistoryPages`, request `paged: true` to freeze the selected
++   branch. The first request may specify an `afterId` (exclusive, with a full
++   branch returned if this boundary is missing), or an inserted user
++   `messageId` for a single-entry echo. Keep the file and `paged: true`, send
++   `page.next` as `cursor` until absent, and require matching snapshot, state,
++   total and parent chain from `page.baseId` through the advertised leaf.
++   Offsets count entries. A fresh read supersedes the previous paged read.
++   Pages target 8 MiB with one large entry allowed below 63 MiB.
 +6. `submit_prompt` takes a nonempty request ID, `sessionFile`, `message`, optional
-+   images, optional text/resource-link `content` and optional `idempotencyKey`.
++   images, optional `content` and optional `idempotencyKey`. With `supportsPromptImages`,
++   each image occupies a single `{type:"image"}` slot among text and resource links.
++   The image bytes come from `images` in slot order. Replay pairs slots with
++   the actual inserted images after any hook or conversion. The bound worker
++   suppresses automatic vision-model descriptions for text models until close.
 +   It accepts idle literal input, skipping builtins, templates and file mention
-+   expansion. Input hooks still run. Only block boundaries that reproduce the
++   expansion. Input hooks still run. Text exceeding the persistence ceiling of
++   500,000 UTF-16 units after hooks is refused before insertion. Only block boundaries that reproduce the
 +   resulting text survive. Hosts hold busy submissions in arrival order.
 +   Success carries `{sessionFile,messageId,reused}` after the user entry flush.
 +   Fresh insertions have a separate `prompt_result` with the RPC request ID.
@@ -59,6 +76,43 @@ index 0ceebc31ad1a7d0f6c2c24f32fe89208654fbb82..77bae533e466fc98e8013e749d59e895
 +   worker, send `close_session {sessionFile}` after draining the foreground.
 +   A successful close releases owned jobs and the writer, retains the file and
 +   leaves an unpersisted successor. Bind a fresh ID on the next activation.
++
++### Optional bound operations
++
++- With `supportsWorkspaceControls`, `workspace_options` returns a filtered
++  provider/id directory and current model. Supply both `sessionFile` and
++  `sessionId` for a stored root. With neither, it previews a new session.
++  It never claims a writer or opens a transcript. After `set_model`, check
++  the actual selection again. `rename_session` takes the exact root pair plus
++  `title`, uses the writer lease for inactive files and confirms the stored title.
++- Set `OMP_RPC_BOUND_ASK=1` to reserve the ask tool for the RPC worker. Check
++  `supportsBoundForms` and opt in per binding with `bind_session.choiceForms`.
++  Check the returned boolean. An omitted flag keeps ask disabled on a bound
++  session. A bound ask with one representable select supplies the originating
++  `toolCallId` and a plain `choice` projection (field, question and labelled
++  values). The question includes surrounding text, up to 2,048 UTF-16 units.
++  Nested forms and incomplete projections are declined. Treat approvals
++  with a parent call ID as nested even if a root has the same call ID.
++  Return `data` keyed by that field or cancel the request. Bound
++  timeouts cancel without applying defaults. Approval remains a separate select.
++- With `supportsWorkspaceChildren`, subscribe to `progress` after binding.
++  The native registry checks the spawner and child file before exposing a
++  direct task. Each accepted start gets a binding-local monotonically
++  increasing `run`. The terminal event echoes it, including for later
++  wakes of the same child under the same parent call. The `rpc_child_state`
++  entries retain associations. Active
++  `read_session.children` reports observed running children only. Missing
++  children do not prove completion. `cancel_subagent` is a hard termination.
++  In a mixed batch the result's `isError` describes inline work. The
++  `details.async` aggregate describes the detached subset. A later wake
++  carries a distinct job ID and `wakeOf` names its original registered job.
++  The original batch membership stays fixed, including while a sibling runs.
++- With `supportsGoalPrompts`, the raw `submit_prompt` command accepts
++  `goalControl: {action:"set",objective}` on an empty goal or
++  `{action:"resume"}` on a paused goal. The same keyed submission owns the
++  resulting turn. Input hooks that rewrite the objective or add attachments
++  cause refusal before the goal changes. Keep automatic RPC goal continuation off. Use `goal`
++  with `get`, `pause`, or `drop` for status operations on a bound root.
 +
  ### Prompting
  
@@ -281,25 +335,35 @@ index 3756c97345fd1b2a8a49d72388798b1c0870fdbb..06fd0774d3b12ea8e14bf935c3f4529a
  
  	it("reads Vertex/Gemini cachedContentTokenCount as a fallback", () => {
 diff --git a/packages/coding-agent/CHANGELOG.md b/packages/coding-agent/CHANGELOG.md
-index cd7ad04f68c95e03ea2c056567e7090565a86756..7573357574fd3c7629cab80050fd611b75c85f94 100644
+index cd7ad04f68c95e03ea2c056567e7090565a86756..30cba4fdec2411a54f62fc2104053c6332b41889 100644
 --- a/packages/coding-agent/CHANGELOG.md
 +++ b/packages/coding-agent/CHANGELOG.md
-@@ -2,6 +2,10 @@
+@@ -2,6 +2,11 @@
  
  ## [Unreleased]
  
 +### Added
 +
 +- RPC hosts can bind a workspace session, submit literal prompts with durable insertion receipts, and recover a retained message ID after reconnecting.
++- Bound RPC sessions support read-only model discovery, verified titles, image slots, typed choices, owned task snapshots and prompt-scoped goal changes.
 +
  ## [19.8.14] - 2026-12-24
  
  ### Added
 diff --git a/packages/coding-agent/src/main.ts b/packages/coding-agent/src/main.ts
-index eaa3e398f5f6dc0d625955ef4bc9c6c84d1de5fa..84ce03405607a90c46bc0d2b3a46c54a071e6891 100644
+index eaa3e398f5f6dc0d625955ef4bc9c6c84d1de5fa..20fe8778011e9687de6493c4b944cbd5d7888368 100644
 --- a/packages/coding-agent/src/main.ts
 +++ b/packages/coding-agent/src/main.ts
-@@ -2696,6 +2696,7 @@ export async function runRootCommand(
+@@ -2237,6 +2237,8 @@ export async function runRootCommand(
+ 				authStorage,
+ 				modelRegistry,
+ 				hasUI: isInteractive || mode === "rpc-ui",
++				// Only a host opting into bound, typed form requests needs the ask schema at startup.
++				advertiseHeadlessAsk: mode === "rpc" && !parsedArgs.noUi && Bun.env.OMP_RPC_BOUND_ASK === "1",
+ 				allowSessionModelFallback: isInteractive,
+ 				settingsApproval: isInteractive,
+ 				tuiTranscript: isInteractive,
+@@ -2696,6 +2698,7 @@ export async function runRootCommand(
  			logger.endTiming();
  			await runRpcMode(session, {
  				setToolUIContext: mode === "rpc-ui" ? setToolUIContext : undefined,
@@ -307,19 +371,223 @@ index eaa3e398f5f6dc0d625955ef4bc9c6c84d1de5fa..84ce03405607a90c46bc0d2b3a46c54a
  				headless: parsedArgs.noUi === true,
  				subagentEventBus,
  				mcpManager,
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-children.ts b/packages/coding-agent/src/modes/rpc/rpc-children.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..39beb41a34c903769cd2ba20910c2d53d541328a
+--- /dev/null
++++ b/packages/coding-agent/src/modes/rpc/rpc-children.ts
+@@ -0,0 +1,77 @@
++import { isAbsolute } from "node:path";
++import { AgentRegistry } from "../../registry/agent-registry";
++import type { AgentSession } from "../../session/agent-session";
++import type { SubagentLifecyclePayload } from "../../task";
++import type { RpcSubagentSnapshot } from "./rpc-types";
++
++export interface WorkspaceChild {
++	ownerSessionId: string;
++	/** Monotonic within the binding. A kept-alive agent can run repeatedly on one file. */
++	run: number;
++	sessionFile: string;
++	id: string;
++	agent: string;
++	parentToolCallId: string;
++	detached: boolean;
++	status: SubagentLifecyclePayload["status"];
++}
++
++/** Observability is shared with grandchildren. Attribute only a root task and
++ * the exact live spawner generation. Never interpret a progress label as an id. */
++export class WorkspaceChildren {
++	#sequence = 0;
++	readonly #calls = new Set<string>();
++	readonly #live = new Map<string, WorkspaceChild>();
++	constructor(private readonly root: AgentSession) {}
++	started(id: string) {
++		this.#calls.add(id);
++	}
++	observe(payload: SubagentLifecyclePayload): WorkspaceChild | undefined {
++		const { sessionFile, parentToolCallId, id, status, agent } = payload;
++		if (
++			!sessionFile ||
++			!isAbsolute(sessionFile) ||
++			sessionFile === this.root.sessionFile ||
++			!parentToolCallId ||
++			!this.#calls.has(parentToolCallId)
++		)
++			return;
++		const known = this.#live.get(sessionFile);
++		if (status === "started") {
++			if (known) return;
++			const ref = AgentRegistry.global().get(id);
++			if (
++				!ref ||
++				ref.kind !== "sub" ||
++				ref.parentSessionKey !== this.root.instanceKey ||
++				ref.sessionFile !== sessionFile
++			)
++				return;
++		} else if (!known || known.id !== id || known.parentToolCallId !== parentToolCallId) return;
++		const child: WorkspaceChild = {
++			ownerSessionId: this.root.sessionId,
++			run: known?.run ?? ++this.#sequence,
++			sessionFile,
++			id,
++			agent,
++			parentToolCallId,
++			status,
++			detached: known?.detached ?? payload.detached === true,
++		};
++		if (status === "started") this.#live.set(sessionFile, child);
++		else this.#live.delete(sessionFile);
++		this.root.sessionManager.appendCustomEntry("rpc_child_state", child);
++		return child;
++	}
++	snapshot(rows: RpcSubagentSnapshot[]) {
++		return [...this.#live.values()].filter(child =>
++			rows.some(
++				row =>
++					row.id === child.id &&
++					row.sessionFile === child.sessionFile &&
++					row.parentToolCallId === child.parentToolCallId &&
++					(row.status === "running" || row.status === "pending"),
++			),
++		);
++	}
++}
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-history-pages.ts b/packages/coding-agent/src/modes/rpc/rpc-history-pages.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..6e9a1a2bd0dfc61d3646bee8c67bedf5da361280
+--- /dev/null
++++ b/packages/coding-agent/src/modes/rpc/rpc-history-pages.ts
+@@ -0,0 +1,89 @@
++import { Snowflake } from "@oh-my-pi/pi-utils";
++import type { SessionEntry } from "../../session/session-entries";
++import type { SessionManager } from "../../session/session-manager";
++import type { WorkspaceChild } from "./rpc-children";
++import type { WorkspaceJob } from "./rpc-submissions";
++import { MAX_RPC_REASSEMBLED_BYTES } from "./rpc-frame";
++
++export interface HistoryPage {
++	snapshot: string;
++	offset: number;
++	total: number;
++	baseId: string | null;
++	next?: string;
++}
++interface Header {
++	sessionFile: string;
++	sessionId: string;
++	cwd: string;
++	running: boolean;
++	settled: boolean;
++	jobs?: WorkspaceJob[];
++	children?: WorkspaceChild[];
++}
++type Page = Header & { leafId: string | null; entries: SessionEntry[]; page: HistoryPage };
++type Cursor = {
++	header: Header;
++	leafId: string | null;
++	baseId: string | null;
++	snapshot: string;
++	records: string[];
++	offset: number;
++	next: string;
++};
++
++const TARGET = 8 * 1024 * 1024;
++/** One reader per binding. Freeze the selected branch and state in one synchronous
++ * cut. Completing, superseding, or losing the binding drops the native cursor. */
++export class RpcHistoryPages {
++	#active?: Cursor;
++	open(manager: SessionManager, header: Header, selection: { afterId?: string; messageId?: string }): Page {
++		this.#active = undefined;
++		let entries: SessionEntry[];
++		let baseId: string | null = null;
++		let leafId = manager.getLeafId();
++		if (selection.messageId !== undefined) {
++			const item = manager.getEntry(selection.messageId);
++			if (selection.afterId !== undefined || item?.type !== "message" || item.message.role !== "user")
++				throw new Error("Missing submission");
++			entries = [item];
++			leafId = item.id;
++			baseId = item.parentId;
++		} else {
++			const branch = manager.getBranch();
++			const start = selection.afterId === undefined ? -1 : branch.findIndex(entry => entry.id === selection.afterId);
++			// Compaction can remove the previous boundary. Send a fresh branch instead of a partial suffix.
++			if (start >= 0) baseId = branch[start]!.id;
++			entries = branch.slice(start + 1);
++		}
++		const records = entries.map(entry => JSON.stringify(entry));
++		return this.#page({ header, leafId, baseId, records, offset: 0, next: "", snapshot: Snowflake.next() });
++	}
++	take(token: string): Page {
++		const cursor = this.#active;
++		if (!cursor || token !== cursor.next) throw new Error("Invalid history cursor");
++		this.#active = undefined;
++		return this.#page(cursor);
++	}
++	#page(cursor: Cursor): Page {
++		const { header, leafId, baseId, records, snapshot, offset } = cursor;
++		const entries: SessionEntry[] = [];
++		let bytes = 0;
++		while (cursor.offset < records.length) {
++			const encoded = records[cursor.offset]!;
++			const size = Buffer.byteLength(encoded) + 1;
++			if (size > MAX_RPC_REASSEMBLED_BYTES - 1024 * 1024)
++				throw new Error("Single history entry exceeds transport limit");
++			if (entries.length && bytes + size > TARGET) break;
++			bytes += size;
++			entries.push(JSON.parse(encoded));
++			records[cursor.offset++] = "";
++		}
++		const next = cursor.offset < records.length ? Snowflake.next() : undefined;
++		if (next) {
++			cursor.next = next;
++			this.#active = cursor;
++		}
++		return { ...header, leafId, entries, page: { snapshot, offset, total: records.length, baseId, next } };
++	}
++}
 diff --git a/packages/coding-agent/src/modes/rpc/rpc-mode.ts b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
-index 572ad2e35f5db0140ab084cfe5ddc5ea5c06f412..7da2b1ed1fc203207a712064f3caeb5387adc36c 100644
+index 572ad2e35f5db0140ab084cfe5ddc5ea5c06f412..e0232213e0d24447bf76c631fd5602aa48dcf3e5 100644
 --- a/packages/coding-agent/src/modes/rpc/rpc-mode.ts
 +++ b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
-@@ -119,6 +119,7 @@ import {
+@@ -45,12 +45,14 @@ import {
+ import {
+ 	choiceValue,
+ 	defaultFormData,
++	fieldContexts,
++	fieldQuestions,
+ 	type HtmlFormData,
+ 	type HtmlFormValue,
+ 	isArrayChoice,
+ 	textValue,
+ } from "../../tools/html-form/data";
+-import { type ChoiceField, type HtmlForm, parseHtmlForm, type TextField } from "../../tools/html-form/parse";
++import { type ChoiceField, type HtmlForm, parseHtmlForm, spansText, type TextField } from "../../tools/html-form/parse";
+ import { sendOperatorMessage } from "../../registry/agent-chat";
+ import { AgentLifecycleManager } from "../../registry/agent-lifecycle";
+ import {
+@@ -119,6 +121,17 @@ import {
  	watchAndReportPromptResult,
  } from "./rpc-prompt-results";
  import { RpcSessionEventForwarder } from "./rpc-session-events";
-+import { listRoots, lookupSubmission, SubmissionError, submitPrompt, workspaceJobs } from "./rpc-submissions";
++import {
++	listRoots,
++	lookupSubmission,
++	SubmissionError,
++	submitPrompt,
++	workspaceJobs,
++	supportsGoalPrompts,
++} from "./rpc-submissions";
++import { bindImagePolicy, workspaceOptions, renameWorkspaceSession } from "./rpc-workspace";
++import { WorkspaceChildren } from "./rpc-children";
++import { RpcHistoryPages } from "./rpc-history-pages";
  import { RpcSessionSettleWatcher, watchedScheduledTurnProbe } from "./rpc-session-settle";
  import {
  	RpcSubagentRegistry,
-@@ -273,7 +274,7 @@ type RpcOutput = (
+@@ -273,7 +286,7 @@ type RpcOutput = (
  
  /** A session-changing command, with `switch_session` resolved to the file it opens. */
  export type RpcSessionChangeCommand =
@@ -328,7 +596,7 @@ index 572ad2e35f5db0140ab084cfe5ddc5ea5c06f412..7da2b1ed1fc203207a712064f3caeb53
  	| (Extract<RpcCommand, { type: "switch_session" }> & { sessionPath: string });
  
  export type RpcQueueModeCommand = Extract<
-@@ -282,6 +283,7 @@ export type RpcQueueModeCommand = Extract<
+@@ -282,6 +295,7 @@ export type RpcQueueModeCommand = Extract<
  >;
  
  export type RpcSessionChangeResult =
@@ -336,7 +604,7 @@ index 572ad2e35f5db0140ab084cfe5ddc5ea5c06f412..7da2b1ed1fc203207a712064f3caeb53
  	| { type: "new_session"; data: { cancelled: boolean } }
  	| { type: "switch_session"; data: { cancelled: boolean } }
  	| { type: "branch"; data: { text: string; cancelled: boolean } }
-@@ -554,6 +556,7 @@ export function dispatchRpcInputFrame(parsed: unknown, deps: RpcInputFrameDeps):
+@@ -554,6 +568,7 @@ export function dispatchRpcInputFrame(parsed: unknown, deps: RpcInputFrameDeps):
  	// via `command.id`.
  	if (
  		BACKGROUND_COMMANDS.has(command.type) ||
@@ -344,7 +612,7 @@ index 572ad2e35f5db0140ab084cfe5ddc5ea5c06f412..7da2b1ed1fc203207a712064f3caeb53
  		command.type === "prompt" ||
  		command.type === "steer" ||
  		command.type === "resume" ||
-@@ -580,7 +583,20 @@ export function dispatchRpcInputFrame(parsed: unknown, deps: RpcInputFrameDeps):
+@@ -580,7 +595,24 @@ export function dispatchRpcInputFrame(parsed: unknown, deps: RpcInputFrameDeps):
  	})();
  }
  
@@ -356,6 +624,10 @@ index 572ad2e35f5db0140ab084cfe5ddc5ea5c06f412..7da2b1ed1fc203207a712064f3caeb53
 +	"prompt_result",
 +	"session_settled",
 +	"tool_execution_start",
++	"tool_execution_update",
++	"todo_updated",
++	"workspace_child",
++	"goal_updated",
 +	"tool_execution_end",
 +	"extension_ui_request",
 +]);
@@ -365,7 +637,7 @@ index 572ad2e35f5db0140ab084cfe5ddc5ea5c06f412..7da2b1ed1fc203207a712064f3caeb53
  	prompt: true,
  	steer: true,
  	follow_up: true,
-@@ -590,6 +606,7 @@ const USER_INPUT_TYPES: Record<string, true> = {
+@@ -590,6 +622,7 @@ const USER_INPUT_TYPES: Record<string, true> = {
  };
  
  const SESSION_CHANGE_TYPES: Record<string, true> = {
@@ -373,7 +645,7 @@ index 572ad2e35f5db0140ab084cfe5ddc5ea5c06f412..7da2b1ed1fc203207a712064f3caeb53
  	clear_context: true,
  	new_session: true,
  	switch_session: true,
-@@ -990,6 +1007,12 @@ export async function handleRpcSessionChange(
+@@ -990,6 +1023,12 @@ export async function handleRpcSessionChange(
  	requestedModel?: Model,
  ): Promise<RpcSessionChangeResult> {
  	switch (command.type) {
@@ -386,7 +658,7 @@ index 572ad2e35f5db0140ab084cfe5ddc5ea5c06f412..7da2b1ed1fc203207a712064f3caeb53
  		case "new_session": {
  			const options = { parentSession: command.parentSession || undefined, sessionId: command.sessionId };
  			const cancelled = !(await session.newSession(options));
-@@ -998,7 +1021,12 @@ export async function handleRpcSessionChange(
+@@ -998,7 +1037,12 @@ export async function handleRpcSessionChange(
  		}
  
  		case "switch_session": {
@@ -400,7 +672,86 @@ index 572ad2e35f5db0140ab084cfe5ddc5ea5c06f412..7da2b1ed1fc203207a712064f3caeb53
  			const cancelled = !(await session.switchSession(command.sessionPath, options));
  			if (!cancelled) subagentRegistry?.clear();
  			return { type: "switch_session", data: { cancelled } };
-@@ -1743,6 +1771,8 @@ export function registerRpcPersistenceSurface(
+@@ -1528,8 +1572,40 @@ function parseFormDialogResponse(
+ 	return { data };
+ }
+ 
++/** Use the native parser; a choice projection cannot discard additional or hidden controls. */
++function boundQuestion(form: HtmlForm, toolCallId?: string) {
++	const [field] = form.fields;
++	if (
++		!toolCallId ||
++		form.hidden.length ||
++		form.cards.length ||
++		form.fields.length !== 1 ||
++		field?.kind !== "choice" ||
++		field.multi ||
++		field.other ||
++		!field.select ||
++		!field.name ||
++		field.options.some(option => option.disabled) ||
++		form.sections.some(section => section.blocks.some(block => block.kind !== "field" && block.kind !== "text"))
++	)
++		return {};
++	const label = fieldQuestions(form).get(field);
++	const question = [fieldContexts(form).get(field), label].filter(Boolean).join("\n\n");
++	const options = field.options.map(option => ({ label: spansText(option.label).trim(), value: option.value }));
++	if (
++		!label ||
++		question.length > 2048 ||
++		!options.length ||
++		options.some(o => !o.label || !o.value) ||
++		new Set(options.map(o => o.label)).size !== options.length ||
++		new Set(options.map(o => o.value)).size !== options.length
++	)
++		return {};
++	return { toolCallId, choice: { field: field.name, question, options } };
++}
++
+ /**
+- * Sends an `ask` tool's HTML form as one RPC `form` dialog; a timeout submits the form's defaults.
++ * Sends an `ask` tool's HTML form as one RPC `form` dialog; only an unbound caller can submit defaults.
+  * Fails without sending when the frame exceeds `maxFrameBytes`, the largest frame the negotiated protocol delivers intact.
+  */
+ export async function requestRpcFormDialog(
+@@ -1538,9 +1614,19 @@ export async function requestRpcFormDialog(
+ 	maxFrameBytes: number,
+ 	html: string,
+ 	dialogOptions?: ExtensionUIDialogOptions,
++	bound = false,
+ ): Promise<ExtensionFormDialogResult | undefined> {
+ 	// Protocol v1 shrinks an oversized frame and cuts the HTML, so the host could not answer the controls past the cut.
+-	const request = { method: "form", html, timeout: dialogOptions?.timeout };
++	if (bound && dialogOptions?.parentToolCallId !== undefined) return undefined;
++	const form = parseHtmlForm(html);
++	const projection = bound ? boundQuestion(form, dialogOptions?.toolCallId) : undefined;
++	if (bound && !projection?.choice) return undefined;
++	const request = {
++		method: "form",
++		html,
++		timeout: dialogOptions?.timeout,
++		...projection,
++	};
+ 	// A throwaway id measures the frame: Snowflake ids are always 16 characters, so it encodes to the real id's length.
+ 	const bytes = encodedBytes({ type: "extension_ui_request", id: Snowflake.next(), ...request });
+ 	if (bytes > maxFrameBytes) {
+@@ -1549,7 +1635,6 @@ export async function requestRpcFormDialog(
+ 		);
+ 	}
+ 
+-	const form = parseHtmlForm(html);
+ 	let timedOut = false;
+ 	const opts: ExtensionUIDialogOptions = {
+ 		...dialogOptions,
+@@ -1561,6 +1646,7 @@ export async function requestRpcFormDialog(
+ 	const result = await requestRpcDialog(pendingRequests, output, opts, undefined, request, response =>
+ 		parseFormDialogResponse(response, form, opts),
+ 	);
++	if (bound && timedOut) return undefined;
+ 	return timedOut ? { data: defaultFormData(form), timedOut: true } : result;
+ }
+ 
+@@ -1743,6 +1829,8 @@ export function registerRpcPersistenceSurface(
  export interface RpcModeOptions {
  	/** `--mode rpc-ui`: route tool UI (e.g. ask) over the protocol, independently of headless extensions. */
  	setToolUIContext?: (uiContext: ExtensionUIContext, hasUI: boolean) => void;
@@ -409,17 +760,42 @@ index 572ad2e35f5db0140ab084cfe5ddc5ea5c06f412..7da2b1ed1fc203207a712064f3caeb53
  	/** `--no-ui`: extensions run with `hasUI=false` and no UI frames; tool UI and host-issued login are unaffected. */
  	headless?: boolean;
  	subagentEventBus?: EventBus;
-@@ -1800,10 +1830,43 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -1760,6 +1848,7 @@ export interface RpcModeOptions {
+  * Listens for JSON commands on stdin, outputs events and responses on stdout.
+  */
+ export async function runRpcMode(session: AgentSession, options: RpcModeOptions = {}): Promise<never> {
++	const supportsBoundForms = !!options.bindToolUIContext && Bun.env.OMP_RPC_BOUND_ASK === "1";
+ 	const modelPicker = new RpcModelPicker(session);
+ 	const {
+ 		setToolUIContext,
+@@ -1800,10 +1889,67 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  			maxFrameBytes: MAX_RPC_FRAME_BYTES,
  			maxReassembledFrameBytes: MAX_RPC_REASSEMBLED_BYTES,
  			supportsBashExcludeFromContext: true,
 +			supportsPromptReceipts: true,
 +			supportsSessionCatalog: true,
 +			supportsSessionBinding: true,
++			supportsWorkspaceControls: true,
++			supportsPromptImages: true,
++			supportsWorkspaceChildren: !!subagentEventBus,
++			supportsHistoryPages: true,
++			supportsBoundForms,
++			supportsGoalPrompts: supportsGoalPrompts(session),
  		}),
  	);
  	const encodeFrames = (frame: object) => frameEncoder.encodeFrames(frame);
-+	let binding: { bindingId: string; sessionFile: string; sessionId: string; epoch: number } | undefined;
++	let binding:
++		| {
++				bindingId: string;
++				sessionFile: string;
++				sessionId: string;
++				epoch: number;
++				releasePolicy: () => void;
++				children: WorkspaceChildren;
++				pages: RpcHistoryPages;
++				choiceForms: boolean;
++		  }
++		| undefined;
  	const output = (obj: RpcResponse | RpcExtensionUIRequest | object) => {
 +		if (binding && isRecord(obj) && typeof obj.type === "string" && BOUND_EVENTS.has(obj.type)) {
 +			const { bindingId, sessionFile, sessionId, epoch } = binding;
@@ -428,6 +804,7 @@ index 572ad2e35f5db0140ab084cfe5ddc5ea5c06f412..7da2b1ed1fc203207a712064f3caeb53
 +				session.sessionId !== sessionId ||
 +				session.transcriptEpoch !== epoch
 +			) {
++				binding.releasePolicy();
 +				binding = undefined;
 +				outputWriter.write(
 +					encodeFrames({
@@ -440,11 +817,17 @@ index 572ad2e35f5db0140ab084cfe5ddc5ea5c06f412..7da2b1ed1fc203207a712064f3caeb53
 +				);
 +				return;
 +			}
-+			const jobs = ["agent_start", "agent_end", "prompt_result", "session_settled"].includes(obj.type)
++			if (obj.type === "tool_execution_start" && obj.toolName === "task" && typeof obj.toolCallId === "string")
++				binding.children.started(obj.toolCallId);
++			const jobs = ["agent_start", "agent_end", "prompt_result", "session_settled", "workspace_child"].includes(
++				obj.type,
++			)
 +				? workspaceJobs(session)
 +				: undefined;
 +			const leafId =
-+				obj.type === "agent_end" || obj.type === "prompt_result" ? session.sessionManager.getLeafId() : undefined;
++				obj.type === "agent_end" || obj.type === "prompt_result" || obj.type === "todo_updated"
++					? session.sessionManager.getLeafId()
++					: undefined;
 +			outputWriter.write(
 +				encodeFrames({ type: "session_event", bindingId, sessionFile, sessionId, event: obj, jobs, leafId }),
 +			);
@@ -453,7 +836,7 @@ index 572ad2e35f5db0140ab084cfe5ddc5ea5c06f412..7da2b1ed1fc203207a712064f3caeb53
  		const delta = streamDeltaOf(obj, encodeFrames);
  		if (delta) outputWriter.writeDelta(delta);
  		else outputWriter.write(frameEncoder.encodeFrames(obj));
-@@ -1874,7 +1937,24 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -1874,7 +2020,24 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  		sessionSettled: () => settleWatcher.isSettled(),
  		settledWithoutRun: () => void settleWatcher.check(),
  	});
@@ -479,7 +862,46 @@ index 572ad2e35f5db0140ab084cfe5ddc5ea5c06f412..7da2b1ed1fc203207a712064f3caeb53
  
  	const pendingExtensionRequests = new RpcPendingExtensionRequests();
  	// Plan approvals are approval-flagged selects that name the plan file, so the host can open it.
-@@ -2539,6 +2619,27 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -1937,7 +2100,21 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+ 			releaseSettle();
+ 		}
+ 	};
+-	const subagentRegistry = subagentEventBus ? new RpcSubagentRegistry(subagentEventBus, output) : undefined;
++	const subagentRegistry = subagentEventBus
++		? new RpcSubagentRegistry(subagentEventBus, frame => {
++				if (
++					binding &&
++					frame.type === "subagent_lifecycle" &&
++					session.transcriptEpoch === binding.epoch &&
++					session.sessionId === binding.sessionId &&
++					session.sessionFile === binding.sessionFile
++				) {
++					const child = binding.children.observe(frame.payload);
++					if (child) output({ type: "workspace_child", child });
++				}
++				output(frame);
++			})
++		: undefined;
+ 
+ 	// Shutdown request flag (wrapped in object to allow mutation with const)
+ 	const shutdownState = { requested: false };
+@@ -1962,6 +2139,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+ 		}
+ 
+ 		get formDialog(): ExtensionUIContext["formDialog"] {
++			if (binding && !binding.choiceForms) return async () => undefined;
+ 			return (html, dialogOptions) =>
+ 				requestRpcFormDialog(
+ 					this.pendingRequests,
+@@ -1969,6 +2147,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+ 					frameEncoder.maxIntactFrameBytes,
+ 					html,
+ 					dialogOptions,
++					binding !== undefined,
+ 				);
+ 		}
+ 
+@@ -2539,6 +2718,28 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  			// Prompting
  			// =================================================================
  
@@ -491,6 +913,7 @@ index 572ad2e35f5db0140ab084cfe5ddc5ea5c06f412..7da2b1ed1fc203207a712064f3caeb53
 +							command,
 +							promptResults,
 +							() => inputGate.isCurrent(command) && !shutdownState.requested,
++							binding?.sessionFile === command.sessionFile ? goalController : undefined,
 +						),
 +					);
 +					return success(id, command.type, receipt);
@@ -507,13 +930,15 @@ index 572ad2e35f5db0140ab084cfe5ddc5ea5c06f412..7da2b1ed1fc203207a712064f3caeb53
  			case "prompt": {
  				// Taken before any dispatch so a builtin that schedules a turn (e.g. `/retry`)
  				// cannot start its run ahead of the prompt's event-stream position.
-@@ -2680,10 +2781,94 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -2680,10 +2881,155 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  				}
  			}
  
 +			case "bind_session": {
 +				const { sessionFile, sessionId, bindingId } = command;
 +				const manager = session.sessionManager;
++				const choiceForms = command.choiceForms === true && supportsBoundForms;
++				const epoch = session.transcriptEpoch;
 +				if (
 +					binding ||
 +					typeof bindingId !== "string" ||
@@ -527,9 +952,40 @@ index 572ad2e35f5db0140ab084cfe5ddc5ea5c06f412..7da2b1ed1fc203207a712064f3caeb53
 +				) {
 +					return error(id, command.type, "Cannot bind session");
 +				}
-+				binding = { bindingId, sessionFile, sessionId, epoch: session.transcriptEpoch };
++				if (supportsBoundForms && !choiceForms) {
++					const enabled = session.getEnabledToolNames();
++					if (enabled.includes("ask"))
++						await session.setActiveToolsByName(
++							enabled.filter(name => name !== "ask"),
++							{ modeSwitch: true },
++						);
++					if (
++						session.getEnabledToolNames().includes("ask") ||
++						manager.getSessionFile() !== sessionFile ||
++						manager.getSessionId() !== sessionId ||
++						session.transcriptEpoch !== epoch ||
++						manager.isOwnedElsewhere()
++					) {
++						return error(id, command.type, "Cannot restrict session tools");
++					}
++				}
++				binding = {
++					choiceForms,
++					bindingId,
++					sessionFile,
++					sessionId,
++					epoch: session.transcriptEpoch,
++					releasePolicy: bindImagePolicy(session),
++					children: new WorkspaceChildren(session),
++					pages: new RpcHistoryPages(),
++				};
 +				options.bindToolUIContext?.(rpcUiContext, true);
-+				return success(id, command.type, { sessionFile, sessionId, bindingId });
++				return success(id, command.type, {
++					sessionFile,
++					sessionId,
++					bindingId,
++					...(supportsBoundForms ? { choiceForms } : {}),
++				});
 +			}
 +
 +			case "list_sessions": {
@@ -540,6 +996,18 @@ index 572ad2e35f5db0140ab084cfe5ddc5ea5c06f412..7da2b1ed1fc203207a712064f3caeb53
 +				return success(id, command.type, { cwd, sessions });
 +			}
 +
++			case "workspace_options":
++				try {
++					return success(id, command.type, await workspaceOptions(session, command));
++				} catch {
++					return error(id, command.type, "Workspace model unavailable");
++				}
++			case "rename_session":
++				try {
++					return success(id, command.type, await renameWorkspaceSession(session.sessionManager, command));
++				} catch {
++					return error(id, command.type, "Cannot store title");
++				}
 +			case "read_session":
 +			case "lookup_submission": {
 +				const manager = session.sessionManager;
@@ -560,16 +1028,32 @@ index 572ad2e35f5db0140ab084cfe5ddc5ea5c06f412..7da2b1ed1fc203207a712064f3caeb53
 +					const messageId = lookupSubmission(manager, command.idempotencyKey) ?? null;
 +					return success(id, command.type, { sessionFile, messageId });
 +				}
-+				return success(id, command.type, {
++				if (
++					command.paged === true &&
++					(!binding ||
++						binding.epoch !== session.transcriptEpoch ||
++						binding.sessionFile !== sessionFile ||
++						binding.sessionId !== sessionId)
++				)
++					return error(id, command.type, "Missing history binding");
++				if (command.cursor !== undefined) {
++					if (!command.paged || !binding || command.afterId !== undefined || command.messageId !== undefined)
++						return error(id, command.type, "Invalid history cursor");
++					return success(id, command.type, binding.pages.take(command.cursor));
++				}
++				const header = {
 +					sessionFile,
 +					sessionId,
 +					cwd: manager.getCwd(),
-+					entries: manager.getEntries(),
-+					leafId: manager.getLeafId(),
 +					running: session.isStreaming,
 +					settled: settleWatcher.isSettled(),
 +					jobs: workspaceJobs(session),
-+				});
++					children:
++						binding && subagentRegistry ? binding.children.snapshot(subagentRegistry.getSubagents()) : undefined,
++				};
++				if (command.paged === true && binding)
++					return success(id, command.type, binding.pages.open(manager, header, command));
++				return success(id, command.type, { ...header, entries: manager.getEntries(), leafId: manager.getLeafId() });
 +			}
 +
  			case "new_session":
@@ -602,7 +1086,7 @@ index 572ad2e35f5db0140ab084cfe5ddc5ea5c06f412..7da2b1ed1fc203207a712064f3caeb53
  				// Fast refusal before the goal controller voids a waiting continuation;
  				// fork() repeats the check after each of its own awaits.
  				if (command.type === "fork" && session.isBusyForSnapshot) {
-@@ -2704,8 +2889,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -2704,9 +3050,17 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  				await goalController.beginSessionChange();
  				using runEnd = watchRunEnd(session);
  				let result: RpcSessionChangeResult | undefined;
@@ -611,17 +1095,37 @@ index 572ad2e35f5db0140ab084cfe5ddc5ea5c06f412..7da2b1ed1fc203207a712064f3caeb53
  				try {
  					result = await handleRpcSessionChange(session, change, subagentRegistry, requestedModel);
 +					if (result.data.cancelled) binding = previousBinding;
-+					else if (previousBinding) options.bindToolUIContext?.(rpcUiContext, false);
++					else if (previousBinding) {
++						previousBinding.releasePolicy();
++						options.bindToolUIContext?.(rpcUiContext, false);
++					}
  				} catch (err) {
++					if (previousBinding) binding = previousBinding;
  					// fork() refuses when work started while its transition awaited.
  					if (err instanceof SessionBusyError) return error(id, command.type, err.message, "session_busy");
+ 					throw err;
+@@ -2928,7 +3282,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+ 
+ 			case "goal": {
+ 				try {
+-					return success(id, "goal", await goalController.handle(command));
++					if (binding && (command.op === "create" || command.op === "resume"))
++						return error(id, "goal", "Submit starts with a prompt");
++					const result = await goalController.handle(command);
++					if (binding && command.op !== "get") await session.sessionManager.flush();
++					return success(id, "goal", result);
+ 				} catch (goalError) {
+ 					return error(id, "goal", goalError instanceof Error ? goalError.message : String(goalError));
+ 				}
 diff --git a/packages/coding-agent/src/modes/rpc/rpc-submissions.ts b/packages/coding-agent/src/modes/rpc/rpc-submissions.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..82c1e435f139d74d2307d7b3477c831571efb089
+index 0000000000000000000000000000000000000000..f88b52bd94d9bb93de3cbfc28c37d125a84d908c
 --- /dev/null
 +++ b/packages/coding-agent/src/modes/rpc/rpc-submissions.ts
-@@ -0,0 +1,177 @@
+@@ -0,0 +1,271 @@
 +import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
++import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
++import { cfgImagesBlockImages } from "../settings";
 +import { realpath } from "node:fs/promises";
 +import * as path from "node:path";
 +import type { AgentSession } from "../../session/agent-session";
@@ -629,12 +1133,26 @@ index 0000000000000000000000000000000000000000..82c1e435f139d74d2307d7b3477c8315
 +import type { RpcCommand } from "./rpc-types";
 +import type { RpcPromptResults } from "./rpc-prompt-results";
 +import { SessionManager } from "../../session/session-manager";
++import { MAX_PERSIST_CHARS } from "../../session/session-persistence";
++import type { RpcGoalController } from "./rpc-goal";
++import { cfgGoalContinuationModes, cfgGoalEnabled } from "../../goals/settings";
++
++/** The prompt owner must own the turn. Never opt in with RPC auto-continuation enabled. */
++export function supportsGoalPrompts(session: AgentSession) {
++	return (
++		cfgGoalEnabled.get(session.settings) &&
++		!cfgGoalContinuationModes.get(session.settings).includes("rpc") &&
++		!session.restrictToolNames
++	);
++}
 +
 +export interface WorkspaceJob {
 +	jobId: string;
 +	toolCallId: string;
 +	name: string;
 +	status: "running" | "completed" | "failed" | "cancelled";
++	process?: boolean;
++	exitStatus?: { exitCode?: number };
 +}
 +
 +/** No unscoped walk of a shared manager, and no partial "complete" inventory. */
@@ -644,11 +1162,25 @@ index 0000000000000000000000000000000000000000..82c1e435f139d74d2307d7b3477c8315
 +	if (!manager || !ownerId) return undefined;
 +	const rows: WorkspaceJob[] = [];
 +	for (const job of manager.getAllJobs({ ownerId })) {
-+		if (!job.toolCallId || (job.type !== "bash" && job.type !== "eval")) {
++		if (!job.toolCallId || (job.type !== "bash" && job.type !== "eval" && job.type !== "task")) {
 +			if (job.status === "running") return undefined;
 +			continue;
 +		}
-+		rows.push({ jobId: job.id, toolCallId: job.toolCallId, name: job.type, status: job.status });
++		const row: WorkspaceJob = { jobId: job.id, toolCallId: job.toolCallId, name: job.type, status: job.status };
++		if (job.type === "bash") {
++			if (!job.process) {
++				if (job.endTime === undefined) return undefined;
++				continue;
++			}
++			row.process = true;
++			// A cancellation request flips status before the process actually exits.
++			// The job manager records endTime only when the run unwinds.
++			if (job.endTime !== undefined && job.status !== "running") {
++				const code = job.latestDetails?.exitCode;
++				row.exitStatus = typeof code === "number" && Number.isSafeInteger(code) ? { exitCode: code } : {};
++			}
++		}
++		rows.push(row);
 +	}
 +	return rows;
 +}
@@ -659,12 +1191,12 @@ index 0000000000000000000000000000000000000000..82c1e435f139d74d2307d7b3477c8315
 +	const directory = manager.getSessionDir();
 +	const sessions = await SessionManager.list(cwd, directory);
 +	const root = await realpath(directory).catch(() => undefined);
-+	const result: { sessionFile: string; cwd: string; sessionId: string }[] = [];
++	const result: { sessionFile: string; cwd: string; sessionId: string; title?: string }[] = [];
 +	for (const item of sessions) {
 +		if (!root || item.cwd !== cwd || item.origin || item.parentSessionPath || item.branchOf || !item.id) continue;
 +		const file = await realpath(item.path).catch(() => undefined);
 +		if (path.dirname(item.path) !== directory || file !== path.join(root, path.basename(item.path))) continue;
-+		result.push({ sessionFile: item.path, cwd, sessionId: item.id });
++		result.push({ sessionFile: item.path, cwd, sessionId: item.id, ...(item.title ? { title: item.title } : {}) });
 +	}
 +	return result;
 +}
@@ -698,6 +1230,7 @@ index 0000000000000000000000000000000000000000..82c1e435f139d74d2307d7b3477c8315
 +	if (blocks === undefined) return undefined;
 +	if (!Array.isArray(blocks) || !blocks.length) throw new SubmissionError("not_inserted");
 +	return blocks.map(block => {
++		if (block?.type === "image" && Object.keys(block).length === 1) return { type: "image" };
 +		if (block?.type === "text" && typeof block.text === "string") return { type: "text", text: block.text };
 +		if (block?.type === "resource_link" && typeof block.name === "string" && typeof block.uri === "string") {
 +			const link: Record<string, unknown> = { type: block.type, name: block.name, uri: block.uri };
@@ -718,6 +1251,7 @@ index 0000000000000000000000000000000000000000..82c1e435f139d74d2307d7b3477c8315
 +	command: Submission,
 +	results: RpcPromptResults,
 +	current: () => boolean,
++	goals?: RpcGoalController,
 +): Promise<Receipt> {
 +	const manager = session.sessionManager;
 +	const { sessionFile, idempotencyKey: key, id } = command;
@@ -742,20 +1276,70 @@ index 0000000000000000000000000000000000000000..82c1e435f139d74d2307d7b3477c8315
 +	) {
 +		throw new SubmissionError("session_busy");
 +	}
-+	let text = command.message;
++	const action = command.goalControl;
++	if (
++		action !== undefined &&
++		(!goals ||
++			!supportsGoalPrompts(session) ||
++			!action ||
++			command.images?.length ||
++			content?.some(block => block.type !== "text") ||
++			(action.action !== "set" && action.action !== "resume") ||
++			(action.action === "set" &&
++				(typeof action.objective !== "string" || !action.objective.trim() || action.objective.length > 8192)))
++	)
++		throw new SubmissionError("not_inserted");
++	let text = action?.action === "set" ? action.objective!.trim() : command.message;
++	if (action?.action === "resume" && !text.trim()) text = session.getGoalModeState()?.goal.objective ?? "";
 +	let images = command.images;
++	const imageCount = content?.filter(block => block.type === "image").length;
++	const acceptsImages = () =>
++		!!session.model && sendsImageInputOnWire(session.model) && !cfgImagesBlockImages.get(session.settings);
++	if ((imageCount !== undefined && imageCount !== (images?.length ?? 0)) || (images?.length && !acceptsImages()))
++		throw new SubmissionError("not_inserted");
 +	const runner = session.extensionRunner;
 +	if (runner?.hasHandlers("input")) {
 +		const result = await runner.emitInput(text, images, "rpc");
 +		if (result.handled) throw new SubmissionError("ambiguous");
++		// The goal is stored separately and echoed on goal_updated. A hook's
++		// rewritten text or attachments cannot be bypassed by the objective.
++		if (action && ((result.text ?? text) !== text || result.images?.length))
++			throw new SubmissionError("not_inserted");
 +		text = result.text ?? text;
 +		images = result.images ?? images;
 +	}
-+	if (!text.trim() && !images?.length) throw new SubmissionError("not_inserted");
++	// A hook can expand an otherwise valid input. Never acknowledge text
++	// that would change on disk and replay differently after a restart.
++	if (text.length > MAX_PERSIST_CHARS || (!text.trim() && !images?.length)) throw new SubmissionError("not_inserted");
++	if (images?.length && !acceptsImages()) throw new SubmissionError("not_inserted");
 +	await manager.ensureOnDisk();
 +	if (!current() || !owns()) throw new SubmissionError("cancelled");
 +	if (!manager.isSessionConfirmedOnDisk()) throw new SubmissionError("not_inserted");
 +
++	// The input gate covers the native key lookup, goal transition and insertion.
++	// Only compensate a proven pre-insertion refusal, never an ambiguous disconnect.
++	let rollback: (() => Promise<void>) | undefined;
++	if (action && goals) {
++		const before = (await goals.handle({ op: "get" })).goal;
++		if (action.action === "set" ? before !== null : before?.status !== "paused")
++			throw new SubmissionError("not_inserted");
++		if (!current() || !owns()) throw new SubmissionError("cancelled");
++		const command =
++			action.action === "set" ? { op: "create" as const, objective: action.objective } : { op: "resume" as const };
++		const { goal } = await goals.handle(command);
++		if (!goal || goal.status !== "active" || !owns()) throw new SubmissionError("ambiguous");
++		rollback = async () => {
++			const present = (await goals.handle({ op: "get" })).goal;
++			if (!owns() || present?.id !== goal.id) throw new SubmissionError("ambiguous");
++			if (action.action === "set") await goals.handle({ op: "drop" });
++			else if (present.status === "active") await goals.handle({ op: "pause" });
++			await manager.flush();
++		};
++		if (!current()) {
++			await rollback();
++			throw new SubmissionError("cancelled");
++		}
++	}
 +	const ticket = results.begin(id);
 +	const inserted = Promise.withResolvers<string>();
 +	const prompt = session.prompt(text, {
@@ -766,7 +1350,10 @@ index 0000000000000000000000000000000000000000..82c1e435f139d74d2307d7b3477c8315
 +		receipt: {
 +			content,
 +			keyHash: key == null ? undefined : submissionKey(manager, key),
-+			inserted: inserted.resolve,
++			inserted: entry => {
++				rollback = undefined;
++				inserted.resolve(entry);
++			},
 +		},
 +	});
 +	// A run may still publish its message_end persistence after the submitter unwinds.
@@ -780,6 +1367,15 @@ index 0000000000000000000000000000000000000000..82c1e435f139d74d2307d7b3477c8315
 +		async (cause: unknown) => {
 +			await session.settleInFlightMessagePersistence();
 +			const dropped = cause instanceof PromptDroppedError;
++			if ((dropped || cause instanceof AgentBusyError) && rollback) {
++				try {
++					await rollback();
++				} catch {
++					inserted.reject(new SubmissionError("ambiguous"));
++					results.fail(ticket, "Goal admission failed");
++					return;
++				}
++			}
 +			if (cause instanceof AgentBusyError) {
 +				results.discard(ticket);
 +				inserted.reject(new SubmissionError("session_busy"));
@@ -799,18 +1395,21 @@ index 0000000000000000000000000000000000000000..82c1e435f139d74d2307d7b3477c8315
 +	return { sessionFile, messageId, reused: false };
 +}
 diff --git a/packages/coding-agent/src/modes/rpc/rpc-types.ts b/packages/coding-agent/src/modes/rpc/rpc-types.ts
-index e02f43c5cd61e393affc049acde26599f4e6958f..a3d9d3b14501797d488c696cb8b7add646fb7bd6 100644
+index e02f43c5cd61e393affc049acde26599f4e6958f..fc3893f0c351adcecbc975c5a735c9b4b9caba6a 100644
 --- a/packages/coding-agent/src/modes/rpc/rpc-types.ts
 +++ b/packages/coding-agent/src/modes/rpc/rpc-types.ts
-@@ -34,6 +34,7 @@ import type { TodoPhase } from "../../tools/details/todo";
+@@ -34,6 +34,10 @@ import type { TodoPhase } from "../../tools/details/todo";
  import type { LogoutAccount } from "../view-model/overlays/logout-account-selector";
  import type { LivePhase } from "../view-model/apps/live-visualizer";
  import type { RpcMessagesPage } from "./rpc-messages";
 +import type { WorkspaceJob } from "./rpc-submissions";
++import type { WorkspaceChild } from "./rpc-children";
++import type { HistoryPage } from "./rpc-history-pages";
++import type { WorkspaceOptions } from "./rpc-workspace";
  import type { GoalModeState } from "../../goals/state";
  import type { RpcGoalOp, RpcGoalResult } from "./rpc-goal";
  import type { RpcLoopState } from "./rpc-loop";
-@@ -54,6 +55,20 @@ export type RpcCommand =
+@@ -54,6 +58,38 @@ export type RpcCommand =
  	| { id?: string; type: "negotiate_protocol"; protocolVersion: number }
  
  	// Prompting
@@ -821,17 +1420,35 @@ index e02f43c5cd61e393affc049acde26599f4e6958f..a3d9d3b14501797d488c696cb8b7add6
 +			message: string;
 +			images?: ImageContent[];
 +			idempotencyKey?: string;
++			goalControl?: { action: "set" | "resume"; objective?: string };
 +			content?: Record<string, unknown>[];
 +	  }
 +	| { id?: string; type: "list_sessions" }
-+	| { id?: string; type: "bind_session"; sessionFile: string; sessionId: string; bindingId: string }
-+	| { id?: string; type: "read_session"; sessionFile: string }
++	| { id?: string; type: "workspace_options"; sessionFile?: string; sessionId?: string }
++	| { id?: string; type: "rename_session"; sessionFile: string; sessionId: string; title: string }
++	| {
++			id?: string;
++			type: "bind_session";
++			sessionFile: string;
++			sessionId: string;
++			bindingId: string;
++			choiceForms?: boolean;
++	  }
++	| {
++			id?: string;
++			type: "read_session";
++			sessionFile: string;
++			paged?: boolean;
++			afterId?: string;
++			cursor?: string;
++			messageId?: string;
++	  }
 +	| { id?: string; type: "lookup_submission"; sessionFile: string; idempotencyKey: string }
 +	| { id?: string; type: "close_session"; sessionFile: string }
  	| { id?: string; type: "prompt"; message: string; images?: ImageContent[]; streamingBehavior?: "steer" | "followUp" }
  	| { id?: string; type: "steer"; message: string; images?: ImageContent[] }
  	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[] }
-@@ -155,6 +170,7 @@ export type RpcCommand =
+@@ -155,6 +191,7 @@ export type RpcCommand =
  			id?: string;
  			type: "switch_session";
  			sessionPath?: string;
@@ -839,17 +1456,23 @@ index e02f43c5cd61e393affc049acde26599f4e6958f..a3d9d3b14501797d488c696cb8b7add6
  			sessionId?: string;
  			provider?: string;
  			modelId?: string;
-@@ -445,6 +461,9 @@ export interface RpcReadyFrame {
+@@ -445,6 +482,15 @@ export interface RpcReadyFrame {
  	maxReassembledFrameBytes: number;
  	/** `bash` accepts `excludeFromContext`; older runtimes omit this capability. Require exactly `true`. */
  	supportsBashExcludeFromContext?: boolean;
 +	supportsPromptReceipts?: boolean;
 +	supportsSessionCatalog?: boolean;
 +	supportsSessionBinding?: boolean;
++	supportsWorkspaceControls?: boolean;
++	supportsPromptImages?: boolean;
++	supportsWorkspaceChildren?: boolean;
++	supportsHistoryPages?: boolean;
++	supportsBoundForms?: boolean;
++	supportsGoalPrompts?: boolean;
  }
  
  export interface RpcChunkFrame {
-@@ -502,6 +521,51 @@ export type RpcResponse =
+@@ -502,6 +548,61 @@ export type RpcResponse =
  	  }
  
  	// Prompting (async - events follow)
@@ -865,7 +1488,15 @@ index e02f43c5cd61e393affc049acde26599f4e6958f..a3d9d3b14501797d488c696cb8b7add6
 +			type: "response";
 +			command: "list_sessions";
 +			success: true;
-+			data: { cwd: string; sessions: { sessionFile: string; cwd: string; sessionId: string }[] };
++			data: { cwd: string; sessions: { sessionFile: string; cwd: string; sessionId: string; title?: string }[] };
++	  }
++	| { id?: string; type: "response"; command: "workspace_options"; success: true; data: WorkspaceOptions }
++	| {
++			id?: string;
++			type: "response";
++			command: "rename_session";
++			success: true;
++			data: { sessionFile: string; sessionId: string; title: string };
 +	  }
 +	| {
 +			id?: string;
@@ -881,6 +1512,8 @@ index e02f43c5cd61e393affc049acde26599f4e6958f..a3d9d3b14501797d488c696cb8b7add6
 +				running: boolean;
 +				settled: boolean;
 +				jobs?: WorkspaceJob[];
++				children?: WorkspaceChild[];
++				page?: HistoryPage;
 +			};
 +	  }
 +	| {
@@ -895,28 +1528,170 @@ index e02f43c5cd61e393affc049acde26599f4e6958f..a3d9d3b14501797d488c696cb8b7add6
 +			type: "response";
 +			command: "bind_session";
 +			success: true;
-+			data: { sessionFile: string; sessionId: string; bindingId: string };
++			data: { sessionFile: string; sessionId: string; bindingId: string; choiceForms?: boolean };
 +	  }
 +	| { id?: string; type: "response"; command: "close_session"; success: true; data: { cancelled: boolean } }
  	| { id?: string; type: "response"; command: "prompt"; success: true; data?: { agentInvoked: boolean } }
  	| { id?: string; type: "response"; command: "steer"; success: true }
  	| { id?: string; type: "response"; command: "follow_up"; success: true }
+@@ -928,7 +1029,15 @@ export type RpcExtensionUIRequest =
+ 			timeout?: number;
+ 	  }
+ 	/** The whole HTML form of one `ui.formDialog` call (the `ask` tool or an extension); no opt-in is required. */
+-	| { type: "extension_ui_request"; id: string; method: "form"; html: string; timeout?: number }
++	| {
++			type: "extension_ui_request";
++			id: string;
++			method: "form";
++			html: string;
++			timeout?: number;
++			toolCallId?: string;
++			choice?: { field: string; question: string; options: { label: string; value: string }[] };
++	  }
+ 	| { type: "extension_ui_request"; id: string; method: "cancel"; targetId: string }
+ 	| {
+ 			type: "extension_ui_request";
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-workspace.ts b/packages/coding-agent/src/modes/rpc/rpc-workspace.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c54ce0c4055b3efbcf4b3125e8adc257305dda89
+--- /dev/null
++++ b/packages/coding-agent/src/modes/rpc/rpc-workspace.ts
+@@ -0,0 +1,117 @@
++import { modelKind } from "@oh-my-pi/pi-catalog/types";
++import { resolveSessionModelSelector } from "../../config/model-resolver";
++import type { AgentSession } from "../../session/agent-session";
++import { buildSessionContext, getRestorableSessionModels } from "../../session/session-context";
++import { loadSessionFile } from "../../session/session-loader";
++import { SessionEntryIndex, SessionManager, lastModelChangeRole } from "../../session/session-manager";
++import { listRoots } from "./rpc-submissions";
++import { cfgImagesDescribeForTextModels } from "../../session/settings";
++
++/** A host selecting a text model did not select a second model to read historical images.
++ * Limit this to the leased RPC binding. Never write into the user's config. */
++export function bindImagePolicy(session: AgentSession) {
++	const settings = session.settings;
++	const previous = settings.ownOverrideValue(cfgImagesDescribeForTextModels);
++	cfgImagesDescribeForTextModels.override(settings, false);
++	return () => {
++		if (typeof previous === "boolean") cfgImagesDescribeForTextModels.override(settings, previous);
++		else cfgImagesDescribeForTextModels.clearOverride(settings);
++	};
++}
++
++type Target = { sessionFile: string; sessionId: string };
++type Choice = { provider: string; id: string };
++export interface WorkspaceOptions {
++	cwd: string;
++	sessionFile?: string;
++	sessionId?: string;
++	current?: Choice;
++	models: Choice[];
++}
++
++async function exactRoot(manager: SessionManager, target: Target) {
++	const root = (await listRoots(manager)).find(
++		item => item.sessionFile === target.sessionFile && item.sessionId === target.sessionId,
++	);
++	if (!root || root.cwd !== manager.getCwd()) throw new Error("Unlisted root");
++	return root;
++}
++
++/** Loading the native index reads a snapshot, without SessionManager.open (which can repair files). */
++export async function savedModels(root: Target & { cwd: string }) {
++	const loaded = await loadSessionFile(root.sessionFile, undefined, { throwIfMissing: true });
++	const header = loaded.entries[0];
++	if (
++		loaded.malformedRecords ||
++		loaded.invalidHeader ||
++		header?.type !== "session" ||
++		header.id !== root.sessionId ||
++		header.cwd !== root.cwd ||
++		header.origin ||
++		header.parentSession ||
++		header.branchOf
++	)
++		throw new Error("Unconfirmed workspace root");
++	const entries = loaded.entries.filter(item => item.type !== "session");
++	const index = new SessionEntryIndex();
++	index.rebuild(entries);
++	return getRestorableSessionModels(
++		buildSessionContext(entries, index.leafId()).models,
++		lastModelChangeRole(index.branchView()),
++	);
++}
++
++export async function workspaceOptions(session: AgentSession, request: Partial<Target>): Promise<WorkspaceOptions> {
++	const manager = session.sessionManager;
++	const cwd = manager.getCwd();
++	const { sessionFile, sessionId } = request;
++	if ((sessionFile === undefined) !== (sessionId === undefined)) throw new Error("Incomplete session identity");
++	const target =
++		sessionFile !== undefined && sessionId !== undefined
++			? await exactRoot(manager, { sessionFile, sessionId })
++			: undefined;
++	const active = target?.sessionFile === manager.getSessionFile() && target !== undefined;
++	const saved = target && !active ? await savedModels(target) : [];
++	await session.modelRegistry.awaitBackgroundRefresh();
++	if (
++		manager.getCwd() !== cwd ||
++		(active && (manager.getSessionId() !== sessionId || manager.getSessionFile() !== sessionFile))
++	)
++		throw new Error("Session changed");
++	const selected = active
++		? session.model
++		: saved.length
++			? saved.map(key => resolveSessionModelSelector(session.modelRegistry, key)?.model).find(Boolean)
++			: session.getNewSessionModel();
++	const models = session
++		.getAvailableModels()
++		.filter(item => ["chat", "tiny"].includes(modelKind(item)) && session.modelRegistry.hasConfiguredAuth(item))
++		.map(({ provider, id }) => ({ provider, id }));
++	const current = selected && { provider: selected.provider, id: selected.id };
++	return { cwd, sessionFile, sessionId, models, current };
++}
++
++export async function renameWorkspaceSession(manager: SessionManager, request: Target & { title: string }) {
++	const { sessionFile, sessionId, cwd } = await exactRoot(manager, request);
++	if (typeof request.title !== "string" || !request.title.trim()) throw new Error("Missing title");
++	let title: string | null | undefined;
++	if (manager.getSessionFile() === sessionFile) {
++		if (manager.getSessionId() !== sessionId || !(await manager.setSessionName(request.title, "user")))
++			throw new Error("Cannot rename session");
++		await manager.flush();
++		if (
++			manager.getSessionId() !== sessionId ||
++			manager.getSessionFile() !== sessionFile ||
++			!manager.isSessionConfirmedOnDisk()
++		)
++			throw new Error("Session changed");
++		title = manager.getSessionName();
++	} else {
++		title = await SessionManager.renameSessionTitle(sessionFile, request.title, {
++			cwd,
++			expectedSessionId: sessionId,
++		});
++	}
++	if (!title || (await exactRoot(manager, request)).title !== title) throw new Error("Unconfirmed title");
++	return { sessionFile, sessionId, title };
++}
 diff --git a/packages/coding-agent/src/modes/rpc/wire/commands.ts b/packages/coding-agent/src/modes/rpc/wire/commands.ts
-index afd10da7bb4fd0ded666643d1a995510d47b3ba4..7002d84a249fda1d6ee720a94ee104c6f6f4048e 100644
+index afd10da7bb4fd0ded666643d1a995510d47b3ba4..763f8209c25c725b7145ce64d11f10d5e9885775 100644
 --- a/packages/coding-agent/src/modes/rpc/wire/commands.ts
 +++ b/packages/coding-agent/src/modes/rpc/wire/commands.ts
-@@ -38,6 +38,18 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
+@@ -38,6 +38,20 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
  		params: { protocolVersion: "number.integer" },
  		result: { protocolVersion: "number.integer" },
  	},
 +	{
 +		name: "submit_prompt",
++		clientOmit: ["goalControl"],
 +		doc: "Insert literal user input in an idle persistent session, or return the entry ID of a retained keyed submission.",
 +		params: {
 +			sessionFile: "string",
 +			message: "string",
 +			"images?": IMAGES,
 +			"idempotencyKey?": "string",
++			"goalControl?": "PromptGoal",
 +			"content?": "Record<string, unknown>[]",
 +		},
 +		result: { sessionFile: "string", messageId: "string", reused: "boolean" },
@@ -924,7 +1699,7 @@ index afd10da7bb4fd0ded666643d1a995510d47b3ba4..7002d84a249fda1d6ee720a94ee104c6
  	{
  		name: "prompt",
  		doc: "Submit a prompt; acknowledged once admitted, completed by its `prompt_result`.",
-@@ -80,6 +92,44 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
+@@ -80,6 +94,70 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
  		name: "resume",
  		doc: "Continue the agent (the TUI's `.`/`c` shortcut), interrupting a running turn first; queued input continues the run in place of the continue directive. Acknowledged once the continuation is under way.",
  	},
@@ -937,8 +1712,8 @@ index afd10da7bb4fd0ded666643d1a995510d47b3ba4..7002d84a249fda1d6ee720a94ee104c6
 +	{
 +		name: "bind_session",
 +		doc: "Bind live events and tool dialogs to a checked session until close_session. A fresh bindingId identifies this activation.",
-+		params: { sessionFile: "string", sessionId: "string", bindingId: "string" },
-+		result: { sessionFile: "string", sessionId: "string", bindingId: "string" },
++		params: { sessionFile: "string", sessionId: "string", bindingId: "string", "choiceForms?": "boolean" },
++		result: { sessionFile: "string", sessionId: "string", bindingId: "string", "choiceForms?": "boolean" },
 +	},
 +	{
 +		name: "list_sessions",
@@ -946,9 +1721,33 @@ index afd10da7bb4fd0ded666643d1a995510d47b3ba4..7002d84a249fda1d6ee720a94ee104c6
 +		result: { cwd: "string", sessions: "WorkspaceSession[]" },
 +	},
 +	{
++		name: "workspace_options",
++		doc: "Read available chat models and the selection for a new session or an exact root without opening it.",
++		params: { "sessionFile?": "string", "sessionId?": "string" },
++		result: {
++			cwd: "string",
++			"sessionFile?": "string",
++			"sessionId?": "string",
++			"current?": "WorkspaceModel",
++			models: "WorkspaceModel[]",
++		},
++	},
++	{
++		name: "rename_session",
++		doc: "Rename an exact stored root and verify the title from its catalog.",
++		params: { sessionFile: "string", sessionId: "string", title: "string" },
++		result: { sessionFile: "string", sessionId: "string", title: "string" },
++	},
++	{
 +		name: "read_session",
 +		doc: "Read the current transcript and activity at one cut, checking its exact file.",
-+		params: { sessionFile: "string" },
++		params: {
++			sessionFile: "string",
++			"paged?": "boolean",
++			"afterId?": "string",
++			"messageId?": "string",
++			"cursor?": "string",
++		},
 +		result: {
 +			sessionFile: "string",
 +			cwd: "string",
@@ -958,6 +1757,8 @@ index afd10da7bb4fd0ded666643d1a995510d47b3ba4..7002d84a249fda1d6ee720a94ee104c6
 +			running: "boolean",
 +			settled: "boolean",
 +			"jobs?": "WorkspaceJob[]",
++			"children?": "WorkspaceChild[]",
++			"page?": "HistoryPage",
 +		},
 +	},
 +	{
@@ -969,7 +1770,7 @@ index afd10da7bb4fd0ded666643d1a995510d47b3ba4..7002d84a249fda1d6ee720a94ee104c6
  	{
  		name: "new_session",
  		doc: "Start a new session. `sessionId` names it in place of a minted id: a lowercase UUID no other session carries, else the request fails and the current session stays.",
-@@ -327,7 +377,13 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
+@@ -327,7 +405,13 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
  	{
  		name: "switch_session",
  		doc: "Switch to another session, named by exactly one of `sessionPath` (its file) or `sessionId` (resolved as `--resume <id>` resolves it: this session's directory first, then every project's, following a conversation that went on in another file). Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request and keeps the current session.",
@@ -985,15 +1786,39 @@ index afd10da7bb4fd0ded666643d1a995510d47b3ba4..7002d84a249fda1d6ee720a94ee104c6
  	},
  	{
 diff --git a/packages/coding-agent/src/modes/rpc/wire/frames.ts b/packages/coding-agent/src/modes/rpc/wire/frames.ts
-index 3ca4950ba87ff96a5a4464d612fec4994a00529a..8f840c6a1228950f0b509d5a0c630a956a3ca1c2 100644
+index 3ca4950ba87ff96a5a4464d612fec4994a00529a..560cd4d7914e1c22390beafee036be7f2d4633b0 100644
 --- a/packages/coding-agent/src/modes/rpc/wire/frames.ts
 +++ b/packages/coding-agent/src/modes/rpc/wire/frames.ts
-@@ -15,6 +15,12 @@ export const frameDefs = {
+@@ -15,6 +15,36 @@ export const frameDefs = {
  			"supportedProtocolVersions?": "number.integer[]",
  			"maxFrameBytes?": "number.integer",
  			"maxReassembledFrameBytes?": "number.integer",
 +			"supportsPromptReceipts?": doc("boolean", "The host can use submit_prompt for literal insertion receipts."),
 +			"supportsSessionCatalog?": doc("boolean", "Workspace-scoped list, switch, snapshot, and close."),
++			"supportsHistoryPages?": doc(
++				"boolean",
++				"Bound history can be read from a fixed branch cut, in ordered pages, or by inserted message id.",
++			),
++			"supportsBoundForms?": doc(
++				"boolean",
++				"The host can select single-choice asks when binding a workspace session.",
++			),
++			"supportsGoalPrompts?": doc(
++				"boolean",
++				"When bound, a literal submission can start or resume one goal with its own turn.",
++			),
++			"supportsWorkspaceChildren?": doc(
++				"boolean",
++				"Progress subscription emits owned direct children of the bound root and read_session carries its running snapshot.",
++			),
++			"supportsPromptImages?": doc(
++				"boolean",
++				"submit_prompt accepts image positions in content and stores only the inserted image bytes.",
++			),
++			"supportsWorkspaceControls?": doc(
++				"boolean",
++				"Read workspace model choices without activating a session and rename an exact stored root.",
++			),
 +			"supportsSessionBinding?": doc(
 +				"boolean",
 +				"The host can bind the exact file and native id to a live event stream.",
@@ -1001,7 +1826,7 @@ index 3ca4950ba87ff96a5a4464d612fec4994a00529a..8f840c6a1228950f0b509d5a0c630a95
  			"supportsBashExcludeFromContext?": doc(
  				"boolean",
  				"`bash` accepts `excludeFromContext`; require exactly true before sending excluded commands.",
-@@ -51,6 +57,15 @@ export const frameDefs = {
+@@ -51,6 +81,15 @@ export const frameDefs = {
  		},
  		"Terminal outcome of one accepted `prompt` / `abort_and_prompt`, keyed by request `id`.",
  	),
@@ -1017,6 +1842,26 @@ index 3ca4950ba87ff96a5a4464d612fec4994a00529a..8f840c6a1228950f0b509d5a0c630a95
  	SessionSettledEvent: doc(
  		{ type: "'session_settled'" },
  		"The session went quiet: the last run yielded and no background work can wake it.",
+@@ -235,8 +274,18 @@ export const frameDefs = {
+ 		{ type: UI, id: "string", method: "'ask'", questions: "AskQuestion[]", "timeout?": "number.integer" },
+ 		"Every question of one extension `ui.askDialog` call; sent only after `set_ask_dialog` enables it.",
+ 	),
++	BoundChoiceOption: { label: "string", value: "string" },
++	BoundChoice: { field: "string", question: "string", options: "BoundChoiceOption[]" },
+ 	FormUiRequest: doc(
+-		{ type: UI, id: "string", method: "'form'", html: "string", "timeout?": "number.integer" },
++		{
++			type: UI,
++			id: "string",
++			method: "'form'",
++			html: "string",
++			"timeout?": "number.integer",
++			"toolCallId?": "string",
++			"choice?": "BoundChoice",
++		},
+ 		"The HTML `<form>` of one `ui.formDialog` call (the `ask` tool or an extension); no opt-in is required.",
+ 	),
+ 	CancelUiRequest: doc(
 diff --git a/packages/coding-agent/src/modes/rpc/wire/index.ts b/packages/coding-agent/src/modes/rpc/wire/index.ts
 index 13eaed55e79daaa9c5489846334b7e22a1b1b18a..57954804aac428bbf4aecb6ccd55eb6f2e5f48ea 100644
 --- a/packages/coding-agent/src/modes/rpc/wire/index.ts
@@ -1030,30 +1875,73 @@ index 13eaed55e79daaa9c5489846334b7e22a1b1b18a..57954804aac428bbf4aecb6ccd55eb6f
  			"SessionSettledEvent",
  			"ExtensionError",
 diff --git a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts
-index 4f1dd54233870998bd70ce826c07385634304c27..108c7fd5919460fdbbab2418abc74e1c764152ef 100644
+index 4f1dd54233870998bd70ce826c07385634304c27..058d8ae9ecda8cd0b8722b178e9d9f7ff07d56fc 100644
 --- a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts
 +++ b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts
-@@ -872,6 +872,19 @@ export interface AvailableSlashCommand {
+@@ -413,6 +413,11 @@ export type TodoStatus = "pending" | "in_progress" | "completed" | "abandoned";
+ 
+ export type GoalOp = "get" | "create" | "resume" | "pause" | "drop";
+ 
++export interface PromptGoal {
++	action: "set" | "resume";
++	objective?: string;
++}
++
+ export type GoalStatus = "active" | "paused" | "budget-limited" | "complete" | "dropped";
+ 
+ export type SlashCommandSource = "builtin" | "skill" | "extension" | "custom" | "mcp_prompt" | "file";
+@@ -872,6 +877,50 @@ export interface AvailableSlashCommand {
  	subcommands?: SlashSubcommand[];
  }
  
++export interface WorkspaceProcessExit {
++	exitCode?: number;
++}
++
 +export interface WorkspaceJob {
 +	jobId: string;
 +	toolCallId: string;
 +	name: string;
 +	status: "running" | "completed" | "failed" | "cancelled";
++	process?: boolean;
++	exitStatus?: WorkspaceProcessExit;
 +}
 +
 +export interface WorkspaceSession {
 +	sessionFile: string;
 +	cwd: string;
 +	sessionId: string;
++	title?: string;
++}
++
++export interface WorkspaceModel {
++	provider: string;
++	id: string;
++}
++
++export interface HistoryPage {
++	snapshot: string;
++	offset: number;
++	total: number;
++	baseId: string | null;
++	next?: string;
++}
++
++export interface WorkspaceChild {
++	ownerSessionId: string;
++	run: number;
++	sessionFile: string;
++	id: string;
++	agent: string;
++	parentToolCallId: string;
++	detached: boolean;
++	status: SubagentLifecycleStatus;
 +}
 +
  /** OMP-native session entries in append order. */
  export interface SessionEntries {
  	entries: Record<string, unknown>[];
-@@ -1269,6 +1282,12 @@ export interface ReadyEvent {
+@@ -1269,6 +1318,24 @@ export interface ReadyEvent {
  	supportedProtocolVersions?: number[];
  	maxFrameBytes?: number;
  	maxReassembledFrameBytes?: number;
@@ -1061,12 +1949,24 @@ index 4f1dd54233870998bd70ce826c07385634304c27..108c7fd5919460fdbbab2418abc74e1c
 +	supportsPromptReceipts?: boolean;
 +	/** Workspace-scoped list, switch, snapshot, and close. */
 +	supportsSessionCatalog?: boolean;
++	/** Bound history can be read from a fixed branch cut, in ordered pages, or by inserted message id. */
++	supportsHistoryPages?: boolean;
++	/** The host can select single-choice asks when binding a workspace session. */
++	supportsBoundForms?: boolean;
++	/** When bound, a literal submission can start or resume one goal with its own turn. */
++	supportsGoalPrompts?: boolean;
++	/** Progress subscription emits owned direct children of the bound root and read_session carries its running snapshot. */
++	supportsWorkspaceChildren?: boolean;
++	/** submit_prompt accepts image positions in content and stores only the inserted image bytes. */
++	supportsPromptImages?: boolean;
++	/** Read workspace model choices without activating a session and rename an exact stored root. */
++	supportsWorkspaceControls?: boolean;
 +	/** The host can bind the exact file and native id to a live event stream. */
 +	supportsSessionBinding?: boolean;
  	/** `bash` accepts `excludeFromContext`; require exactly true before sending excluded commands. */
  	supportsBashExcludeFromContext?: boolean;
  }
-@@ -1298,6 +1317,16 @@ export interface PromptResultEvent {
+@@ -1298,6 +1365,16 @@ export interface PromptResultEvent {
  	error?: PromptError;
  }
  
@@ -1083,7 +1983,34 @@ index 4f1dd54233870998bd70ce826c07385634304c27..108c7fd5919460fdbbab2418abc74e1c
  /** The session went quiet: the last run yielded and no background work can wake it. */
  export interface SessionSettledEvent {
  	type: "session_settled";
-@@ -1788,7 +1817,7 @@ export interface HostUriSchemeDefinition {
+@@ -1562,6 +1639,17 @@ export interface AskUiRequest {
+ 	timeout?: number;
+ }
+ 
++export interface BoundChoiceOption {
++	label: string;
++	value: string;
++}
++
++export interface BoundChoice {
++	field: string;
++	question: string;
++	options: BoundChoiceOption[];
++}
++
+ /** The HTML `<form>` of one `ui.formDialog` call (the `ask` tool or an extension); no opt-in is required. */
+ export interface FormUiRequest {
+ 	type: "extension_ui_request";
+@@ -1569,6 +1657,8 @@ export interface FormUiRequest {
+ 	method: "form";
+ 	html: string;
+ 	timeout?: number;
++	toolCallId?: string;
++	choice?: BoundChoice;
+ }
+ 
+ /** Close the dialog opened by request `targetId`; a later answer to it is ignored. */
+@@ -1788,7 +1878,7 @@ export interface HostUriSchemeDefinition {
  }
  
  /** Unsolicited outbound frame (everything except responses and host tool/URI requests), discriminated by `type`. */
@@ -1092,7 +2019,7 @@ index 4f1dd54233870998bd70ce826c07385634304c27..108c7fd5919460fdbbab2418abc74e1c
  
  /** Any frame the server writes to stdout (after reassembling `rpc_chunk` sequences), discriminated by `type`. */
  export type RpcServerFrame = RpcResponse | RpcHostRequest | RpcNotification;
-@@ -1801,6 +1830,21 @@ export interface NegotiateProtocolResult {
+@@ -1801,6 +1891,22 @@ export interface NegotiateProtocolResult {
  	protocolVersion: number;
  }
  
@@ -1102,6 +2029,7 @@ index 4f1dd54233870998bd70ce826c07385634304c27..108c7fd5919460fdbbab2418abc74e1c
 +	/** Images attached to the message. */
 +	images?: ImageContent[];
 +	idempotencyKey?: string;
++	goalControl?: PromptGoal;
 +	content?: Record<string, unknown>[];
 +}
 +
@@ -1114,7 +2042,7 @@ index 4f1dd54233870998bd70ce826c07385634304c27..108c7fd5919460fdbbab2418abc74e1c
  export interface PromptParams {
  	message: string;
  	/** Images attached to the message. */
-@@ -1839,6 +1883,52 @@ export interface AbortAndDeliverQueueResult {
+@@ -1839,6 +1945,85 @@ export interface AbortAndDeliverQueueResult {
  	aborted: boolean;
  }
  
@@ -1132,12 +2060,14 @@ index 4f1dd54233870998bd70ce826c07385634304c27..108c7fd5919460fdbbab2418abc74e1c
 +	sessionFile: string;
 +	sessionId: string;
 +	bindingId: string;
++	choiceForms?: boolean;
 +}
 +
 +export interface BindSessionResult {
 +	sessionFile: string;
 +	sessionId: string;
 +	bindingId: string;
++	choiceForms?: boolean;
 +}
 +
 +export interface ListSessionsResult {
@@ -1145,8 +2075,37 @@ index 4f1dd54233870998bd70ce826c07385634304c27..108c7fd5919460fdbbab2418abc74e1c
 +	sessions: WorkspaceSession[];
 +}
 +
++export interface WorkspaceOptionsParams {
++	sessionFile?: string;
++	sessionId?: string;
++}
++
++export interface WorkspaceOptionsResult {
++	cwd: string;
++	models: WorkspaceModel[];
++	sessionFile?: string;
++	sessionId?: string;
++	current?: WorkspaceModel;
++}
++
++export interface RenameSessionParams {
++	sessionFile: string;
++	sessionId: string;
++	title: string;
++}
++
++export interface RenameSessionResult {
++	sessionFile: string;
++	sessionId: string;
++	title: string;
++}
++
 +export interface ReadSessionParams {
 +	sessionFile: string;
++	paged?: boolean;
++	afterId?: string;
++	messageId?: string;
++	cursor?: string;
 +}
 +
 +export interface ReadSessionResult {
@@ -1158,6 +2117,8 @@ index 4f1dd54233870998bd70ce826c07385634304c27..108c7fd5919460fdbbab2418abc74e1c
 +	running: boolean;
 +	settled: boolean;
 +	jobs?: WorkspaceJob[];
++	children?: WorkspaceChild[];
++	page?: HistoryPage;
 +}
 +
 +export interface CloseSessionParams {
@@ -1167,7 +2128,7 @@ index 4f1dd54233870998bd70ce826c07385634304c27..108c7fd5919460fdbbab2418abc74e1c
  export interface NewSessionParams {
  	parentSession?: string;
  	sessionId?: string;
-@@ -2076,6 +2166,7 @@ export interface ExportHtmlResult {
+@@ -2076,6 +2261,7 @@ export interface ExportHtmlResult {
  export interface SwitchSessionParams {
  	sessionPath?: string;
  	sessionId?: string;
@@ -1175,7 +2136,7 @@ index 4f1dd54233870998bd70ce826c07385634304c27..108c7fd5919460fdbbab2418abc74e1c
  	provider?: string;
  	modelId?: string;
  }
-@@ -2199,6 +2290,7 @@ export interface GetBtwHistoryResult {
+@@ -2199,6 +2385,7 @@ export interface GetBtwHistoryResult {
  /** Every RPC command's parameters and successful response `data`. */
  export interface RpcWireCommands {
  	negotiate_protocol: { params: NegotiateProtocolParams; result: NegotiateProtocolResult };
@@ -1183,23 +2144,25 @@ index 4f1dd54233870998bd70ce826c07385634304c27..108c7fd5919460fdbbab2418abc74e1c
  	prompt: { params: PromptParams; result: PromptAck };
  	steer: { params: SteerParams; result: undefined };
  	follow_up: { params: FollowUpParams; result: undefined };
-@@ -2209,6 +2301,11 @@ export interface RpcWireCommands {
+@@ -2209,6 +2396,13 @@ export interface RpcWireCommands {
  	abort_and_restore_queue: { params: undefined; result: AbortAndRestoreQueueResult };
  	abort_and_deliver_queue: { params: undefined; result: AbortAndDeliverQueueResult };
  	resume: { params: undefined; result: undefined };
 +	lookup_submission: { params: LookupSubmissionParams; result: LookupSubmissionResult };
 +	bind_session: { params: BindSessionParams; result: BindSessionResult };
 +	list_sessions: { params: undefined; result: ListSessionsResult };
++	workspace_options: { params: WorkspaceOptionsParams; result: WorkspaceOptionsResult };
++	rename_session: { params: RenameSessionParams; result: RenameSessionResult };
 +	read_session: { params: ReadSessionParams; result: ReadSessionResult };
 +	close_session: { params: CloseSessionParams; result: CancellationResult };
  	new_session: { params: NewSessionParams; result: CancellationResult };
  	clear_context: { params: undefined; result: ClearContextResult };
  	open_session: { params: OpenSessionParams; result: OpenSessionResult };
 diff --git a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json
-index cdeee94d88469ce641deff681834705f3e4e8cd7..c439af8f13a856a732fbae92a515c1626e9310c0 100644
+index cdeee94d88469ce641deff681834705f3e4e8cd7..43da313dc539aa0cbaf1212175ae2a04fddeac38 100644
 --- a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json
 +++ b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json
-@@ -20,6 +20,17 @@
+@@ -20,6 +20,19 @@
  				"completion": null,
  				"clientOmit": []
  			},
@@ -1212,12 +2175,14 @@ index cdeee94d88469ce641deff681834705f3e4e8cd7..c439af8f13a856a732fbae92a515c162
 +				"unwrap": null,
 +				"timeoutMs": null,
 +				"completion": null,
-+				"clientOmit": []
++				"clientOmit": [
++					"goalControl"
++				]
 +			},
  			{
  				"name": "prompt",
  				"doc": "Submit a prompt; acknowledged once admitted, completed by its `prompt_result`.",
-@@ -130,6 +141,61 @@
+@@ -130,6 +143,83 @@
  				"completion": null,
  				"clientOmit": []
  			},
@@ -1255,6 +2220,28 @@ index cdeee94d88469ce641deff681834705f3e4e8cd7..c439af8f13a856a732fbae92a515c162
 +				"clientOmit": []
 +			},
 +			{
++				"name": "workspace_options",
++				"doc": "Read available chat models and the selection for a new session or an exact root without opening it.",
++				"params": "WorkspaceOptionsParams",
++				"result": "WorkspaceOptionsResult",
++				"nullable": false,
++				"unwrap": null,
++				"timeoutMs": null,
++				"completion": null,
++				"clientOmit": []
++			},
++			{
++				"name": "rename_session",
++				"doc": "Rename an exact stored root and verify the title from its catalog.",
++				"params": "RenameSessionParams",
++				"result": "RenameSessionResult",
++				"nullable": false,
++				"unwrap": null,
++				"timeoutMs": null,
++				"completion": null,
++				"clientOmit": []
++			},
++			{
 +				"name": "read_session",
 +				"doc": "Read the current transcript and activity at one cut, checking its exact file.",
 +				"params": "ReadSessionParams",
@@ -1279,10 +2266,43 @@ index cdeee94d88469ce641deff681834705f3e4e8cd7..c439af8f13a856a732fbae92a515c162
  			{
  				"name": "new_session",
  				"doc": "Start a new session. `sessionId` names it in place of a minted id: a lowercase UUID no other session carries, else the request fails and the current session stays.",
-@@ -3829,6 +3895,54 @@
+@@ -2413,6 +2503,24 @@
+ 			],
+ 			"type": "string"
+ 		},
++		"PromptGoal": {
++			"type": "object",
++			"properties": {
++				"action": {
++					"enum": [
++						"set",
++						"resume"
++					],
++					"type": "string"
++				},
++				"objective": {
++					"type": "string"
++				}
++			},
++			"required": [
++				"action"
++			]
++		},
+ 		"GoalStatus": {
+ 			"enum": [
+ 				"active",
+@@ -3829,6 +3937,158 @@
  				"source"
  			]
  		},
++		"WorkspaceProcessExit": {
++			"type": "object",
++			"properties": {
++				"exitCode": {
++					"type": "integer"
++				}
++			}
++		},
 +		"WorkspaceJob": {
 +			"type": "object",
 +			"properties": {
@@ -1303,6 +2323,12 @@ index cdeee94d88469ce641deff681834705f3e4e8cd7..c439af8f13a856a732fbae92a515c162
 +						"cancelled"
 +					],
 +					"type": "string"
++				},
++				"process": {
++					"type": "boolean"
++				},
++				"exitStatus": {
++					"$ref": "#/$defs/WorkspaceProcessExit"
 +				}
 +			},
 +			"required": [
@@ -1323,6 +2349,9 @@ index cdeee94d88469ce641deff681834705f3e4e8cd7..c439af8f13a856a732fbae92a515c162
 +				},
 +				"sessionId": {
 +					"type": "string"
++				},
++				"title": {
++					"type": "string"
 +				}
 +			},
 +			"required": [
@@ -1331,10 +2360,97 @@ index cdeee94d88469ce641deff681834705f3e4e8cd7..c439af8f13a856a732fbae92a515c162
 +				"sessionId"
 +			]
 +		},
++		"WorkspaceModel": {
++			"type": "object",
++			"properties": {
++				"provider": {
++					"type": "string"
++				},
++				"id": {
++					"type": "string"
++				}
++			},
++			"required": [
++				"provider",
++				"id"
++			]
++		},
++		"HistoryPage": {
++			"type": "object",
++			"properties": {
++				"snapshot": {
++					"type": "string"
++				},
++				"offset": {
++					"type": "integer"
++				},
++				"total": {
++					"type": "integer"
++				},
++				"baseId": {
++					"anyOf": [
++						{
++							"type": "string"
++						},
++						{
++							"type": "null"
++						}
++					]
++				},
++				"next": {
++					"type": "string"
++				}
++			},
++			"required": [
++				"snapshot",
++				"offset",
++				"total",
++				"baseId"
++			]
++		},
++		"WorkspaceChild": {
++			"type": "object",
++			"properties": {
++				"ownerSessionId": {
++					"type": "string"
++				},
++				"run": {
++					"type": "integer"
++				},
++				"sessionFile": {
++					"type": "string"
++				},
++				"id": {
++					"type": "string"
++				},
++				"agent": {
++					"type": "string"
++				},
++				"parentToolCallId": {
++					"type": "string"
++				},
++				"detached": {
++					"type": "boolean"
++				},
++				"status": {
++					"$ref": "#/$defs/SubagentLifecycleStatus"
++				}
++			},
++			"required": [
++				"ownerSessionId",
++				"run",
++				"sessionFile",
++				"id",
++				"agent",
++				"parentToolCallId",
++				"detached",
++				"status"
++			]
++		},
  		"SessionEntries": {
  			"type": "object",
  			"properties": {
-@@ -5169,6 +5283,18 @@
+@@ -5169,6 +5429,42 @@
  				"maxReassembledFrameBytes": {
  					"type": "integer"
  				},
@@ -1346,6 +2462,30 @@ index cdeee94d88469ce641deff681834705f3e4e8cd7..c439af8f13a856a732fbae92a515c162
 +					"type": "boolean",
 +					"description": "Workspace-scoped list, switch, snapshot, and close."
 +				},
++				"supportsHistoryPages": {
++					"type": "boolean",
++					"description": "Bound history can be read from a fixed branch cut, in ordered pages, or by inserted message id."
++				},
++				"supportsBoundForms": {
++					"type": "boolean",
++					"description": "The host can select single-choice asks when binding a workspace session."
++				},
++				"supportsGoalPrompts": {
++					"type": "boolean",
++					"description": "When bound, a literal submission can start or resume one goal with its own turn."
++				},
++				"supportsWorkspaceChildren": {
++					"type": "boolean",
++					"description": "Progress subscription emits owned direct children of the bound root and read_session carries its running snapshot."
++				},
++				"supportsPromptImages": {
++					"type": "boolean",
++					"description": "submit_prompt accepts image positions in content and stores only the inserted image bytes."
++				},
++				"supportsWorkspaceControls": {
++					"type": "boolean",
++					"description": "Read workspace model choices without activating a session and rename an exact stored root."
++				},
 +				"supportsSessionBinding": {
 +					"type": "boolean",
 +					"description": "The host can bind the exact file and native id to a live event stream."
@@ -1353,7 +2493,7 @@ index cdeee94d88469ce641deff681834705f3e4e8cd7..c439af8f13a856a732fbae92a515c162
  				"supportsBashExcludeFromContext": {
  					"type": "boolean",
  					"description": "`bash` accepts `excludeFromContext`; require exactly true before sending excluded commands."
-@@ -5248,6 +5374,51 @@
+@@ -5248,6 +5544,51 @@
  			],
  			"description": "Terminal outcome of one accepted `prompt` / `abort_and_prompt`, keyed by request `id`."
  		},
@@ -1405,7 +2545,70 @@ index cdeee94d88469ce641deff681834705f3e4e8cd7..c439af8f13a856a732fbae92a515c162
  		"SessionSettledEvent": {
  			"type": "object",
  			"properties": {
-@@ -6800,6 +6971,9 @@
+@@ -6043,10 +6384,47 @@
+ 			],
+ 			"description": "Every question of one extension `ui.askDialog` call; sent only after `set_ask_dialog` enables it."
+ 		},
+-		"FormUiRequest": {
++		"BoundChoiceOption": {
+ 			"type": "object",
+ 			"properties": {
+-				"type": {
++				"label": {
++					"type": "string"
++				},
++				"value": {
++					"type": "string"
++				}
++			},
++			"required": [
++				"label",
++				"value"
++			]
++		},
++		"BoundChoice": {
++			"type": "object",
++			"properties": {
++				"field": {
++					"type": "string"
++				},
++				"question": {
++					"type": "string"
++				},
++				"options": {
++					"type": "array",
++					"items": {
++						"$ref": "#/$defs/BoundChoiceOption"
++					}
++				}
++			},
++			"required": [
++				"field",
++				"question",
++				"options"
++			]
++		},
++		"FormUiRequest": {
++			"type": "object",
++			"properties": {
++				"type": {
+ 					"const": "extension_ui_request"
+ 				},
+ 				"id": {
+@@ -6060,6 +6438,12 @@
+ 				},
+ 				"timeout": {
+ 					"type": "integer"
++				},
++				"toolCallId": {
++					"type": "string"
++				},
++				"choice": {
++					"$ref": "#/$defs/BoundChoice"
+ 				}
+ 			},
+ 			"required": [
+@@ -6800,6 +7184,9 @@
  				{
  					"$ref": "#/$defs/ReadyEvent"
  				},
@@ -1415,7 +2618,7 @@ index cdeee94d88469ce641deff681834705f3e4e8cd7..c439af8f13a856a732fbae92a515c162
  				{
  					"$ref": "#/$defs/PromptResultEvent"
  				},
-@@ -6911,6 +7085,58 @@
+@@ -6911,6 +7298,61 @@
  				"protocolVersion"
  			]
  		},
@@ -1437,6 +2640,9 @@ index cdeee94d88469ce641deff681834705f3e4e8cd7..c439af8f13a856a732fbae92a515c162
 +				},
 +				"idempotencyKey": {
 +					"type": "string"
++				},
++				"goalControl": {
++					"$ref": "#/$defs/PromptGoal"
 +				},
 +				"content": {
 +					"type": "array",
@@ -1474,7 +2680,7 @@ index cdeee94d88469ce641deff681834705f3e4e8cd7..c439af8f13a856a732fbae92a515c162
  		"PromptParams": {
  			"type": "object",
  			"properties": {
-@@ -7023,6 +7249,174 @@
+@@ -7023,6 +7465,277 @@
  				"aborted"
  			]
  		},
@@ -1526,6 +2732,9 @@ index cdeee94d88469ce641deff681834705f3e4e8cd7..c439af8f13a856a732fbae92a515c162
 +				},
 +				"bindingId": {
 +					"type": "string"
++				},
++				"choiceForms": {
++					"type": "boolean"
 +				}
 +			},
 +			"required": [
@@ -1545,6 +2754,9 @@ index cdeee94d88469ce641deff681834705f3e4e8cd7..c439af8f13a856a732fbae92a515c162
 +				},
 +				"bindingId": {
 +					"type": "string"
++				},
++				"choiceForms": {
++					"type": "boolean"
 +				}
 +			},
 +			"required": [
@@ -1571,10 +2783,98 @@ index cdeee94d88469ce641deff681834705f3e4e8cd7..c439af8f13a856a732fbae92a515c162
 +				"sessions"
 +			]
 +		},
++		"WorkspaceOptionsParams": {
++			"type": "object",
++			"properties": {
++				"sessionFile": {
++					"type": "string"
++				},
++				"sessionId": {
++					"type": "string"
++				}
++			}
++		},
++		"WorkspaceOptionsResult": {
++			"type": "object",
++			"properties": {
++				"cwd": {
++					"type": "string"
++				},
++				"models": {
++					"type": "array",
++					"items": {
++						"$ref": "#/$defs/WorkspaceModel"
++					}
++				},
++				"sessionFile": {
++					"type": "string"
++				},
++				"sessionId": {
++					"type": "string"
++				},
++				"current": {
++					"$ref": "#/$defs/WorkspaceModel"
++				}
++			},
++			"required": [
++				"cwd",
++				"models"
++			]
++		},
++		"RenameSessionParams": {
++			"type": "object",
++			"properties": {
++				"sessionFile": {
++					"type": "string"
++				},
++				"sessionId": {
++					"type": "string"
++				},
++				"title": {
++					"type": "string"
++				}
++			},
++			"required": [
++				"sessionFile",
++				"sessionId",
++				"title"
++			]
++		},
++		"RenameSessionResult": {
++			"type": "object",
++			"properties": {
++				"sessionFile": {
++					"type": "string"
++				},
++				"sessionId": {
++					"type": "string"
++				},
++				"title": {
++					"type": "string"
++				}
++			},
++			"required": [
++				"sessionFile",
++				"sessionId",
++				"title"
++			]
++		},
 +		"ReadSessionParams": {
 +			"type": "object",
 +			"properties": {
 +				"sessionFile": {
++					"type": "string"
++				},
++				"paged": {
++					"type": "boolean"
++				},
++				"afterId": {
++					"type": "string"
++				},
++				"messageId": {
++					"type": "string"
++				},
++				"cursor": {
 +					"type": "string"
 +				}
 +			},
@@ -1623,6 +2923,15 @@ index cdeee94d88469ce641deff681834705f3e4e8cd7..c439af8f13a856a732fbae92a515c162
 +					"items": {
 +						"$ref": "#/$defs/WorkspaceJob"
 +					}
++				},
++				"children": {
++					"type": "array",
++					"items": {
++						"$ref": "#/$defs/WorkspaceChild"
++					}
++				},
++				"page": {
++					"$ref": "#/$defs/HistoryPage"
 +				}
 +			},
 +			"required": [
@@ -1649,7 +2958,7 @@ index cdeee94d88469ce641deff681834705f3e4e8cd7..c439af8f13a856a732fbae92a515c162
  		"NewSessionParams": {
  			"type": "object",
  			"properties": {
-@@ -7704,6 +8098,9 @@
+@@ -7704,6 +8417,9 @@
  				"sessionId": {
  					"type": "string"
  				},
@@ -1660,20 +2969,49 @@ index cdeee94d88469ce641deff681834705f3e4e8cd7..c439af8f13a856a732fbae92a515c162
  					"type": "string"
  				},
 diff --git a/packages/coding-agent/src/modes/rpc/wire/state.ts b/packages/coding-agent/src/modes/rpc/wire/state.ts
-index c4f443c579751f4c22488c76d6f8cd4f66ef49b3..f7544b5ea4dab61ecaf8a49c30bad7a23ec4c6e7 100644
+index c4f443c579751f4c22488c76d6f8cd4f66ef49b3..932307f666142ed6db938dd93142e46a4cd33a33 100644
 --- a/packages/coding-agent/src/modes/rpc/wire/state.ts
 +++ b/packages/coding-agent/src/modes/rpc/wire/state.ts
-@@ -444,6 +444,13 @@ export const stateDefs = {
+@@ -21,6 +21,7 @@ export const stateDefs = {
+ 	),
+ 	TodoStatus: "'pending' | 'in_progress' | 'completed' | 'abandoned'",
+ 	GoalOp: "'get' | 'create' | 'resume' | 'pause' | 'drop'",
++	PromptGoal: { action: "'set' | 'resume'", "objective?": "string" },
+ 	GoalStatus: "'active' | 'paused' | 'budget-limited' | 'complete' | 'dropped'",
+ 	SlashCommandSource: "'builtin' | 'skill' | 'extension' | 'custom' | 'mcp_prompt' | 'file'",
+ 	SubagentSubscriptionLevel: doc(
+@@ -444,6 +445,34 @@ export const stateDefs = {
  		"subcommands?": "SlashSubcommand[]",
  		source: "SlashCommandSource",
  	},
++	WorkspaceProcessExit: { "exitCode?": "number.integer" },
 +	WorkspaceJob: {
 +		jobId: "string",
 +		toolCallId: "string",
 +		name: "string",
 +		status: "'running' | 'completed' | 'failed' | 'cancelled'",
++		"process?": "boolean",
++		"exitStatus?": "WorkspaceProcessExit",
 +	},
-+	WorkspaceSession: { sessionFile: "string", cwd: "string", sessionId: "string" },
++	WorkspaceSession: { sessionFile: "string", cwd: "string", sessionId: "string", "title?": "string" },
++	WorkspaceModel: { provider: "string", id: "string" },
++	HistoryPage: {
++		snapshot: "string",
++		offset: "number.integer",
++		total: "number.integer",
++		baseId: "string | null",
++		"next?": "string",
++	},
++	WorkspaceChild: {
++		ownerSessionId: "string",
++		run: "number.integer",
++		sessionFile: "string",
++		id: "string",
++		agent: "string",
++		parentToolCallId: "string",
++		detached: "boolean",
++		status: "SubagentLifecycleStatus",
++	},
  	SessionEntries: doc(
  		{ entries: `${JSON_OBJECT}[]`, leafId: "string | null" },
  		"OMP-native session entries in append order.",
@@ -1691,7 +3029,7 @@ index 87480ecba8cea8a52b17b505aa3647d9589f0872..83cdffd74ddb0ba54a3817d87bb6cf70
  	richText?: readonly RichTextPart[];
  	/** Original submission time when the host has already displayed the prompt. */
 diff --git a/packages/coding-agent/src/session/agent-session.ts b/packages/coding-agent/src/session/agent-session.ts
-index d67586ec7dee5fca17f4b41cff8360aae6fb22dc..ff55016bbc273957758edf53763e35cfb9684cea 100644
+index d67586ec7dee5fca17f4b41cff8360aae6fb22dc..840c6998c0afb99750ddc5c867b66e58ba0adf78 100644
 --- a/packages/coding-agent/src/session/agent-session.ts
 +++ b/packages/coding-agent/src/session/agent-session.ts
 @@ -1739,6 +1739,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
@@ -1745,7 +3083,19 @@ index d67586ec7dee5fca17f4b41cff8360aae6fb22dc..ff55016bbc273957758edf53763e35cf
  			if (fileMentions.length > 0) {
  				const autoResizeImages = !cfgImagesNoAutoResize.get(this.settings);
  				const fileMentionMessages = await generateFileMentionMessages(fileMentions, this.sessionManager.getCwd(), {
-@@ -18009,6 +18019,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -15521,6 +15531,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 		return this.#agentKind === "main" && cfgModelRoleStorage.get(this.settings) === "session";
+ 	}
+ 
++	/** Read-only model for an empty transcript. Never reset the running session to query it. */
++	getNewSessionModel(): Model | undefined {
++		return this.#startsTranscriptsFresh() ? this.#freshModelSelection().model : this.model;
++	}
++
+ 	/** Replace the runtime role overrides (the layer launch flags live in) with `roles`, or drop them. */
+ 	#setModelRoleOverrides(roles: unknown): void {
+ 		if (isRecord(roles)) cfgModelRoles.override(this.settings, { ...(roles as Record<string, string>) });
+@@ -18009,6 +18024,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  	async switchSession(
  		sessionPath: string,
  		options?: {
@@ -1754,7 +3104,7 @@ index d67586ec7dee5fca17f4b41cff8360aae6fb22dc..ff55016bbc273957758edf53763e35cf
  			onCwdChange?: (newCwd: string, previousCwd: string) => Promise<boolean>;
  			/** Collab snapshot adoption keeps the guest's process cwd and marks the replica runtime-only. */
  			preserveLocalCwd?: boolean;
-@@ -18146,7 +18158,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -18146,7 +18163,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  			// failure or refusal never leaves a window where another process can claim it.
  			previousSessionClaim = this.sessionManager.takeSessionClaim();
  			claimTaken = true;
@@ -1793,7 +3143,7 @@ index 0e75da915afa0fc606f3a6f2a502579cacdd44ee..a150c2d13af65cb6b42b0c4aa2504b68
  
  /**
 diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
-index 3e39a15e256bcd26c4760aad48dced94048197a9..c798da74ccd61813860fefeb16a0ff5e34bcdcd1 100644
+index 3e39a15e256bcd26c4760aad48dced94048197a9..31154137636d631f5f10d05fe4ce6939f73c65ad 100644
 --- a/packages/coding-agent/src/session/session-manager.ts
 +++ b/packages/coding-agent/src/session/session-manager.ts
 @@ -1323,6 +1323,12 @@ export class ForkSourceNotFoundError extends Error {
@@ -1873,7 +3223,34 @@ index 3e39a15e256bcd26c4760aad48dced94048197a9..c798da74ccd61813860fefeb16a0ff5e
  		return sessionFile;
  	}
  
-@@ -4756,8 +4782,43 @@ export class SessionManager {
+@@ -4651,13 +4677,14 @@ export class SessionManager {
+ 	static async renameSessionTitle(
+ 		sessionPath: string,
+ 		title: string,
+-		options?: { cwd?: string },
++		options?: { cwd?: string; expectedSessionId?: string },
+ 	): Promise<string | null> {
+ 		const storage = new FileSessionStorage();
+ 		// The header id is what the lease is keyed on; a null claim means
+ 		// another live process owns the session, so leave it alone.
+ 		const sessionId = await readSessionHeaderId(sessionPath);
+-		if (!sessionId) return null;
++		if (!sessionId || (options?.expectedSessionId !== undefined && sessionId !== options.expectedSessionId))
++			return null;
+ 		const probe = storage.claimSession(sessionId, sessionPath);
+ 		if (!probe) return null;
+ 		let manager: SessionManager | undefined;
+@@ -4667,7 +4694,8 @@ export class SessionManager {
+ 				suppressBreadcrumb: true,
+ 				throwIfMissing: true,
+ 			});
+-			if (manager.getSessionFile() !== sessionPath) return null;
++			if (manager.getSessionFile() !== sessionPath || manager.getSessionId() !== sessionId) return null;
++			if (options?.expectedSessionId !== undefined && manager.getCwd() !== options.cwd) return null;
+ 			if (!(await manager.setSessionName(title, "user"))) return null;
+ 			return manager.getSessionName() ?? null;
+ 		} finally {
+@@ -4756,8 +4784,48 @@ export class SessionManager {
  			| BashExecutionMessage
  			| PythonExecutionMessage
  			| FileMentionMessage,
@@ -1890,13 +3267,13 @@ index 3e39a15e256bcd26c4760aad48dced94048197a9..c798da74ccd61813860fefeb16a0ff5e
 +		if (message.role === "user" && submittedContent) {
 +			// Input hooks and secret replacement can change a submission before
 +			// insertion. Keep block boundaries only for an identical safe projection.
-+			const text =
-+				typeof message.content === "string"
-+					? message.content
-+					: message.content.length === 1 && message.content[0]?.type === "text"
-+						? message.content[0].text
-+						: undefined;
++			const inserted =
++				typeof message.content === "string" ? [{ type: "text" as const, text: message.content }] : message.content;
++			const texts = inserted.filter(block => block.type === "text");
++			const images = inserted.filter(block => block.type === "image");
++			const text = texts.length < 2 ? (texts[0]?.text ?? "") : undefined;
 +			const projection = submittedContent
++				.filter(block => block.type !== "image")
 +				.map(block =>
 +					block.type === "text"
 +						? block.text
@@ -1910,25 +3287,382 @@ index 3e39a15e256bcd26c4760aad48dced94048197a9..c798da74ccd61813860fefeb16a0ff5e
 +							}),
 +				)
 +				.join("\n");
-+			if (text === projection && (submittedContent.length > 1 || submittedContent[0]?.type === "resource_link")) {
++			// Store only positions. The replay image comes from the inserted message after native conversion.
++			if (
++				text === projection &&
++				images.length === submittedContent.filter(block => block.type === "image").length &&
++				(submittedContent.length > 1 || submittedContent[0]?.type !== "text")
++			) {
 +				entry.submittedContent = submittedContent;
 +			}
 +		}
  		this.#recordEntry(entry);
  		return entry.id;
  	}
+diff --git a/packages/coding-agent/src/task/index.ts b/packages/coding-agent/src/task/index.ts
+index 3b51677285c9039cc183e32c50e89a38b7e53913..726c7ba4f3c396819c91d4a83ccd9ddd57d3a0de 100644
+--- a/packages/coding-agent/src/task/index.ts
++++ b/packages/coding-agent/src/task/index.ts
+@@ -1379,7 +1379,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
+ 		// oxlint-disable-next-line prefer-const -- read by buildAsyncDetails before assignment
+ 		let syncOutputPaths: string[] | undefined;
+ 		let syncProjectAgentsDir: string | null = null;
+-		const buildAsyncDetails = (jobId = primaryJobId): TaskToolDetails => {
++		const buildAsyncDetails = (jobId = primaryJobId, wakeOf?: string): TaskToolDetails => {
+ 			const progress = spawns.map(spawn => {
+ 				const wake = wakeRuns.get(spawn.agentId);
+ 				return wake ? { ...wake.progress, status: wake.state } : { ...spawn.progress };
+@@ -1394,6 +1394,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
+ 				async: {
+ 					state: asyncCallState(spawns, progress),
+ 					jobId,
++					...(wakeOf !== undefined ? { wakeOf } : {}),
+ 					...(started.length > 1 ? { jobIds: started.map(entry => entry.jobId) } : {}),
+ 					type: "task",
+ 				},
+@@ -1427,7 +1428,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
+ 				started.push({ agentId: spawn.agentId, jobId });
+ 				this.#setWakeJobSink(manager, jobId, spawn.agentId, update => {
+ 					wakeRuns.set(spawn.agentId, update);
+-					onUpdate?.({ content: [{ type: "text", text: update.text }], details: buildAsyncDetails(update.jobId) });
++					onUpdate?.({
++						content: [{ type: "text", text: update.text }],
++						details: buildAsyncDetails(update.jobId, jobId),
++					});
+ 				});
+ 			} catch (error) {
+ 				const message = error instanceof Error ? error.message : String(error);
+@@ -1830,6 +1834,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
+ 			{
+ 				id: agentId,
+ 				agentId,
++				toolCallId,
+ 				queued: true,
+ 				ownerId: this.session.getAgentId?.() ?? undefined,
+ 				deliveryGroup: options.deliveryGroup,
+diff --git a/packages/coding-agent/src/task/task-details.ts b/packages/coding-agent/src/task/task-details.ts
+index d79dc781f4d822273c877af6ed503211497da347..0e49a97fd24a12bd9d1fe27098d6ec94cab3861f 100644
+--- a/packages/coding-agent/src/task/task-details.ts
++++ b/packages/coding-agent/src/task/task-details.ts
+@@ -412,6 +412,8 @@ export interface TaskToolDetails {
+ 		state: "running" | "completed" | "failed";
+ 		jobId: string;
+ 		jobIds?: readonly string[];
++		/** Original registered job for a later wake. jobIds remains the initial batch. */
++		wakeOf?: string;
+ 		type: "task";
+ 	};
+ }
+diff --git a/packages/coding-agent/src/tools/ask.ts b/packages/coding-agent/src/tools/ask.ts
+index 6722727f563a25b0edc9b4e04a18edd04a9f7355..448e61a9729ba57214eeb8ef6c5c9d2375fcf47d 100644
+--- a/packages/coding-agent/src/tools/ask.ts
++++ b/packages/coding-agent/src/tools/ask.ts
+@@ -573,7 +573,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
+ 	}
+ 
+ 	async execute(
+-		_toolCallId: string,
++		toolCallId: string,
+ 		params: AskParams,
+ 		signal?: AbortSignal,
+ 		_onUpdate?: AgentToolUpdateCallback<AskToolDetails>,
+@@ -674,6 +674,8 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
+ 				const formDialog = extensionUi.formDialog.bind(extensionUi);
+ 				answered = await untilAborted(dialogSignal, () =>
+ 					formDialog(html, {
++						toolCallId,
++						...(context.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
+ 						timeout,
+ 						signal: dialogSignal,
+ 						acceptImages: true,
+diff --git a/packages/coding-agent/src/tools/bash.ts b/packages/coding-agent/src/tools/bash.ts
+index 9a91b50db03211ede035eec78b79e76df5eea2cb..2124bb2f48c9213418847f95cb12a5a98387bdbb 100644
+--- a/packages/coding-agent/src/tools/bash.ts
++++ b/packages/coding-agent/src/tools/bash.ts
+@@ -1887,6 +1887,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
+ 					}
+ 					await report(finalText, {
+ 						...latestProgressDetails,
++						exitCode: result.exitCode,
+ 						async: { state: "completed", jobId, type: "bash" },
+ 					});
+ 					return finalText;
+diff --git a/packages/coding-agent/test/rpc-children.test.ts b/packages/coding-agent/test/rpc-children.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..4cbfda748a02b42f4fd1ccb67a29002fd9004b5d
+--- /dev/null
++++ b/packages/coding-agent/test/rpc-children.test.ts
+@@ -0,0 +1,55 @@
++import { expect, test } from "bun:test";
++import { WorkspaceChildren } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-children";
++import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
++import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
++import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
++import { TempDir } from "@oh-my-pi/pi-utils";
++
++test("a registered kept-alive child has one run per start edge and matching ends", async () => {
++	await using dir = await TempDir.create("rpc-child-run-");
++	const registry = AgentRegistry.global();
++	const manager = SessionManager.inMemory();
++	const root = {
++		sessionId: "root",
++		instanceKey: "parent-key",
++		sessionManager: manager,
++		sessionFile: dir.join("root.jsonl"),
++	} as AgentSession;
++	const child = {
++		id: crypto.randomUUID(),
++		agent: "task",
++		agentSource: "bundled" as const,
++		parentToolCallId: "call",
++		sessionFile: dir.join("child.jsonl"),
++		index: 0,
++		detached: true,
++		status: "started" as const,
++	};
++	const link = new WorkspaceChildren(root);
++	link.started("call");
++	expect(link.observe(child)).toBeUndefined();
++	registry.register({
++		id: child.id,
++		displayName: child.id,
++		kind: "sub",
++		parentId: "root",
++		parentSessionKey: root.instanceKey,
++		sessionFile: child.sessionFile,
++		session: null,
++	});
++	try {
++		const first = link.observe(child);
++		expect(first?.run).toBe(1);
++		expect(link.observe(child)).toBeUndefined();
++		expect(link.observe({ ...child, status: "completed" })?.run).toBe(1);
++		expect(link.observe({ ...child, status: "failed" })).toBeUndefined();
++		expect(link.observe(child)?.run).toBe(2);
++		expect(link.observe({ ...child, status: "failed" })?.run).toBe(2);
++		expect(
++			manager.getEntries().filter(entry => entry.type === "custom" && entry.customType === "rpc_child_state"),
++		).toHaveLength(4);
++	} finally {
++		registry.unregister(child.id);
++		await manager.close();
++	}
++});
+diff --git a/packages/coding-agent/test/rpc-extension-ui.test.ts b/packages/coding-agent/test/rpc-extension-ui.test.ts
+index f764678688fa2832fc52b88aa7f6e3bdf85fe573..eb4fa17fccf6a8f0742cb10bdc13baf39b883e7b 100644
+--- a/packages/coding-agent/test/rpc-extension-ui.test.ts
++++ b/packages/coding-agent/test/rpc-extension-ui.test.ts
+@@ -771,6 +771,76 @@ const DEPLOY_DEFAULTS = {
+ const FRAME_LIMIT = MAX_RPC_FRAME_BYTES - 1;
+ 
+ describe("RPC form dialog", () => {
++	const select =
++		'<label>Color?<select name="color"><option value="r">Red</option><option value="g">Green</option></select></label>';
++	it("preserves the full context of a bound choice including text following the select", async () => {
++		const dialog = dialogHarness();
++		const html =
++			"<form><fieldset><legend>Workspace preferences</legend><p>Applies to all projects permanently.</p>" +
++			select +
++			"<p>Changes take effect immediately.</p></fieldset></form>";
++		const result = requestRpcFormDialog(
++			dialog.pendingRequests,
++			dialog.output,
++			FRAME_LIMIT,
++			html,
++			{ toolCallId: "root", timeout: 200 },
++			true,
++		);
++		const sent = dialog.frame();
++		dialog.respond({ data: { color: "g" } });
++		await result;
++		expect(sent).toMatchObject({
++			choice: {
++				question:
++					"Workspace preferences\n\nApplies to all projects permanently.\n\nChanges take effect immediately.\n\nColor?",
++			},
++		});
++	});
++	it.each(["nested", "over-limit"])(
++		"refuses an unrepresentable bound form before emitting choices: %s",
++		async mode => {
++			const dialog = dialogHarness();
++			const html = "<form><p>" + (mode === "over-limit" ? "x".repeat(2048) : "Nested") + "</p>" + select + "</form>";
++			const result = await requestRpcFormDialog(
++				dialog.pendingRequests,
++				dialog.output,
++				FRAME_LIMIT,
++				html,
++				{ toolCallId: "root", timeout: 20, ...(mode === "nested" ? { parentToolCallId: "other" } : {}) },
++				true,
++			);
++			expect(result).toBeUndefined();
++			expect(dialog.output).not.toHaveBeenCalled();
++			expect(dialog.pendingRequests.size).toBe(0);
++		},
++	);
++	it("binds only structured single-choice asks to the originating call and never accepts a default on expiry", async () => {
++		const html =
++			'<form><label>Color?<select name="color"><option value="r">Red</option><option value="g">Green</option></select></label></form>';
++		const dialog = dialogHarness();
++		const result = requestRpcFormDialog(
++			dialog.pendingRequests,
++			dialog.output,
++			FRAME_LIMIT,
++			html,
++			{ toolCallId: "ask-1", timeout: 50 },
++			true,
++		);
++		expect(dialog.frame()).toMatchObject({
++			toolCallId: "ask-1",
++			choice: {
++				field: "color",
++				question: "Color?",
++				options: [
++					{ label: "Red", value: "r" },
++					{ label: "Green", value: "g" },
++				],
++			},
++		});
++		expect(await result).toBeUndefined();
++		expect(dialog.pendingRequests.size).toBe(0);
++	});
+ 	/** Opens `html` as a form dialog and answers it with `response`. */
+ 	const DECK_FORM = `<form><booldeck><card name="fix"><p>Fix it?</p></card><card name="ship"><p>Ship it?</p></card></booldeck></form>`;
+ 
+diff --git a/packages/coding-agent/test/rpc-history-pages.test.ts b/packages/coding-agent/test/rpc-history-pages.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..524f9b6c55ec8e792cbf00101e476e54f81176d1
+--- /dev/null
++++ b/packages/coding-agent/test/rpc-history-pages.test.ts
+@@ -0,0 +1,36 @@
++import { expect, test } from "bun:test";
++import { RpcHistoryPages } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-history-pages";
++import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
++import { userMessage } from "./helpers/agent-session-8";
++
++test("a frozen paged branch survives a reassembly-sized image history, unrelated appends and stale cursors", () => {
++	const manager = SessionManager.inMemory();
++	const data = Buffer.alloc(4194304, 1);
++	data.set([137, 80, 78, 71, 13, 10, 26, 10]);
++	const image = { type: "image" as const, mimeType: "image/png", data: data.toString("base64") };
++	const ids = Array.from({ length: 12 }, () => manager.appendMessage(userMessage([image])));
++	const details = { sessionId: "native", sessionFile: "/test", cwd: "/fixture", running: false, settled: true };
++	const pager = new RpcHistoryPages();
++	let page = pager.open(manager, details, {});
++	const stale = page.page.next!;
++	const extra = manager.appendMessage(userMessage("later"));
++	const result: string[] = [];
++	let bytes = 0;
++	for (;;) {
++		const size = Buffer.byteLength(JSON.stringify(page));
++		expect(size).toBeLessThan(64 * 1024 * 1024);
++		bytes += size;
++		expect(page.leafId).toBe(ids[11]);
++		result.push(...page.entries.map(item => item.id));
++		if (!page.page.next) break;
++		page = pager.take(page.page.next);
++	}
++	expect(bytes).toBeGreaterThan(64 * 1024 * 1024);
++	expect(result).toEqual(ids);
++	expect(() => pager.take(stale)).toThrow();
++	const tail = pager.open(manager, details, { afterId: ids[11] });
++	expect(tail.entries.map(e => e.id)).toEqual([extra]);
++	const one = pager.open(manager, details, { messageId: ids[8] });
++	expect(one.entries.map(e => e.id)).toEqual([ids[8]]);
++	expect(() => pager.open(manager, details, { messageId: "foreign" })).toThrow();
++});
 diff --git a/packages/coding-agent/test/rpc-submissions.test.ts b/packages/coding-agent/test/rpc-submissions.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..f0727d34869b9290f5929544c287ce53e2654d48
+index 0000000000000000000000000000000000000000..b25d8649f0b9707b72e796aa66875a8eb35f774c
 --- /dev/null
 +++ b/packages/coding-agent/test/rpc-submissions.test.ts
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,206 @@
 +import { expect, test } from "bun:test";
++import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 +import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 +import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-+import { listRoots, lookupSubmission, submissionKey } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-submissions";
++import {
++	listRoots,
++	lookupSubmission,
++	submissionKey,
++	submittedContent,
++	submitPrompt,
++} from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-submissions";
++import { renameWorkspaceSession, savedModels } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-workspace";
 +import { TempDir } from "@oh-my-pi/pi-utils";
 +import { userMessage } from "./helpers/agent-session-8";
++
++test("oversized transformed input is refused before a receipt can diverge from disk", async () => {
++	await using dir = await TempDir.create("rpc-large-text-");
++	const manager = SessionManager.create(dir.path(), dir.join("sessions"));
++	try {
++		type Args = Parameters<typeof submitPrompt>;
++		const session = {
++			sessionManager: manager,
++			extensionRunner: { hasHandlers: () => true, emitInput: async () => ({ text: "x".repeat(500_001) }) },
++		};
++		await expect(
++			submitPrompt(
++				session as unknown as Args[0],
++				{ id: "synthetic", type: "submit_prompt", sessionFile: manager.getSessionFile()!, message: "within-limit" },
++				{} as Args[2],
++				() => true,
++			),
++		).rejects.toMatchObject({ code: "not_inserted" });
++		expect(manager.getEntries()).toHaveLength(0);
++	} finally {
++		await manager.close();
++	}
++});
++
++test("a rewritten or image-bearing goal cannot persist an original objective through another channel", async () => {
++	for (const transformed of [
++		{ text: "replacement" },
++		{ images: [{ type: "image", data: "data", mimeType: "image/png" }] },
++	]) {
++		await using dir = await TempDir.create("rpc-goal-hook-");
++		const manager = SessionManager.create(dir.path(), dir.join("sessions"));
++		try {
++			const file = manager.getSessionFile()!;
++			const calls: string[] = [];
++			const session = {
++				sessionManager: manager,
++				settings: Settings.isolated(),
++				extensionRunner: { hasHandlers: () => true, emitInput: async () => transformed },
++				prompt: async () => {
++					calls.push("prompt");
++					throw new Error("unsafe prompt");
++				},
++			};
++			const goals = {
++				handle: async (request: { op: string }) => {
++					calls.push(request.op);
++					return { goal: null, state: null };
++				},
++			};
++			type Args = Parameters<typeof submitPrompt>;
++			await expect(
++				submitPrompt(
++					session as unknown as Args[0],
++					{
++						id: "synthetic",
++						type: "submit_prompt",
++						sessionFile: file,
++						message: "fallback",
++						goalControl: { action: "set", objective: "private-before-hook" },
++					},
++					{} as Args[2],
++					() => true,
++					goals as unknown as Args[4],
++				),
++			).rejects.toMatchObject({ code: "not_inserted" });
++			expect(calls).toEqual([]);
++			expect(manager.getEntries()).toHaveLength(0);
++		} finally {
++			await manager.close();
++		}
++	}
++});
 +
 +test("a retry after reopening finds the original entry even off the current branch, without persisting the raw key", async () => {
 +	await using dir = await TempDir.create("rpc-receipt-");
@@ -2005,6 +3739,50 @@ index 0000000000000000000000000000000000000000..f0727d34869b9290f5929544c287ce53
 +	expect(() => submissionKey(manager, "🌳".repeat(256))).toThrow();
 +	expect(() => submissionKey(manager, "")).toThrow();
 +});
++
++test("workspace metadata reads the recorded model with no switch and can rename an inactive root under lease", async () => {
++	await using dir = await TempDir.create("rpc-options-");
++	const store = dir.join("sessions");
++	const manager = SessionManager.create(dir.path(), store);
++	try {
++		manager.appendModelChange("p/b", "default");
++		await manager.ensureOnDisk();
++		const [root] = await listRoots(manager);
++		const { sessionFile, sessionId } = root;
++		await manager.newSession({ deferPersistence: true });
++		const current = manager.getSessionFile();
++		const original = await Bun.file(sessionFile).text();
++		expect(await savedModels(root)).toEqual(["p/b"]);
++		expect(await Bun.file(sessionFile).text()).toEqual(original);
++		await expect(renameWorkspaceSession(manager, { sessionFile, sessionId: "wrong", title: "no" })).rejects.toThrow();
++		await expect(
++			renameWorkspaceSession(manager, { sessionFile: dir.join("foreign"), sessionId, title: "no" }),
++		).rejects.toThrow();
++		expect(await renameWorkspaceSession(manager, { sessionFile, sessionId, title: "Offline" })).toEqual({
++			sessionFile,
++			sessionId,
++			title: "Offline",
++		});
++		expect((await listRoots(manager))[0]).toMatchObject({ title: "Offline" });
++		expect(manager.getSessionFile()).toEqual(current);
++		expect(manager.isSessionConfirmedOnDisk()).toBe(false);
++	} finally {
++		await manager.close();
++	}
++});
++
++test("image echoes keep positions only when the inserted text and image count match", () => {
++	const manager = SessionManager.inMemory();
++	const image = { type: "image" as const, data: "iVBORw0KGgo=", mimeType: "image/png" };
++	const block = { type: "text" as const, text: "label" };
++	const blocks = submittedContent([{ type: "image" }, block]);
++	expect(blocks).toEqual([{ type: "image" }, block]);
++	const id = manager.appendMessage(userMessage([block, image]), undefined, blocks);
++	expect(manager.getEntry(id)).toHaveProperty("submittedContent", blocks);
++	const changed = manager.appendMessage(userMessage([block]), undefined, blocks);
++	expect(manager.getEntry(changed)).not.toHaveProperty("submittedContent");
++	expect(() => submittedContent([{ ...image, mimeType: "image/svg+xml" }])).toThrow();
++});
 diff --git a/packages/coding-agent/test/rpc-wire/generated.test.ts b/packages/coding-agent/test/rpc-wire/generated.test.ts
 index 3056870a64dbfd6eb827fdc8af0d70ef0fc8fa16..fed0aa168bdff152a868d33afa07f25bc6a2b96b 100644
 --- a/packages/coding-agent/test/rpc-wire/generated.test.ts
@@ -2060,19 +3838,62 @@ index 3543f7eda46f2440a192c9e623e2a73886de99e8..c140816d0d67a48972a1fd318f929530
  	it("keeps the lease when the target has a malformed header", async () => {
  		const temp = TempDir.createSync("omp-switch-lease-malformed-");
  		temps.push(temp);
+diff --git a/packages/coding-agent/test/task/task-wake-job.test.ts b/packages/coding-agent/test/task/task-wake-job.test.ts
+index dabcd0180c63ae6af30574bf19808e91148dd278..5c94fbea157e77a038a6537da0475c3202bdd89f 100644
+--- a/packages/coding-agent/test/task/task-wake-job.test.ts
++++ b/packages/coding-agent/test/task/task-wake-job.test.ts
+@@ -79,7 +79,7 @@ describe("task agent revived after its run ended", () => {
+ 		const finish = observer?.([parentMessage("retry")]);
+ 		const rerunJobId = `${agentId}-2`;
+ 		expect(frames.slice(firstRunFrames).at(-1)?.details).toMatchObject({
+-			async: { state: "running", jobId: rerunJobId },
++			async: { state: "running", jobId: rerunJobId, wakeOf: agentId },
+ 			progress: [{ id: agentId, status: "running" }],
+ 		});
+ 
+@@ -90,7 +90,7 @@ describe("task agent revived after its run ended", () => {
+ 		const last = frames.at(-1);
+ 		expect(last?.content).toEqual([{ type: "text", text: "fixed it" }]);
+ 		expect(last?.details).toMatchObject({
+-			async: { state: "completed", jobId: rerunJobId },
++			async: { state: "completed", jobId: rerunJobId, wakeOf: agentId },
+ 			progress: [{ id: agentId, status: "completed" }],
+ 		});
+ 
 diff --git a/sdk/go/omp-rpc/wire.go b/sdk/go/omp-rpc/wire.go
-index aed9f6fc5880ba53e99f214fd7775ed5df0cf985..60e2db78425efb6881472d0d405ad03da71e2a63 100644
+index aed9f6fc5880ba53e99f214fd7775ed5df0cf985..64a42a4c5eb09a019aac91300606957b34058bba 100644
 --- a/sdk/go/omp-rpc/wire.go
 +++ b/sdk/go/omp-rpc/wire.go
-@@ -3721,6 +3721,76 @@ func (v *AvailableSlashCommand) decodeFrom(raw map[string]json.RawMessage) error
+@@ -3721,6 +3721,182 @@ func (v *AvailableSlashCommand) decodeFrom(raw map[string]json.RawMessage) error
  	return nil
  }
  
++type WorkspaceProcessExit struct {
++	ExitCode *int64 `json:"exitCode,omitempty"`
++}
++
++func (v *WorkspaceProcessExit) UnmarshalJSON(data []byte) error {
++	return decodeWith(data, "WorkspaceProcessExit", v.decodeFrom)
++}
++
++func (v *WorkspaceProcessExit) decodeFrom(raw map[string]json.RawMessage) error {
++	var out WorkspaceProcessExit
++	d := fieldDecoder{raw: raw, owner: "WorkspaceProcessExit"}
++	d.optional("exitCode", &out.ExitCode)
++	if d.err != nil {
++		return d.err
++	}
++	*v = out
++	return nil
++}
++
 +type WorkspaceJob struct {
-+	JobID      string             `json:"jobId"`
-+	ToolCallID string             `json:"toolCallId"`
-+	Name       string             `json:"name"`
-+	Status     WorkspaceJobStatus `json:"status"`
++	JobID      string                `json:"jobId"`
++	ToolCallID string                `json:"toolCallId"`
++	Name       string                `json:"name"`
++	Status     WorkspaceJobStatus    `json:"status"`
++	Process    *bool                 `json:"process,omitempty"`
++	ExitStatus *WorkspaceProcessExit `json:"exitStatus,omitempty"`
 +}
 +
 +func (v *WorkspaceJob) UnmarshalJSON(data []byte) error {
@@ -2086,6 +3907,8 @@ index aed9f6fc5880ba53e99f214fd7775ed5df0cf985..60e2db78425efb6881472d0d405ad03d
 +	d.required("toolCallId", &out.ToolCallID)
 +	d.required("name", &out.Name)
 +	d.required("status", &out.Status)
++	d.optional("process", &out.Process)
++	d.optional("exitStatus", &out.ExitStatus)
 +	if d.err != nil {
 +		return d.err
 +	}
@@ -2116,9 +3939,10 @@ index aed9f6fc5880ba53e99f214fd7775ed5df0cf985..60e2db78425efb6881472d0d405ad03d
 +}
 +
 +type WorkspaceSession struct {
-+	SessionFile string `json:"sessionFile"`
-+	Cwd         string `json:"cwd"`
-+	SessionID   string `json:"sessionId"`
++	SessionFile string  `json:"sessionFile"`
++	Cwd         string  `json:"cwd"`
++	SessionID   string  `json:"sessionId"`
++	Title       *string `json:"title,omitempty"`
 +}
 +
 +func (v *WorkspaceSession) UnmarshalJSON(data []byte) error {
@@ -2131,6 +3955,88 @@ index aed9f6fc5880ba53e99f214fd7775ed5df0cf985..60e2db78425efb6881472d0d405ad03d
 +	d.required("sessionFile", &out.SessionFile)
 +	d.required("cwd", &out.Cwd)
 +	d.required("sessionId", &out.SessionID)
++	d.optional("title", &out.Title)
++	if d.err != nil {
++		return d.err
++	}
++	*v = out
++	return nil
++}
++
++type WorkspaceModel struct {
++	Provider string `json:"provider"`
++	ID       string `json:"id"`
++}
++
++func (v *WorkspaceModel) UnmarshalJSON(data []byte) error {
++	return decodeWith(data, "WorkspaceModel", v.decodeFrom)
++}
++
++func (v *WorkspaceModel) decodeFrom(raw map[string]json.RawMessage) error {
++	var out WorkspaceModel
++	d := fieldDecoder{raw: raw, owner: "WorkspaceModel"}
++	d.required("provider", &out.Provider)
++	d.required("id", &out.ID)
++	if d.err != nil {
++		return d.err
++	}
++	*v = out
++	return nil
++}
++
++type HistoryPage struct {
++	Snapshot string  `json:"snapshot"`
++	Offset   int64   `json:"offset"`
++	Total    int64   `json:"total"`
++	BaseID   *string `json:"baseId"`
++	Next     *string `json:"next,omitempty"`
++}
++
++func (v *HistoryPage) UnmarshalJSON(data []byte) error {
++	return decodeWith(data, "HistoryPage", v.decodeFrom)
++}
++
++func (v *HistoryPage) decodeFrom(raw map[string]json.RawMessage) error {
++	var out HistoryPage
++	d := fieldDecoder{raw: raw, owner: "HistoryPage"}
++	d.required("snapshot", &out.Snapshot)
++	d.required("offset", &out.Offset)
++	d.required("total", &out.Total)
++	d.nullable("baseId", &out.BaseID)
++	d.optional("next", &out.Next)
++	if d.err != nil {
++		return d.err
++	}
++	*v = out
++	return nil
++}
++
++type WorkspaceChild struct {
++	OwnerSessionID   string                  `json:"ownerSessionId"`
++	Run              int64                   `json:"run"`
++	SessionFile      string                  `json:"sessionFile"`
++	ID               string                  `json:"id"`
++	Agent            string                  `json:"agent"`
++	ParentToolCallID string                  `json:"parentToolCallId"`
++	Detached         bool                    `json:"detached"`
++	Status           SubagentLifecycleStatus `json:"status"`
++}
++
++func (v *WorkspaceChild) UnmarshalJSON(data []byte) error {
++	return decodeWith(data, "WorkspaceChild", v.decodeFrom)
++}
++
++func (v *WorkspaceChild) decodeFrom(raw map[string]json.RawMessage) error {
++	var out WorkspaceChild
++	d := fieldDecoder{raw: raw, owner: "WorkspaceChild"}
++	d.required("ownerSessionId", &out.OwnerSessionID)
++	d.required("run", &out.Run)
++	d.required("sessionFile", &out.SessionFile)
++	d.required("id", &out.ID)
++	d.required("agent", &out.Agent)
++	d.required("parentToolCallId", &out.ParentToolCallID)
++	d.required("detached", &out.Detached)
++	d.required("status", &out.Status)
 +	if d.err != nil {
 +		return d.err
 +	}
@@ -2141,7 +4047,7 @@ index aed9f6fc5880ba53e99f214fd7775ed5df0cf985..60e2db78425efb6881472d0d405ad03d
  // OMP-native session entries in append order.
  type SessionEntries struct {
  	Entries []map[string]json.RawMessage `json:"entries"`
-@@ -5414,6 +5484,12 @@ type ReadyEvent struct {
+@@ -5414,6 +5590,24 @@ type ReadyEvent struct {
  	SupportedProtocolVersions []int64 `json:"supportedProtocolVersions,omitempty"`
  	MaxFrameBytes             *int64  `json:"maxFrameBytes,omitempty"`
  	MaxReassembledFrameBytes  *int64  `json:"maxReassembledFrameBytes,omitempty"`
@@ -2149,22 +4055,40 @@ index aed9f6fc5880ba53e99f214fd7775ed5df0cf985..60e2db78425efb6881472d0d405ad03d
 +	SupportsPromptReceipts *bool `json:"supportsPromptReceipts,omitempty"`
 +	// Workspace-scoped list, switch, snapshot, and close.
 +	SupportsSessionCatalog *bool `json:"supportsSessionCatalog,omitempty"`
++	// Bound history can be read from a fixed branch cut, in ordered pages, or by inserted message id.
++	SupportsHistoryPages *bool `json:"supportsHistoryPages,omitempty"`
++	// The host can select single-choice asks when binding a workspace session.
++	SupportsBoundForms *bool `json:"supportsBoundForms,omitempty"`
++	// When bound, a literal submission can start or resume one goal with its own turn.
++	SupportsGoalPrompts *bool `json:"supportsGoalPrompts,omitempty"`
++	// Progress subscription emits owned direct children of the bound root and read_session carries its running snapshot.
++	SupportsWorkspaceChildren *bool `json:"supportsWorkspaceChildren,omitempty"`
++	// submit_prompt accepts image positions in content and stores only the inserted image bytes.
++	SupportsPromptImages *bool `json:"supportsPromptImages,omitempty"`
++	// Read workspace model choices without activating a session and rename an exact stored root.
++	SupportsWorkspaceControls *bool `json:"supportsWorkspaceControls,omitempty"`
 +	// The host can bind the exact file and native id to a live event stream.
 +	SupportsSessionBinding *bool `json:"supportsSessionBinding,omitempty"`
  	// `bash` accepts `excludeFromContext`; require exactly true before sending excluded commands.
  	SupportsBashExcludeFromContext *bool `json:"supportsBashExcludeFromContext,omitempty"`
  }
-@@ -5430,6 +5506,9 @@ func (v *ReadyEvent) decodeFrom(raw map[string]json.RawMessage) error {
+@@ -5430,6 +5624,15 @@ func (v *ReadyEvent) decodeFrom(raw map[string]json.RawMessage) error {
  	d.optional("supportedProtocolVersions", &out.SupportedProtocolVersions)
  	d.optional("maxFrameBytes", &out.MaxFrameBytes)
  	d.optional("maxReassembledFrameBytes", &out.MaxReassembledFrameBytes)
 +	d.optional("supportsPromptReceipts", &out.SupportsPromptReceipts)
 +	d.optional("supportsSessionCatalog", &out.SupportsSessionCatalog)
++	d.optional("supportsHistoryPages", &out.SupportsHistoryPages)
++	d.optional("supportsBoundForms", &out.SupportsBoundForms)
++	d.optional("supportsGoalPrompts", &out.SupportsGoalPrompts)
++	d.optional("supportsWorkspaceChildren", &out.SupportsWorkspaceChildren)
++	d.optional("supportsPromptImages", &out.SupportsPromptImages)
++	d.optional("supportsWorkspaceControls", &out.SupportsWorkspaceControls)
 +	d.optional("supportsSessionBinding", &out.SupportsSessionBinding)
  	d.optional("supportsBashExcludeFromContext", &out.SupportsBashExcludeFromContext)
  	if d.err != nil {
  		return d.err
-@@ -5550,6 +5629,41 @@ func (v PromptResultEvent) MarshalJSON() ([]byte, error) {
+@@ -5550,6 +5753,41 @@ func (v PromptResultEvent) MarshalJSON() ([]byte, error) {
  	return encodeObject(plain(v), `"type":"prompt_result"`, nil)
  }
  
@@ -2206,7 +4130,77 @@ index aed9f6fc5880ba53e99f214fd7775ed5df0cf985..60e2db78425efb6881472d0d405ad03d
  // The session went quiet: the last run yielded and no background work can wake it.
  type SessionSettledEvent struct{}
  
-@@ -7604,6 +7718,7 @@ type RpcNotificationVariant interface {
+@@ -6614,11 +6852,57 @@ func (v AskUiRequest) MarshalJSON() ([]byte, error) {
+ 	return encodeObject(plain(v), `"type":"extension_ui_request","method":"ask"`, nil)
+ }
+ 
++type BoundChoiceOption struct {
++	Label string `json:"label"`
++	Value string `json:"value"`
++}
++
++func (v *BoundChoiceOption) UnmarshalJSON(data []byte) error {
++	return decodeWith(data, "BoundChoiceOption", v.decodeFrom)
++}
++
++func (v *BoundChoiceOption) decodeFrom(raw map[string]json.RawMessage) error {
++	var out BoundChoiceOption
++	d := fieldDecoder{raw: raw, owner: "BoundChoiceOption"}
++	d.required("label", &out.Label)
++	d.required("value", &out.Value)
++	if d.err != nil {
++		return d.err
++	}
++	*v = out
++	return nil
++}
++
++type BoundChoice struct {
++	Field    string              `json:"field"`
++	Question string              `json:"question"`
++	Options  []BoundChoiceOption `json:"options"`
++}
++
++func (v *BoundChoice) UnmarshalJSON(data []byte) error {
++	return decodeWith(data, "BoundChoice", v.decodeFrom)
++}
++
++func (v *BoundChoice) decodeFrom(raw map[string]json.RawMessage) error {
++	var out BoundChoice
++	d := fieldDecoder{raw: raw, owner: "BoundChoice"}
++	d.required("field", &out.Field)
++	d.required("question", &out.Question)
++	d.required("options", &out.Options)
++	if d.err != nil {
++		return d.err
++	}
++	*v = out
++	return nil
++}
++
+ // The HTML `<form>` of one `ui.formDialog` call (the `ask` tool or an extension); no opt-in is required.
+ type FormUiRequest struct {
+-	ID      string `json:"id"`
+-	HTML    string `json:"html"`
+-	Timeout *int64 `json:"timeout,omitempty"`
++	ID         string       `json:"id"`
++	HTML       string       `json:"html"`
++	Timeout    *int64       `json:"timeout,omitempty"`
++	ToolCallID *string      `json:"toolCallId,omitempty"`
++	Choice     *BoundChoice `json:"choice,omitempty"`
+ }
+ 
+ func (v *FormUiRequest) UnmarshalJSON(data []byte) error {
+@@ -6633,6 +6917,8 @@ func (v *FormUiRequest) decodeFrom(raw map[string]json.RawMessage) error {
+ 	d.constant("method", "form")
+ 	d.required("html", &out.HTML)
+ 	d.optional("timeout", &out.Timeout)
++	d.optional("toolCallId", &out.ToolCallID)
++	d.optional("choice", &out.Choice)
+ 	if d.err != nil {
+ 		return d.err
+ 	}
+@@ -7604,6 +7890,7 @@ type RpcNotificationVariant interface {
  }
  
  func (ReadyEvent) isRpcNotification()                   {}
@@ -2214,7 +4208,7 @@ index aed9f6fc5880ba53e99f214fd7775ed5df0cf985..60e2db78425efb6881472d0d405ad03d
  func (PromptResultEvent) isRpcNotification()            {}
  func (SessionSettledEvent) isRpcNotification()          {}
  func (ExtensionError) isRpcNotification()               {}
-@@ -7679,6 +7794,8 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
+@@ -7679,6 +7966,8 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
  	switch tag {
  	case "ready":
  		value, err = decodeVariant[ReadyEvent](raw)
@@ -2223,7 +4217,7 @@ index aed9f6fc5880ba53e99f214fd7775ed5df0cf985..60e2db78425efb6881472d0d405ad03d
  	case "prompt_result":
  		value, err = decodeVariant[PromptResultEvent](raw)
  	case "session_settled":
-@@ -7824,6 +7941,7 @@ func (HostToolCancelRequest) isRpcServerFrame()        {}
+@@ -7824,6 +8113,7 @@ func (HostToolCancelRequest) isRpcServerFrame()        {}
  func (HostUriRequest) isRpcServerFrame()               {}
  func (HostUriCancelRequest) isRpcServerFrame()         {}
  func (ReadyEvent) isRpcServerFrame()                   {}
@@ -2231,7 +4225,7 @@ index aed9f6fc5880ba53e99f214fd7775ed5df0cf985..60e2db78425efb6881472d0d405ad03d
  func (PromptResultEvent) isRpcServerFrame()            {}
  func (SessionSettledEvent) isRpcServerFrame()          {}
  func (ExtensionError) isRpcServerFrame()               {}
-@@ -7909,6 +8027,8 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
+@@ -7909,6 +8199,8 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
  		value, err = decodeVariant[HostUriCancelRequest](raw)
  	case "ready":
  		value, err = decodeVariant[ReadyEvent](raw)
@@ -2240,7 +4234,7 @@ index aed9f6fc5880ba53e99f214fd7775ed5df0cf985..60e2db78425efb6881472d0d405ad03d
  	case "prompt_result":
  		value, err = decodeVariant[PromptResultEvent](raw)
  	case "session_settled":
-@@ -8056,6 +8176,29 @@ func (v *NegotiateProtocolResult) decodeFrom(raw map[string]json.RawMessage) err
+@@ -8056,6 +8348,29 @@ func (v *NegotiateProtocolResult) decodeFrom(raw map[string]json.RawMessage) err
  	return nil
  }
  
@@ -2270,7 +4264,7 @@ index aed9f6fc5880ba53e99f214fd7775ed5df0cf985..60e2db78425efb6881472d0d405ad03d
  type AbortAndDeliverQueueResult struct {
  	Aborted bool `json:"aborted"`
  }
-@@ -8075,6 +8218,104 @@ func (v *AbortAndDeliverQueueResult) decodeFrom(raw map[string]json.RawMessage)
+@@ -8075,6 +8390,160 @@ func (v *AbortAndDeliverQueueResult) decodeFrom(raw map[string]json.RawMessage)
  	return nil
  }
  
@@ -2299,6 +4293,7 @@ index aed9f6fc5880ba53e99f214fd7775ed5df0cf985..60e2db78425efb6881472d0d405ad03d
 +	SessionFile string `json:"sessionFile"`
 +	SessionID   string `json:"sessionId"`
 +	BindingID   string `json:"bindingId"`
++	ChoiceForms *bool  `json:"choiceForms,omitempty"`
 +}
 +
 +func (v *BindSessionResult) UnmarshalJSON(data []byte) error {
@@ -2311,6 +4306,7 @@ index aed9f6fc5880ba53e99f214fd7775ed5df0cf985..60e2db78425efb6881472d0d405ad03d
 +	d.required("sessionFile", &out.SessionFile)
 +	d.required("sessionId", &out.SessionID)
 +	d.required("bindingId", &out.BindingID)
++	d.optional("choiceForms", &out.ChoiceForms)
 +	if d.err != nil {
 +		return d.err
 +	}
@@ -2339,6 +4335,56 @@ index aed9f6fc5880ba53e99f214fd7775ed5df0cf985..60e2db78425efb6881472d0d405ad03d
 +	return nil
 +}
 +
++type WorkspaceOptionsResult struct {
++	Cwd         string           `json:"cwd"`
++	Models      []WorkspaceModel `json:"models"`
++	SessionFile *string          `json:"sessionFile,omitempty"`
++	SessionID   *string          `json:"sessionId,omitempty"`
++	Current     *WorkspaceModel  `json:"current,omitempty"`
++}
++
++func (v *WorkspaceOptionsResult) UnmarshalJSON(data []byte) error {
++	return decodeWith(data, "WorkspaceOptionsResult", v.decodeFrom)
++}
++
++func (v *WorkspaceOptionsResult) decodeFrom(raw map[string]json.RawMessage) error {
++	var out WorkspaceOptionsResult
++	d := fieldDecoder{raw: raw, owner: "WorkspaceOptionsResult"}
++	d.required("cwd", &out.Cwd)
++	d.required("models", &out.Models)
++	d.optional("sessionFile", &out.SessionFile)
++	d.optional("sessionId", &out.SessionID)
++	d.optional("current", &out.Current)
++	if d.err != nil {
++		return d.err
++	}
++	*v = out
++	return nil
++}
++
++type RenameSessionResult struct {
++	SessionFile string `json:"sessionFile"`
++	SessionID   string `json:"sessionId"`
++	Title       string `json:"title"`
++}
++
++func (v *RenameSessionResult) UnmarshalJSON(data []byte) error {
++	return decodeWith(data, "RenameSessionResult", v.decodeFrom)
++}
++
++func (v *RenameSessionResult) decodeFrom(raw map[string]json.RawMessage) error {
++	var out RenameSessionResult
++	d := fieldDecoder{raw: raw, owner: "RenameSessionResult"}
++	d.required("sessionFile", &out.SessionFile)
++	d.required("sessionId", &out.SessionID)
++	d.required("title", &out.Title)
++	if d.err != nil {
++		return d.err
++	}
++	*v = out
++	return nil
++}
++
 +type ReadSessionResult struct {
 +	SessionFile string                       `json:"sessionFile"`
 +	Cwd         string                       `json:"cwd"`
@@ -2348,6 +4394,8 @@ index aed9f6fc5880ba53e99f214fd7775ed5df0cf985..60e2db78425efb6881472d0d405ad03d
 +	Running     bool                         `json:"running"`
 +	Settled     bool                         `json:"settled"`
 +	Jobs        []WorkspaceJob               `json:"jobs,omitempty"`
++	Children    []WorkspaceChild             `json:"children,omitempty"`
++	Page        *HistoryPage                 `json:"page,omitempty"`
 +}
 +
 +func (v *ReadSessionResult) UnmarshalJSON(data []byte) error {
@@ -2365,6 +4413,8 @@ index aed9f6fc5880ba53e99f214fd7775ed5df0cf985..60e2db78425efb6881472d0d405ad03d
 +	d.required("running", &out.Running)
 +	d.required("settled", &out.Settled)
 +	d.optional("jobs", &out.Jobs)
++	d.optional("children", &out.Children)
++	d.optional("page", &out.Page)
 +	if d.err != nil {
 +		return d.err
 +	}
@@ -2375,7 +4425,7 @@ index aed9f6fc5880ba53e99f214fd7775ed5df0cf985..60e2db78425efb6881472d0d405ad03d
  type ClearContextResult struct {
  	DroppedCount float64 `json:"droppedCount"`
  }
-@@ -8684,6 +8925,23 @@ func (c Commands) NegotiateProtocol(ctx context.Context, p NegotiateProtocolComm
+@@ -8684,6 +9153,23 @@ func (c Commands) NegotiateProtocol(ctx context.Context, p NegotiateProtocolComm
  	return out, err
  }
  
@@ -2399,7 +4449,7 @@ index aed9f6fc5880ba53e99f214fd7775ed5df0cf985..60e2db78425efb6881472d0d405ad03d
  // PromptCommand holds the parameters of "prompt".
  type PromptCommand struct {
  	Message string `json:"message"`
-@@ -8786,6 +9044,64 @@ func (c Commands) Resume(ctx context.Context) error {
+@@ -8786,6 +9272,96 @@ func (c Commands) Resume(ctx context.Context) error {
  	return c.call(ctx, "resume", nil, 0, nil)
  }
  
@@ -2421,6 +4471,7 @@ index aed9f6fc5880ba53e99f214fd7775ed5df0cf985..60e2db78425efb6881472d0d405ad03d
 +	SessionFile string `json:"sessionFile"`
 +	SessionID   string `json:"sessionId"`
 +	BindingID   string `json:"bindingId"`
++	ChoiceForms *bool  `json:"choiceForms,omitempty"`
 +}
 +
 +// BindSession sends "bind_session": Bind live events and tool dialogs to a checked session until close_session. A fresh bindingId identifies this activation.
@@ -2437,9 +4488,40 @@ index aed9f6fc5880ba53e99f214fd7775ed5df0cf985..60e2db78425efb6881472d0d405ad03d
 +	return out, err
 +}
 +
++// WorkspaceOptionsCommand holds the parameters of "workspace_options".
++type WorkspaceOptionsCommand struct {
++	SessionFile *string `json:"sessionFile,omitempty"`
++	SessionID   *string `json:"sessionId,omitempty"`
++}
++
++// WorkspaceOptions sends "workspace_options": Read available chat models and the selection for a new session or an exact root without opening it.
++func (c Commands) WorkspaceOptions(ctx context.Context, p WorkspaceOptionsCommand) (WorkspaceOptionsResult, error) {
++	var out WorkspaceOptionsResult
++	err := c.call(ctx, "workspace_options", p, 0, &out)
++	return out, err
++}
++
++// RenameSessionCommand holds the parameters of "rename_session".
++type RenameSessionCommand struct {
++	SessionFile string `json:"sessionFile"`
++	SessionID   string `json:"sessionId"`
++	Title       string `json:"title"`
++}
++
++// RenameSession sends "rename_session": Rename an exact stored root and verify the title from its catalog.
++func (c Commands) RenameSession(ctx context.Context, p RenameSessionCommand) (RenameSessionResult, error) {
++	var out RenameSessionResult
++	err := c.call(ctx, "rename_session", p, 0, &out)
++	return out, err
++}
++
 +// ReadSessionCommand holds the parameters of "read_session".
 +type ReadSessionCommand struct {
-+	SessionFile string `json:"sessionFile"`
++	SessionFile string  `json:"sessionFile"`
++	Paged       *bool   `json:"paged,omitempty"`
++	AfterID     *string `json:"afterId,omitempty"`
++	MessageID   *string `json:"messageId,omitempty"`
++	Cursor      *string `json:"cursor,omitempty"`
 +}
 +
 +// ReadSession sends "read_session": Read the current transcript and activity at one cut, checking its exact file.
@@ -2464,7 +4546,7 @@ index aed9f6fc5880ba53e99f214fd7775ed5df0cf985..60e2db78425efb6881472d0d405ad03d
  // NewSessionCommand holds the parameters of "new_session".
  type NewSessionCommand struct {
  	ParentSession *string `json:"parentSession,omitempty"`
-@@ -9270,10 +9586,11 @@ func (c Commands) ExportHTML(ctx context.Context, p ExportHTMLCommand) (string,
+@@ -9270,10 +9846,11 @@ func (c Commands) ExportHTML(ctx context.Context, p ExportHTMLCommand) (string,
  
  // SwitchSessionCommand holds the parameters of "switch_session".
  type SwitchSessionCommand struct {
@@ -2481,19 +4563,39 @@ index aed9f6fc5880ba53e99f214fd7775ed5df0cf985..60e2db78425efb6881472d0d405ad03d
  
  // SwitchSession sends "switch_session": Switch to another session, named by exactly one of `sessionPath` (its file) or `sessionId` (resolved as `--resume <id>` resolves it: this session's directory first, then every project's, following a conversation that went on in another file). Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request and keeps the current session.
 diff --git a/sdk/python/omp-rpc/src/omp_rpc/_wire.py b/sdk/python/omp-rpc/src/omp_rpc/_wire.py
-index 88c9ac24aba1151e6ff67d27ae14278e57bdf617..6e5083c88d79a8c530b5d8ce057dd91e8da2f275 100644
+index 88c9ac24aba1151e6ff67d27ae14278e57bdf617..530612c9457c592b9d4b4d215d26472fa199e058 100644
 --- a/sdk/python/omp-rpc/src/omp_rpc/_wire.py
 +++ b/sdk/python/omp-rpc/src/omp_rpc/_wire.py
-@@ -1064,6 +1064,21 @@ class AvailableSlashCommand:
+@@ -583,6 +583,12 @@ class ModelInfo:
+     compat: JsonObject | None = None
+ 
+ 
++@dataclass(slots=True, frozen=True, kw_only=True)
++class PromptGoal:
++    action: Literal["set", "resume"]
++    objective: str | None = None
++
++
+ @dataclass(slots=True, frozen=True, kw_only=True)
+ class TodoItem:
+     content: str
+@@ -1064,6 +1070,56 @@ class AvailableSlashCommand:
      subcommands: tuple[SlashSubcommand, ...] | None = None
  
  
++@dataclass(slots=True, frozen=True, kw_only=True)
++class WorkspaceProcessExit:
++    exit_code: int | None = None
++
++
 +@dataclass(slots=True, frozen=True, kw_only=True)
 +class WorkspaceJob:
 +    job_id: str
 +    tool_call_id: str
 +    name: str
 +    status: Literal["running", "completed", "failed", "cancelled"]
++    process: bool | None = None
++    exit_status: WorkspaceProcessExit | None = None
 +
 +
 +@dataclass(slots=True, frozen=True, kw_only=True)
@@ -2501,12 +4603,40 @@ index 88c9ac24aba1151e6ff67d27ae14278e57bdf617..6e5083c88d79a8c530b5d8ce057dd91e
 +    session_file: str
 +    cwd: str
 +    session_id: str
++    title: str | None = None
++
++
++@dataclass(slots=True, frozen=True, kw_only=True)
++class WorkspaceModel:
++    provider: str
++    id: str
++
++
++@dataclass(slots=True, frozen=True, kw_only=True)
++class HistoryPage:
++    snapshot: str
++    offset: int
++    total: int
++    base_id: str | None
++    next: str | None = None
++
++
++@dataclass(slots=True, frozen=True, kw_only=True)
++class WorkspaceChild:
++    owner_session_id: str
++    run: int
++    session_file: str
++    id: str
++    agent: str
++    parent_tool_call_id: str
++    detached: bool
++    status: SubagentLifecycleStatus
 +
 +
  @dataclass(slots=True, frozen=True, kw_only=True)
  class SessionEntries:
      """OMP-native session entries in append order."""
-@@ -1492,6 +1507,12 @@ class ReadyEvent:
+@@ -1492,6 +1548,24 @@ class ReadyEvent:
      supported_protocol_versions: tuple[int, ...] | None = None
      max_frame_bytes: int | None = None
      max_reassembled_frame_bytes: int | None = None
@@ -2514,12 +4644,24 @@ index 88c9ac24aba1151e6ff67d27ae14278e57bdf617..6e5083c88d79a8c530b5d8ce057dd91e
 +    """The host can use submit_prompt for literal insertion receipts."""
 +    supports_session_catalog: bool | None = None
 +    """Workspace-scoped list, switch, snapshot, and close."""
++    supports_history_pages: bool | None = None
++    """Bound history can be read from a fixed branch cut, in ordered pages, or by inserted message id."""
++    supports_bound_forms: bool | None = None
++    """The host can select single-choice asks when binding a workspace session."""
++    supports_goal_prompts: bool | None = None
++    """When bound, a literal submission can start or resume one goal with its own turn."""
++    supports_workspace_children: bool | None = None
++    """Progress subscription emits owned direct children of the bound root and read_session carries its running snapshot."""
++    supports_prompt_images: bool | None = None
++    """submit_prompt accepts image positions in content and stores only the inserted image bytes."""
++    supports_workspace_controls: bool | None = None
++    """Read workspace model choices without activating a session and rename an exact stored root."""
 +    supports_session_binding: bool | None = None
 +    """The host can bind the exact file and native id to a live event stream."""
      supports_bash_exclude_from_context: bool | None = None
      """`bash` accepts `excludeFromContext`; require exactly true before sending excluded commands."""
  
-@@ -1521,6 +1542,17 @@ class PromptResultEvent:
+@@ -1521,6 +1595,17 @@ class PromptResultEvent:
      error: PromptError | None = None
  
  
@@ -2537,7 +4679,44 @@ index 88c9ac24aba1151e6ff67d27ae14278e57bdf617..6e5083c88d79a8c530b5d8ce057dd91e
  @dataclass(slots=True, frozen=True, kw_only=True)
  class SessionSettledEvent:
      """The session went quiet: the last run yielded and no background work can wake it."""
-@@ -1956,11 +1988,49 @@ class NegotiateProtocolResult:
+@@ -1803,6 +1888,19 @@ class AskUiRequest:
+     timeout: int | None = None
+ 
+ 
++@dataclass(slots=True, frozen=True, kw_only=True)
++class BoundChoiceOption:
++    label: str
++    value: str
++
++
++@dataclass(slots=True, frozen=True, kw_only=True)
++class BoundChoice:
++    field: str
++    question: str
++    options: tuple[BoundChoiceOption, ...]
++
++
+ @dataclass(slots=True, frozen=True, kw_only=True)
+ class FormUiRequest:
+     """The HTML `<form>` of one `ui.formDialog` call (the `ask` tool or an extension); no opt-in is required."""
+@@ -1811,6 +1909,8 @@ class FormUiRequest:
+     method: Literal["form"] = "form"
+     html: str
+     timeout: int | None = None
++    tool_call_id: str | None = None
++    choice: BoundChoice | None = None
+ 
+ 
+ @dataclass(slots=True, frozen=True, kw_only=True)
+@@ -1910,6 +2010,7 @@ class ExtensionUiRequest(ExtensionUiRequestMixin):
+     prompt_style: bool | None = None
+     questions: tuple[AskQuestion, ...] | None = None
+     html: str | None = None
++    choice: BoundChoice | None = None
+     target_id: str | None = None
+     notify_type: NotifyType | None = None
+     status_key: str | None = None
+@@ -1956,11 +2057,68 @@ class NegotiateProtocolResult:
      protocol_version: int
  
  
@@ -2564,12 +4743,29 @@ index 88c9ac24aba1151e6ff67d27ae14278e57bdf617..6e5083c88d79a8c530b5d8ce057dd91e
 +    session_file: str
 +    session_id: str
 +    binding_id: str
++    choice_forms: bool | None = None
 +
 +
 +@dataclass(slots=True, frozen=True, kw_only=True)
 +class ListSessionsResult:
 +    cwd: str
 +    sessions: tuple[WorkspaceSession, ...]
++
++
++@dataclass(slots=True, frozen=True, kw_only=True)
++class WorkspaceOptionsResult:
++    cwd: str
++    models: tuple[WorkspaceModel, ...]
++    session_file: str | None = None
++    session_id: str | None = None
++    current: WorkspaceModel | None = None
++
++
++@dataclass(slots=True, frozen=True, kw_only=True)
++class RenameSessionResult:
++    session_file: str
++    session_id: str
++    title: str
 +
 +
 +@dataclass(slots=True, frozen=True, kw_only=True)
@@ -2582,12 +4778,14 @@ index 88c9ac24aba1151e6ff67d27ae14278e57bdf617..6e5083c88d79a8c530b5d8ce057dd91e
 +    running: bool
 +    settled: bool
 +    jobs: tuple[WorkspaceJob, ...] | None = None
++    children: tuple[WorkspaceChild, ...] | None = None
++    page: HistoryPage | None = None
 +
 +
  @dataclass(slots=True, frozen=True, kw_only=True)
  class ClearContextResult:
      dropped_count: float
-@@ -2010,7 +2080,7 @@ RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | Tu
+@@ -2010,7 +2168,7 @@ RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | Tu
  """A session event, discriminated by `type`; `set_event_filter` selects which are sent."""
  
  
@@ -2596,10 +4794,32 @@ index 88c9ac24aba1151e6ff67d27ae14278e57bdf617..6e5083c88d79a8c530b5d8ce057dd91e
  """Unsolicited outbound frame (everything except responses and host tool/URI requests), discriminated by `type`."""
  
  
-@@ -2723,6 +2793,25 @@ def parse_available_slash_command(value: object, path: str = "AvailableSlashComm
+@@ -2231,6 +2389,14 @@ def parse_model_info(value: object, path: str = "ModelInfo") -> ModelInfo:
      )
  
  
++def parse_prompt_goal(value: object, path: str = "PromptGoal") -> PromptGoal:
++    payload = expect_object(value, path)
++    return PromptGoal(
++        action=required(payload, "action", cast('Decoder[Literal["set", "resume"]]', literal(frozenset({"set", "resume"}))), path),
++        objective=optional(payload, "objective", decode_str, path),
++    )
++
++
+ def parse_todo_item(value: object, path: str = "TodoItem") -> TodoItem:
+     payload = expect_object(value, path)
+     return TodoItem(
+@@ -2723,6 +2889,68 @@ def parse_available_slash_command(value: object, path: str = "AvailableSlashComm
+     )
+ 
+ 
++def parse_workspace_process_exit(value: object, path: str = "WorkspaceProcessExit") -> WorkspaceProcessExit:
++    payload = expect_object(value, path)
++    return WorkspaceProcessExit(
++        exit_code=optional(payload, "exitCode", decode_int, path),
++    )
++
++
 +def parse_workspace_job(value: object, path: str = "WorkspaceJob") -> WorkspaceJob:
 +    payload = expect_object(value, path)
 +    return WorkspaceJob(
@@ -2607,6 +4827,8 @@ index 88c9ac24aba1151e6ff67d27ae14278e57bdf617..6e5083c88d79a8c530b5d8ce057dd91e
 +        tool_call_id=required(payload, "toolCallId", decode_str, path),
 +        name=required(payload, "name", decode_str, path),
 +        status=required(payload, "status", cast('Decoder[Literal["running", "completed", "failed", "cancelled"]]', literal(frozenset({"running", "completed", "failed", "cancelled"}))), path),
++        process=optional(payload, "process", decode_bool, path),
++        exit_status=optional(payload, "exitStatus", parse_workspace_process_exit, path),
 +    )
 +
 +
@@ -2616,23 +4838,63 @@ index 88c9ac24aba1151e6ff67d27ae14278e57bdf617..6e5083c88d79a8c530b5d8ce057dd91e
 +        session_file=required(payload, "sessionFile", decode_str, path),
 +        cwd=required(payload, "cwd", decode_str, path),
 +        session_id=required(payload, "sessionId", decode_str, path),
++        title=optional(payload, "title", decode_str, path),
++    )
++
++
++def parse_workspace_model(value: object, path: str = "WorkspaceModel") -> WorkspaceModel:
++    payload = expect_object(value, path)
++    return WorkspaceModel(
++        provider=required(payload, "provider", decode_str, path),
++        id=required(payload, "id", decode_str, path),
++    )
++
++
++def parse_history_page(value: object, path: str = "HistoryPage") -> HistoryPage:
++    payload = expect_object(value, path)
++    return HistoryPage(
++        snapshot=required(payload, "snapshot", decode_str, path),
++        offset=required(payload, "offset", decode_int, path),
++        total=required(payload, "total", decode_int, path),
++        base_id=required(payload, "baseId", nullable(decode_str), path),
++        next=optional(payload, "next", decode_str, path),
++    )
++
++
++def parse_workspace_child(value: object, path: str = "WorkspaceChild") -> WorkspaceChild:
++    payload = expect_object(value, path)
++    return WorkspaceChild(
++        owner_session_id=required(payload, "ownerSessionId", decode_str, path),
++        run=required(payload, "run", decode_int, path),
++        session_file=required(payload, "sessionFile", decode_str, path),
++        id=required(payload, "id", decode_str, path),
++        agent=required(payload, "agent", decode_str, path),
++        parent_tool_call_id=required(payload, "parentToolCallId", decode_str, path),
++        detached=required(payload, "detached", decode_bool, path),
++        status=required(payload, "status", _decode_subagent_lifecycle_status, path),
 +    )
 +
 +
  def parse_session_entries(value: object, path: str = "SessionEntries") -> SessionEntries:
      payload = expect_object(value, path)
      return SessionEntries(
-@@ -3200,6 +3289,9 @@ def parse_ready_event(value: object, path: str = "ReadyEvent") -> ReadyEvent:
+@@ -3200,6 +3428,15 @@ def parse_ready_event(value: object, path: str = "ReadyEvent") -> ReadyEvent:
          supported_protocol_versions=optional(payload, "supportedProtocolVersions", array(decode_int), path),
          max_frame_bytes=optional(payload, "maxFrameBytes", decode_int, path),
          max_reassembled_frame_bytes=optional(payload, "maxReassembledFrameBytes", decode_int, path),
 +        supports_prompt_receipts=optional(payload, "supportsPromptReceipts", decode_bool, path),
 +        supports_session_catalog=optional(payload, "supportsSessionCatalog", decode_bool, path),
++        supports_history_pages=optional(payload, "supportsHistoryPages", decode_bool, path),
++        supports_bound_forms=optional(payload, "supportsBoundForms", decode_bool, path),
++        supports_goal_prompts=optional(payload, "supportsGoalPrompts", decode_bool, path),
++        supports_workspace_children=optional(payload, "supportsWorkspaceChildren", decode_bool, path),
++        supports_prompt_images=optional(payload, "supportsPromptImages", decode_bool, path),
++        supports_workspace_controls=optional(payload, "supportsWorkspaceControls", decode_bool, path),
 +        supports_session_binding=optional(payload, "supportsSessionBinding", decode_bool, path),
          supports_bash_exclude_from_context=optional(payload, "supportsBashExcludeFromContext", decode_bool, path),
      )
  
-@@ -3228,6 +3320,19 @@ def parse_prompt_result_event(value: object, path: str = "PromptResultEvent") ->
+@@ -3228,6 +3465,19 @@ def parse_prompt_result_event(value: object, path: str = "PromptResultEvent") ->
      )
  
  
@@ -2652,7 +4914,48 @@ index 88c9ac24aba1151e6ff67d27ae14278e57bdf617..6e5083c88d79a8c530b5d8ce057dd91e
  def parse_session_settled_event(value: object, path: str = "SessionSettledEvent") -> SessionSettledEvent:
      payload = expect_object(value, path)
      required(payload, "type", cast('Decoder[Literal["session_settled"]]', literal(frozenset({"session_settled"}))), path)
-@@ -3704,6 +3809,15 @@ def parse_negotiate_protocol_result(value: object, path: str = "NegotiateProtoco
+@@ -3539,6 +3789,23 @@ def parse_ask_ui_request(value: object, path: str = "AskUiRequest") -> AskUiRequ
+     )
+ 
+ 
++def parse_bound_choice_option(value: object, path: str = "BoundChoiceOption") -> BoundChoiceOption:
++    payload = expect_object(value, path)
++    return BoundChoiceOption(
++        label=required(payload, "label", decode_str, path),
++        value=required(payload, "value", decode_str, path),
++    )
++
++
++def parse_bound_choice(value: object, path: str = "BoundChoice") -> BoundChoice:
++    payload = expect_object(value, path)
++    return BoundChoice(
++        field=required(payload, "field", decode_str, path),
++        question=required(payload, "question", decode_str, path),
++        options=required(payload, "options", array(parse_bound_choice_option), path),
++    )
++
++
+ def parse_form_ui_request(value: object, path: str = "FormUiRequest") -> FormUiRequest:
+     payload = expect_object(value, path)
+     required(payload, "type", cast('Decoder[Literal["extension_ui_request"]]', literal(frozenset({"extension_ui_request"}))), path)
+@@ -3547,6 +3814,8 @@ def parse_form_ui_request(value: object, path: str = "FormUiRequest") -> FormUiR
+         id=required(payload, "id", decode_str, path),
+         html=required(payload, "html", decode_str, path),
+         timeout=optional(payload, "timeout", decode_int, path),
++        tool_call_id=optional(payload, "toolCallId", decode_str, path),
++        choice=optional(payload, "choice", parse_bound_choice, path),
+     )
+ 
+ 
+@@ -3651,6 +3920,7 @@ def parse_extension_ui_request(value: object, path: str = "ExtensionUiRequest")
+         prompt_style=optional(payload, "promptStyle", decode_bool, path),
+         questions=optional(payload, "questions", array(parse_ask_question), path),
+         html=optional(payload, "html", decode_str, path),
++        choice=optional(payload, "choice", parse_bound_choice, path),
+         target_id=optional(payload, "targetId", decode_str, path),
+         notify_type=optional(payload, "notifyType", _decode_notify_type, path),
+         status_key=optional(payload, "statusKey", decode_str, path),
+@@ -3704,6 +3974,15 @@ def parse_negotiate_protocol_result(value: object, path: str = "NegotiateProtoco
      )
  
  
@@ -2668,7 +4971,7 @@ index 88c9ac24aba1151e6ff67d27ae14278e57bdf617..6e5083c88d79a8c530b5d8ce057dd91e
  def parse_abort_and_deliver_queue_result(value: object, path: str = "AbortAndDeliverQueueResult") -> AbortAndDeliverQueueResult:
      payload = expect_object(value, path)
      return AbortAndDeliverQueueResult(
-@@ -3711,6 +3825,45 @@ def parse_abort_and_deliver_queue_result(value: object, path: str = "AbortAndDel
+@@ -3711,6 +3990,68 @@ def parse_abort_and_deliver_queue_result(value: object, path: str = "AbortAndDel
      )
  
  
@@ -2686,6 +4989,7 @@ index 88c9ac24aba1151e6ff67d27ae14278e57bdf617..6e5083c88d79a8c530b5d8ce057dd91e
 +        session_file=required(payload, "sessionFile", decode_str, path),
 +        session_id=required(payload, "sessionId", decode_str, path),
 +        binding_id=required(payload, "bindingId", decode_str, path),
++        choice_forms=optional(payload, "choiceForms", decode_bool, path),
 +    )
 +
 +
@@ -2694,6 +4998,26 @@ index 88c9ac24aba1151e6ff67d27ae14278e57bdf617..6e5083c88d79a8c530b5d8ce057dd91e
 +    return ListSessionsResult(
 +        cwd=required(payload, "cwd", decode_str, path),
 +        sessions=required(payload, "sessions", array(parse_workspace_session), path),
++    )
++
++
++def parse_workspace_options_result(value: object, path: str = "WorkspaceOptionsResult") -> WorkspaceOptionsResult:
++    payload = expect_object(value, path)
++    return WorkspaceOptionsResult(
++        cwd=required(payload, "cwd", decode_str, path),
++        models=required(payload, "models", array(parse_workspace_model), path),
++        session_file=optional(payload, "sessionFile", decode_str, path),
++        session_id=optional(payload, "sessionId", decode_str, path),
++        current=optional(payload, "current", parse_workspace_model, path),
++    )
++
++
++def parse_rename_session_result(value: object, path: str = "RenameSessionResult") -> RenameSessionResult:
++    payload = expect_object(value, path)
++    return RenameSessionResult(
++        session_file=required(payload, "sessionFile", decode_str, path),
++        session_id=required(payload, "sessionId", decode_str, path),
++        title=required(payload, "title", decode_str, path),
 +    )
 +
 +
@@ -2708,13 +5032,15 @@ index 88c9ac24aba1151e6ff67d27ae14278e57bdf617..6e5083c88d79a8c530b5d8ce057dd91e
 +        running=required(payload, "running", decode_bool, path),
 +        settled=required(payload, "settled", decode_bool, path),
 +        jobs=optional(payload, "jobs", array(parse_workspace_job), path),
++        children=optional(payload, "children", array(parse_workspace_child), path),
++        page=optional(payload, "page", parse_history_page, path),
 +    )
 +
 +
  def parse_clear_context_result(value: object, path: str = "ClearContextResult") -> ClearContextResult:
      payload = expect_object(value, path)
      return ClearContextResult(
-@@ -3817,6 +3970,7 @@ _RPC_AGENT_EVENT_CASES: Final[dict[str, Decoder[RpcAgentEvent]]] = {
+@@ -3817,6 +4158,7 @@ _RPC_AGENT_EVENT_CASES: Final[dict[str, Decoder[RpcAgentEvent]]] = {
  
  _RPC_NOTIFICATION_CASES: Final[dict[str, Decoder[RpcNotification]]] = {
          "ready": parse_ready_event,
@@ -2722,7 +5048,7 @@ index 88c9ac24aba1151e6ff67d27ae14278e57bdf617..6e5083c88d79a8c530b5d8ce057dd91e
          "prompt_result": parse_prompt_result_event,
          "session_settled": parse_session_settled_event,
          "extension_error": parse_extension_error,
-@@ -3890,6 +4044,19 @@ class WireClient:
+@@ -3890,6 +4232,19 @@ class WireClient:
      def _listen(self, frame_type: str, listener: Callable[..., None]) -> Callable[[], None]:
          raise NotImplementedError
  
@@ -2742,7 +5068,7 @@ index 88c9ac24aba1151e6ff67d27ae14278e57bdf617..6e5083c88d79a8c530b5d8ce057dd91e
      def steer(self, message: str, *, images: Sequence[ImageContent] | None = None) -> None:
          """Queue a steering message."""
          params: dict[str, object] = {}
-@@ -3939,6 +4106,38 @@ class WireClient:
+@@ -3939,6 +4294,65 @@ class WireClient:
          params: dict[str, object] = {}
          self._command("resume", params)
  
@@ -2753,12 +5079,14 @@ index 88c9ac24aba1151e6ff67d27ae14278e57bdf617..6e5083c88d79a8c530b5d8ce057dd91e
 +        params["idempotencyKey"] = idempotency_key
 +        return parse_lookup_submission_result(self._command("lookup_submission", params), "lookup_submission")
 +
-+    def bind_session(self, session_file: str, session_id: str, binding_id: str) -> BindSessionResult:
++    def bind_session(self, session_file: str, session_id: str, binding_id: str, *, choice_forms: bool | None = None) -> BindSessionResult:
 +        """Bind live events and tool dialogs to a checked session until close_session. A fresh bindingId identifies this activation."""
 +        params: dict[str, object] = {}
 +        params["sessionFile"] = session_file
 +        params["sessionId"] = session_id
 +        params["bindingId"] = binding_id
++        if choice_forms is not None:
++            params["choiceForms"] = choice_forms
 +        return parse_bind_session_result(self._command("bind_session", params), "bind_session")
 +
 +    def list_sessions(self) -> ListSessionsResult:
@@ -2766,10 +5094,35 @@ index 88c9ac24aba1151e6ff67d27ae14278e57bdf617..6e5083c88d79a8c530b5d8ce057dd91e
 +        params: dict[str, object] = {}
 +        return parse_list_sessions_result(self._command("list_sessions", params), "list_sessions")
 +
-+    def read_session(self, session_file: str) -> ReadSessionResult:
++    def workspace_options(self, *, session_file: str | None = None, session_id: str | None = None) -> WorkspaceOptionsResult:
++        """Read available chat models and the selection for a new session or an exact root without opening it."""
++        params: dict[str, object] = {}
++        if session_file is not None:
++            params["sessionFile"] = session_file
++        if session_id is not None:
++            params["sessionId"] = session_id
++        return parse_workspace_options_result(self._command("workspace_options", params), "workspace_options")
++
++    def rename_session(self, session_file: str, session_id: str, title: str) -> RenameSessionResult:
++        """Rename an exact stored root and verify the title from its catalog."""
++        params: dict[str, object] = {}
++        params["sessionFile"] = session_file
++        params["sessionId"] = session_id
++        params["title"] = title
++        return parse_rename_session_result(self._command("rename_session", params), "rename_session")
++
++    def read_session(self, session_file: str, *, paged: bool | None = None, after_id: str | None = None, message_id: str | None = None, cursor: str | None = None) -> ReadSessionResult:
 +        """Read the current transcript and activity at one cut, checking its exact file."""
 +        params: dict[str, object] = {}
 +        params["sessionFile"] = session_file
++        if paged is not None:
++            params["paged"] = paged
++        if after_id is not None:
++            params["afterId"] = after_id
++        if message_id is not None:
++            params["messageId"] = message_id
++        if cursor is not None:
++            params["cursor"] = cursor
 +        return parse_read_session_result(self._command("read_session", params), "read_session")
 +
 +    def close_session(self, session_file: str) -> CancellationResult:
@@ -2781,7 +5134,7 @@ index 88c9ac24aba1151e6ff67d27ae14278e57bdf617..6e5083c88d79a8c530b5d8ce057dd91e
      def new_session(self, *, parent_session: str | None = None, session_id: str | None = None) -> CancellationResult:
          """Start a new session. `sessionId` names it in place of a minted id: a lowercase UUID no other session carries, else the request fails and the current session stays."""
          params: dict[str, object] = {}
-@@ -4226,13 +4425,15 @@ class WireClient:
+@@ -4226,13 +4640,15 @@ class WireClient:
              params["outputPath"] = str(output_path)
          return Path(required(expect_object(self._command("export_html", params), "export_html"), "path", decode_str, "export_html"))
  
@@ -2798,7 +5151,7 @@ index 88c9ac24aba1151e6ff67d27ae14278e57bdf617..6e5083c88d79a8c530b5d8ce057dd91e
          if provider is not None:
              params["provider"] = provider
          if model_id is not None:
-@@ -4376,6 +4577,10 @@ class WireClient:
+@@ -4376,6 +4792,10 @@ class WireClient:
          """Subscribe to `ready`: First frame after startup; transport fields are absent on servers without protocol v2."""
          return self._listen("ready", listener)
  
@@ -2809,16 +5162,26 @@ index 88c9ac24aba1151e6ff67d27ae14278e57bdf617..6e5083c88d79a8c530b5d8ce057dd91e
      def on_prompt_result(self, listener: Callable[[PromptResultEvent], None]) -> Callable[[], None]:
          """Subscribe to `prompt_result`: Terminal outcome of one accepted `prompt` / `abort_and_prompt`, keyed by request `id`."""
          return self._listen("prompt_result", listener)
-@@ -4660,6 +4865,8 @@ __all__ = [
+@@ -4660,6 +5080,10 @@ __all__ = [
      "AvailableSlashCommand",
      "BashExecutionMessage",
      "BashResult",
 +    "BindSessionResult",
++    "BoundChoice",
++    "BoundChoiceOption",
 +    "BoundSessionEvent",
      "BranchMessage",
      "BranchResult",
      "BranchSummaryMessage",
-@@ -4717,6 +4924,7 @@ __all__ = [
+@@ -4709,6 +5133,7 @@ __all__ = [
+     "GoalStatus",
+     "GoalUpdatedEvent",
+     "HandoffResult",
++    "HistoryPage",
+     "HookMessage",
+     "HostToolDefinition",
+     "HostUriSchemeDefinition",
+@@ -4717,6 +5142,7 @@ __all__ = [
      "InterruptMode",
      "IrcMessageEvent",
      "LineRange",
@@ -2826,7 +5189,7 @@ index 88c9ac24aba1151e6ff67d27ae14278e57bdf617..6e5083c88d79a8c530b5d8ce057dd91e
      "LiveConnectResult",
      "LiveEndEvent",
      "LiveLevelsEvent",
-@@ -4729,6 +4937,7 @@ __all__ = [
+@@ -4729,6 +5155,7 @@ __all__ = [
      "LogoutAccountConnection",
      "LogoutAccountLink",
      "LogoutResult",
@@ -2834,7 +5197,15 @@ index 88c9ac24aba1151e6ff67d27ae14278e57bdf617..6e5083c88d79a8c530b5d8ce057dd91e
      "LoopCondition",
      "LoopDurationLimit",
      "LoopIterationsLimit",
-@@ -4769,6 +4978,7 @@ __all__ = [
+@@ -4761,6 +5188,7 @@ __all__ = [
+     "PromoteQueuedMessageResult",
+     "PromptAck",
+     "PromptError",
++    "PromptGoal",
+     "PromptResultEvent",
+     "PromptStatus",
+     "PublishedShellJob",
+@@ -4769,9 +5197,11 @@ __all__ = [
      "QueueUpdateEvent",
      "QueuedMessageQueue",
      "QueuedMessagesState",
@@ -2842,7 +5213,11 @@ index 88c9ac24aba1151e6ff67d27ae14278e57bdf617..6e5083c88d79a8c530b5d8ce057dd91e
      "ReadyEvent",
      "RedactedThinkingContent",
      "RemoveQueuedMessageResult",
-@@ -4810,6 +5020,7 @@ __all__ = [
++    "RenameSessionResult",
+     "RestoredQueuedMessage",
+     "RetryFallbackAppliedEvent",
+     "RetryFallbackSucceededEvent",
+@@ -4810,6 +5240,7 @@ __all__ = [
      "SubagentSnapshot",
      "SubagentStatus",
      "SubagentSubscriptionLevel",
@@ -2850,25 +5225,39 @@ index 88c9ac24aba1151e6ff67d27ae14278e57bdf617..6e5083c88d79a8c530b5d8ce057dd91e
      "TextContent",
      "ThinkingConfig",
      "ThinkingContent",
-@@ -4842,6 +5053,8 @@ __all__ = [
+@@ -4842,6 +5273,12 @@ __all__ = [
      "UserContent",
      "UserMessage",
      "WidgetPlacement",
++    "WorkspaceChild",
 +    "WorkspaceJob",
++    "WorkspaceModel",
++    "WorkspaceOptionsResult",
++    "WorkspaceProcessExit",
 +    "WorkspaceSession",
      "parse_abort_and_deliver_queue_result",
      "parse_abort_and_restore_queue_result",
      "parse_advisor_catchup_end_event",
-@@ -4883,6 +5096,8 @@ __all__ = [
+@@ -4883,6 +5320,10 @@ __all__ = [
      "parse_available_slash_command",
      "parse_bash_execution_message",
      "parse_bash_result",
 +    "parse_bind_session_result",
++    "parse_bound_choice",
++    "parse_bound_choice_option",
 +    "parse_bound_session_event",
      "parse_branch_message",
      "parse_branch_result",
      "parse_branch_summary_message",
-@@ -4929,6 +5144,7 @@ __all__ = [
+@@ -4922,6 +5363,7 @@ __all__ = [
+     "parse_goal_result",
+     "parse_goal_updated_event",
+     "parse_handoff_result",
++    "parse_history_page",
+     "parse_hook_message",
+     "parse_host_tool_definition",
+     "parse_host_uri_scheme_definition",
+@@ -4929,6 +5371,7 @@ __all__ = [
      "parse_input_ui_request",
      "parse_irc_message_event",
      "parse_line_range",
@@ -2876,7 +5265,7 @@ index 88c9ac24aba1151e6ff67d27ae14278e57bdf617..6e5083c88d79a8c530b5d8ce057dd91e
      "parse_live_connect_result",
      "parse_live_end_event",
      "parse_live_levels_event",
-@@ -4939,6 +5155,7 @@ __all__ = [
+@@ -4939,6 +5382,7 @@ __all__ = [
      "parse_logout_account_connection",
      "parse_logout_account_link",
      "parse_logout_result",
@@ -2884,7 +5273,13 @@ index 88c9ac24aba1151e6ff67d27ae14278e57bdf617..6e5083c88d79a8c530b5d8ce057dd91e
      "parse_loop_condition",
      "parse_loop_duration_limit",
      "parse_loop_iterations_limit",
-@@ -4974,6 +5191,7 @@ __all__ = [
+@@ -4969,14 +5413,17 @@ __all__ = [
+     "parse_promote_queued_message_result",
+     "parse_prompt_ack",
+     "parse_prompt_error",
++    "parse_prompt_goal",
+     "parse_prompt_result_event",
+     "parse_published_shell_job",
      "parse_python_execution_message",
      "parse_queue_update_event",
      "parse_queued_messages_state",
@@ -2892,7 +5287,11 @@ index 88c9ac24aba1151e6ff67d27ae14278e57bdf617..6e5083c88d79a8c530b5d8ce057dd91e
      "parse_ready_event",
      "parse_redacted_thinking_content",
      "parse_remove_queued_message_result",
-@@ -5007,6 +5225,7 @@ __all__ = [
++    "parse_rename_session_result",
+     "parse_restored_queued_message",
+     "parse_retry_fallback_applied_event",
+     "parse_retry_fallback_succeeded_event",
+@@ -5007,6 +5454,7 @@ __all__ = [
      "parse_subagent_progress_event",
      "parse_subagent_progress_payload",
      "parse_subagent_snapshot",
@@ -2900,21 +5299,88 @@ index 88c9ac24aba1151e6ff67d27ae14278e57bdf617..6e5083c88d79a8c530b5d8ce057dd91e
      "parse_text_content",
      "parse_thinking_config",
      "parse_thinking_content",
-@@ -5035,4 +5254,6 @@ __all__ = [
+@@ -5035,4 +5483,10 @@ __all__ = [
      "parse_usage_limit_wrap_up",
      "parse_user_content",
      "parse_user_message",
++    "parse_workspace_child",
 +    "parse_workspace_job",
++    "parse_workspace_model",
++    "parse_workspace_options_result",
++    "parse_workspace_process_exit",
 +    "parse_workspace_session",
  ]
+diff --git a/sdk/python/omp-rpc/tests/test_protocol.py b/sdk/python/omp-rpc/tests/test_protocol.py
+index bcdf59c18a1457eb1eabaf01a2a17d932361d8fb..31b6b794a806cdcfddf58950344460c0241f1243 100644
+--- a/sdk/python/omp-rpc/tests/test_protocol.py
++++ b/sdk/python/omp-rpc/tests/test_protocol.py
+@@ -126,6 +126,7 @@ class ProtocolParsingTests(unittest.TestCase):
+                 {
+                     "type": "cache_warming_end",
+                     "phase": "idle",
++                    "method": "replay",
+                     "provider": "anthropic",
+                     "model": "claude-sonnet-4-5",
+                     "outcome": "miss",
+@@ -133,8 +134,8 @@ class ProtocolParsingTests(unittest.TestCase):
+                     "warmingStopReason": "refresh missed the cache",
+                 },
+                 CacheWarmingEndEvent,
+-                lambda e: (e.outcome, e.usage["input"], e.warming_stop_reason),
+-                ("miss", 3, "refresh missed the cache"),
++                lambda e: (e.method, e.outcome, e.usage["input"], e.warming_stop_reason),
++                ("replay", "miss", 3, "refresh missed the cache"),
+             ),
+             (
+                 {"type": "thinking_level_changed", "thinkingLevel": "high", "configured": "auto", "resolved": "high"},
+diff --git a/sdk/rust/omp-rpc/src/client.rs b/sdk/rust/omp-rpc/src/client.rs
+index 2b3d94caa5b2c297c7255a75411bd03a24facb04..6e74ceea485dcfbc02390a49ca99165463e8c71b 100644
+--- a/sdk/rust/omp-rpc/src/client.rs
++++ b/sdk/rust/omp-rpc/src/client.rs
+@@ -826,6 +826,15 @@ impl Client {
+ 				supported_protocol_versions:        None,
+ 				max_frame_bytes:                    None,
+ 				max_reassembled_frame_bytes:        None,
++				supports_prompt_receipts:           None,
++				supports_session_catalog:           None,
++				supports_history_pages:             None,
++				supports_bound_forms:               None,
++				supports_goal_prompts:              None,
++				supports_workspace_children:        None,
++				supports_prompt_images:             None,
++				supports_workspace_controls:        None,
++				supports_session_binding:           None,
+ 				supports_bash_exclude_from_context: None,
+ 			},
+ 			shared,
 diff --git a/sdk/rust/omp-rpc/src/wire.rs b/sdk/rust/omp-rpc/src/wire.rs
-index fe1d16ccce67430a6ed438fe955810a96fca350d..4dc243114811b71a17878648095433545bec52c8 100644
+index fe1d16ccce67430a6ed438fe955810a96fca350d..79d206b50d1a53f58d8fe6d0bbf3b9c4742783e2 100644
 --- a/sdk/rust/omp-rpc/src/wire.rs
 +++ b/sdk/rust/omp-rpc/src/wire.rs
-@@ -3797,6 +3797,25 @@ pub struct AvailableSlashCommand {
+@@ -2922,6 +2922,13 @@ impl GoalOp {
+ 	}
+ }
+ 
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct PromptGoal {
++	pub action: PromptGoalAction,
++	#[serde(default, skip_serializing_if = "Option::is_none")]
++	pub objective: Option<String>,
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+ pub enum GoalStatus {
+ 	#[serde(rename = "active")]
+@@ -3797,6 +3804,69 @@ pub struct AvailableSlashCommand {
  	pub subcommands: Option<Vec<SlashSubcommand>>,
  }
  
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct WorkspaceProcessExit {
++	#[serde(rename = "exitCode", default, skip_serializing_if = "Option::is_none")]
++	pub exit_code: Option<i64>,
++}
++
 +#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 +pub struct WorkspaceJob {
 +	#[serde(rename = "jobId")]
@@ -2923,6 +5389,10 @@ index fe1d16ccce67430a6ed438fe955810a96fca350d..4dc243114811b71a1787864809543354
 +	pub tool_call_id: String,
 +	pub name: String,
 +	pub status: WorkspaceJobStatus,
++	#[serde(default, skip_serializing_if = "Option::is_none")]
++	pub process: Option<bool>,
++	#[serde(rename = "exitStatus", default, skip_serializing_if = "Option::is_none")]
++	pub exit_status: Option<WorkspaceProcessExit>,
 +}
 +
 +#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2932,12 +5402,46 @@ index fe1d16ccce67430a6ed438fe955810a96fca350d..4dc243114811b71a1787864809543354
 +	pub cwd: String,
 +	#[serde(rename = "sessionId")]
 +	pub session_id: String,
++	#[serde(default, skip_serializing_if = "Option::is_none")]
++	pub title: Option<String>,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct WorkspaceModel {
++	pub provider: String,
++	pub id: String,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct HistoryPage {
++	pub snapshot: String,
++	pub offset: i64,
++	pub total: i64,
++	#[serde(rename = "baseId", deserialize_with = "Deserialize::deserialize")]
++	pub base_id: Option<String>,
++	#[serde(default, skip_serializing_if = "Option::is_none")]
++	pub next: Option<String>,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct WorkspaceChild {
++	#[serde(rename = "ownerSessionId")]
++	pub owner_session_id: String,
++	pub run: i64,
++	#[serde(rename = "sessionFile")]
++	pub session_file: String,
++	pub id: String,
++	pub agent: String,
++	#[serde(rename = "parentToolCallId")]
++	pub parent_tool_call_id: String,
++	pub detached: bool,
++	pub status: SubagentLifecycleStatus,
 +}
 +
  /// OMP-native session entries in append order.
  #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
  pub struct SessionEntries {
-@@ -4582,6 +4601,15 @@ pub struct ReadyEvent {
+@@ -4582,6 +4652,33 @@ pub struct ReadyEvent {
  	pub max_frame_bytes: Option<i64>,
  	#[serde(rename = "maxReassembledFrameBytes", default, skip_serializing_if = "Option::is_none")]
  	pub max_reassembled_frame_bytes: Option<i64>,
@@ -2947,13 +5451,31 @@ index fe1d16ccce67430a6ed438fe955810a96fca350d..4dc243114811b71a1787864809543354
 +	/// Workspace-scoped list, switch, snapshot, and close.
 +	#[serde(rename = "supportsSessionCatalog", default, skip_serializing_if = "Option::is_none")]
 +	pub supports_session_catalog: Option<bool>,
++	/// Bound history can be read from a fixed branch cut, in ordered pages, or by inserted message id.
++	#[serde(rename = "supportsHistoryPages", default, skip_serializing_if = "Option::is_none")]
++	pub supports_history_pages: Option<bool>,
++	/// The host can select single-choice asks when binding a workspace session.
++	#[serde(rename = "supportsBoundForms", default, skip_serializing_if = "Option::is_none")]
++	pub supports_bound_forms: Option<bool>,
++	/// When bound, a literal submission can start or resume one goal with its own turn.
++	#[serde(rename = "supportsGoalPrompts", default, skip_serializing_if = "Option::is_none")]
++	pub supports_goal_prompts: Option<bool>,
++	/// Progress subscription emits owned direct children of the bound root and read_session carries its running snapshot.
++	#[serde(rename = "supportsWorkspaceChildren", default, skip_serializing_if = "Option::is_none")]
++	pub supports_workspace_children: Option<bool>,
++	/// submit_prompt accepts image positions in content and stores only the inserted image bytes.
++	#[serde(rename = "supportsPromptImages", default, skip_serializing_if = "Option::is_none")]
++	pub supports_prompt_images: Option<bool>,
++	/// Read workspace model choices without activating a session and rename an exact stored root.
++	#[serde(rename = "supportsWorkspaceControls", default, skip_serializing_if = "Option::is_none")]
++	pub supports_workspace_controls: Option<bool>,
 +	/// The host can bind the exact file and native id to a live event stream.
 +	#[serde(rename = "supportsSessionBinding", default, skip_serializing_if = "Option::is_none")]
 +	pub supports_session_binding: Option<bool>,
  	/// `bash` accepts `excludeFromContext`; require exactly true before sending excluded commands.
  	#[serde(rename = "supportsBashExcludeFromContext", default, skip_serializing_if = "Option::is_none")]
  	pub supports_bash_exclude_from_context: Option<bool>,
-@@ -4640,6 +4668,21 @@ pub struct PromptResultEvent {
+@@ -4640,6 +4737,21 @@ pub struct PromptResultEvent {
  	pub error: Option<PromptError>,
  }
  
@@ -2975,7 +5497,38 @@ index fe1d16ccce67430a6ed438fe955810a96fca350d..4dc243114811b71a1787864809543354
  /// The session went quiet: the last run yielded and no background work can wake it.
  #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
  pub struct SessionSettledEvent {}
-@@ -5568,6 +5611,7 @@ pub struct HostUriSchemeDefinition {
+@@ -5065,6 +5177,19 @@ pub struct AskUiRequest {
+ 	pub timeout: Option<i64>,
+ }
+ 
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct BoundChoiceOption {
++	pub label: String,
++	pub value: String,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct BoundChoice {
++	pub field: String,
++	pub question: String,
++	pub options: Vec<BoundChoiceOption>,
++}
++
+ /// The HTML `<form>` of one `ui.formDialog` call (the `ask` tool or an extension); no opt-in is required.
+ #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+ pub struct FormUiRequest {
+@@ -5072,6 +5197,10 @@ pub struct FormUiRequest {
+ 	pub html: String,
+ 	#[serde(default, skip_serializing_if = "Option::is_none")]
+ 	pub timeout: Option<i64>,
++	#[serde(rename = "toolCallId", default, skip_serializing_if = "Option::is_none")]
++	pub tool_call_id: Option<String>,
++	#[serde(default, skip_serializing_if = "Option::is_none")]
++	pub choice: Option<BoundChoice>,
+ }
+ 
+ /// Close the dialog opened by request `targetId`; a later answer to it is ignored.
+@@ -5568,6 +5697,7 @@ pub struct HostUriSchemeDefinition {
  pub enum RpcNotification {
  	/// First frame after startup; transport fields are absent on servers without protocol v2.
  	Ready(ReadyEvent),
@@ -2983,7 +5536,7 @@ index fe1d16ccce67430a6ed438fe955810a96fca350d..4dc243114811b71a1787864809543354
  	/// Terminal outcome of one accepted `prompt` / `abort_and_prompt`, keyed by request `id`.
  	PromptResult(PromptResultEvent),
  	/// The session went quiet: the last run yielded and no background work can wake it.
-@@ -5623,6 +5667,7 @@ impl RpcNotification {
+@@ -5623,6 +5753,7 @@ impl RpcNotification {
  	pub fn from_value(value: Value) -> Result<Self, serde_json::Error> {
  		let decode: fn(Value) -> Result<Self, serde_json::Error> = match value.get("type").and_then(Value::as_str) {
  			Some("ready") => |value| serde_json::from_value(value).map(Self::Ready),
@@ -2991,7 +5544,7 @@ index fe1d16ccce67430a6ed438fe955810a96fca350d..4dc243114811b71a1787864809543354
  			Some("prompt_result") => |value| serde_json::from_value(value).map(Self::PromptResult),
  			Some("session_settled") => |value| serde_json::from_value(value).map(Self::SessionSettled),
  			Some("extension_error") => |value| serde_json::from_value(value).map(Self::ExtensionError),
-@@ -5657,6 +5702,7 @@ impl Serialize for RpcNotification {
+@@ -5657,6 +5788,7 @@ impl Serialize for RpcNotification {
  	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
  		match self {
  			Self::Ready(member) => serialize_tagged(member, &[("type", "ready")], serializer),
@@ -2999,7 +5552,7 @@ index fe1d16ccce67430a6ed438fe955810a96fca350d..4dc243114811b71a1787864809543354
  			Self::PromptResult(member) => serialize_tagged(member, &[("type", "prompt_result")], serializer),
  			Self::SessionSettled(member) => serialize_tagged(member, &[("type", "session_settled")], serializer),
  			Self::ExtensionError(member) => serialize_tagged(member, &[("type", "extension_error")], serializer),
-@@ -5711,7 +5757,7 @@ impl RpcServerFrame {
+@@ -5711,7 +5843,7 @@ impl RpcServerFrame {
  		let decode: fn(Value) -> Result<Self, serde_json::Error> = match value.get("type").and_then(Value::as_str) {
  			Some("response") => |value| serde_json::from_value(value).map(Self::Response),
  			Some("host_tool_call" | "host_tool_cancel" | "host_uri_request" | "host_uri_cancel") => |value| serde_json::from_value(value).map(Self::RpcHostRequest),
@@ -3008,7 +5561,7 @@ index fe1d16ccce67430a6ed438fe955810a96fca350d..4dc243114811b71a1787864809543354
  			_ => |value| Ok(Self::Unknown(value)),
  		};
  		decode(value)
-@@ -5747,6 +5793,29 @@ pub struct NegotiateProtocolResult {
+@@ -5747,6 +5879,31 @@ pub struct NegotiateProtocolResult {
  	pub protocol_version: i64,
  }
  
@@ -3022,6 +5575,8 @@ index fe1d16ccce67430a6ed438fe955810a96fca350d..4dc243114811b71a1787864809543354
 +	pub images: Option<Vec<ImageContent>>,
 +	#[serde(rename = "idempotencyKey", default, skip_serializing_if = "Option::is_none")]
 +	pub idempotency_key: Option<String>,
++	#[serde(rename = "goalControl", default, skip_serializing_if = "Option::is_none")]
++	pub goal_control: Option<PromptGoal>,
 +	#[serde(default, skip_serializing_if = "Option::is_none")]
 +	pub content: Option<Vec<Map<String, Value>>>,
 +}
@@ -3038,7 +5593,7 @@ index fe1d16ccce67430a6ed438fe955810a96fca350d..4dc243114811b71a1787864809543354
  #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
  pub struct PromptParams {
  	pub message: String,
-@@ -5797,6 +5866,76 @@ pub struct AbortAndDeliverQueueResult {
+@@ -5797,6 +5954,130 @@ pub struct AbortAndDeliverQueueResult {
  	pub aborted: bool,
  }
  
@@ -3066,6 +5621,8 @@ index fe1d16ccce67430a6ed438fe955810a96fca350d..4dc243114811b71a1787864809543354
 +	pub session_id: String,
 +	#[serde(rename = "bindingId")]
 +	pub binding_id: String,
++	#[serde(rename = "choiceForms", default, skip_serializing_if = "Option::is_none")]
++	pub choice_forms: Option<bool>,
 +}
 +
 +#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3076,6 +5633,8 @@ index fe1d16ccce67430a6ed438fe955810a96fca350d..4dc243114811b71a1787864809543354
 +	pub session_id: String,
 +	#[serde(rename = "bindingId")]
 +	pub binding_id: String,
++	#[serde(rename = "choiceForms", default, skip_serializing_if = "Option::is_none")]
++	pub choice_forms: Option<bool>,
 +}
 +
 +#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3085,9 +5644,55 @@ index fe1d16ccce67430a6ed438fe955810a96fca350d..4dc243114811b71a1787864809543354
 +}
 +
 +#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct WorkspaceOptionsParams {
++	#[serde(rename = "sessionFile", default, skip_serializing_if = "Option::is_none")]
++	pub session_file: Option<String>,
++	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
++	pub session_id: Option<String>,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct WorkspaceOptionsResult {
++	pub cwd: String,
++	pub models: Vec<WorkspaceModel>,
++	#[serde(rename = "sessionFile", default, skip_serializing_if = "Option::is_none")]
++	pub session_file: Option<String>,
++	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
++	pub session_id: Option<String>,
++	#[serde(default, skip_serializing_if = "Option::is_none")]
++	pub current: Option<WorkspaceModel>,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct RenameSessionParams {
++	#[serde(rename = "sessionFile")]
++	pub session_file: String,
++	#[serde(rename = "sessionId")]
++	pub session_id: String,
++	pub title: String,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct RenameSessionResult {
++	#[serde(rename = "sessionFile")]
++	pub session_file: String,
++	#[serde(rename = "sessionId")]
++	pub session_id: String,
++	pub title: String,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 +pub struct ReadSessionParams {
 +	#[serde(rename = "sessionFile")]
 +	pub session_file: String,
++	#[serde(default, skip_serializing_if = "Option::is_none")]
++	pub paged: Option<bool>,
++	#[serde(rename = "afterId", default, skip_serializing_if = "Option::is_none")]
++	pub after_id: Option<String>,
++	#[serde(rename = "messageId", default, skip_serializing_if = "Option::is_none")]
++	pub message_id: Option<String>,
++	#[serde(default, skip_serializing_if = "Option::is_none")]
++	pub cursor: Option<String>,
 +}
 +
 +#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3104,6 +5709,10 @@ index fe1d16ccce67430a6ed438fe955810a96fca350d..4dc243114811b71a1787864809543354
 +	pub settled: bool,
 +	#[serde(default, skip_serializing_if = "Option::is_none")]
 +	pub jobs: Option<Vec<WorkspaceJob>>,
++	#[serde(default, skip_serializing_if = "Option::is_none")]
++	pub children: Option<Vec<WorkspaceChild>>,
++	#[serde(default, skip_serializing_if = "Option::is_none")]
++	pub page: Option<HistoryPage>,
 +}
 +
 +#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3115,7 +5724,7 @@ index fe1d16ccce67430a6ed438fe955810a96fca350d..4dc243114811b71a1787864809543354
  #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
  pub struct NewSessionParams {
  	#[serde(rename = "parentSession", default, skip_serializing_if = "Option::is_none")]
-@@ -6129,6 +6268,8 @@ pub struct SwitchSessionParams {
+@@ -6129,6 +6410,8 @@ pub struct SwitchSessionParams {
  	pub session_path: Option<String>,
  	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
  	pub session_id: Option<String>,
@@ -3124,7 +5733,32 @@ index fe1d16ccce67430a6ed438fe955810a96fca350d..4dc243114811b71a1787864809543354
  	#[serde(default, skip_serializing_if = "Option::is_none")]
  	pub provider: Option<String>,
  	#[serde(rename = "modelId", default, skip_serializing_if = "Option::is_none")]
-@@ -6566,6 +6707,30 @@ impl LoopStateState {
+@@ -6506,6 +6789,24 @@ impl AssistantErrorEventReason {
+ 	}
+ }
+ 
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
++pub enum PromptGoalAction {
++	#[serde(rename = "set")]
++	Set,
++	#[serde(rename = "resume")]
++	Resume,
++}
++
++impl PromptGoalAction {
++	/// Wire value.
++	pub fn as_str(self) -> &'static str {
++		match self {
++			Self::Set => "set",
++			Self::Resume => "resume",
++		}
++	}
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+ pub enum GoalModeStateMode {
+ 	#[serde(rename = "active")]
+@@ -6566,6 +6867,30 @@ impl LoopStateState {
  	}
  }
  
@@ -3155,7 +5789,7 @@ index fe1d16ccce67430a6ed438fe955810a96fca350d..4dc243114811b71a1787864809543354
  #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
  pub enum LogoutAccountType {
  	#[serde(rename = "api_key")]
-@@ -6831,6 +6996,31 @@ impl Command for NegotiateProtocolCommand {
+@@ -6831,6 +7156,31 @@ impl Command for NegotiateProtocolCommand {
  	}
  }
  
@@ -3187,7 +5821,7 @@ index fe1d16ccce67430a6ed438fe955810a96fca350d..4dc243114811b71a1787864809543354
  /// Submit a prompt; acknowledged once admitted, completed by its `prompt_result`.
  ///
  /// The returned value is only the acknowledgement: the work completes with a
-@@ -7009,6 +7199,94 @@ impl Command for ResumeCommand {
+@@ -7009,6 +7359,143 @@ impl Command for ResumeCommand {
  	}
  }
  
@@ -3219,6 +5853,8 @@ index fe1d16ccce67430a6ed438fe955810a96fca350d..4dc243114811b71a1787864809543354
 +	pub session_id: String,
 +	#[serde(rename = "bindingId")]
 +	pub binding_id: String,
++	#[serde(rename = "choiceForms", default, skip_serializing_if = "Option::is_none")]
++	pub choice_forms: Option<bool>,
 +}
 +
 +impl Command for BindSessionCommand {
@@ -3245,11 +5881,58 @@ index fe1d16ccce67430a6ed438fe955810a96fca350d..4dc243114811b71a1787864809543354
 +	}
 +}
 +
++/// Read available chat models and the selection for a new session or an exact root without opening it.
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
++pub struct WorkspaceOptionsCommand {
++	#[serde(rename = "sessionFile", default, skip_serializing_if = "Option::is_none")]
++	pub session_file: Option<String>,
++	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
++	pub session_id: Option<String>,
++}
++
++impl Command for WorkspaceOptionsCommand {
++	const NAME: &'static str = "workspace_options";
++	const TIMEOUT_MS: Option<u64> = None;
++	type Output = WorkspaceOptionsResult;
++
++	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
++		serde_json::from_value::<WorkspaceOptionsResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
++	}
++}
++
++/// Rename an exact stored root and verify the title from its catalog.
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct RenameSessionCommand {
++	#[serde(rename = "sessionFile")]
++	pub session_file: String,
++	#[serde(rename = "sessionId")]
++	pub session_id: String,
++	pub title: String,
++}
++
++impl Command for RenameSessionCommand {
++	const NAME: &'static str = "rename_session";
++	const TIMEOUT_MS: Option<u64> = None;
++	type Output = RenameSessionResult;
++
++	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
++		serde_json::from_value::<RenameSessionResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
++	}
++}
++
 +/// Read the current transcript and activity at one cut, checking its exact file.
 +#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 +pub struct ReadSessionCommand {
 +	#[serde(rename = "sessionFile")]
 +	pub session_file: String,
++	#[serde(default, skip_serializing_if = "Option::is_none")]
++	pub paged: Option<bool>,
++	#[serde(rename = "afterId", default, skip_serializing_if = "Option::is_none")]
++	pub after_id: Option<String>,
++	#[serde(rename = "messageId", default, skip_serializing_if = "Option::is_none")]
++	pub message_id: Option<String>,
++	#[serde(default, skip_serializing_if = "Option::is_none")]
++	pub cursor: Option<String>,
 +}
 +
 +impl Command for ReadSessionCommand {
@@ -3282,7 +5965,7 @@ index fe1d16ccce67430a6ed438fe955810a96fca350d..4dc243114811b71a1787864809543354
  /// Start a new session. `sessionId` names it in place of a minted id: a lowercase UUID no other session carries, else the request fails and the current session stays.
  #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
  pub struct NewSessionCommand {
-@@ -7794,6 +8072,8 @@ pub struct SwitchSessionCommand {
+@@ -7794,6 +8281,8 @@ pub struct SwitchSessionCommand {
  	pub session_path: Option<String>,
  	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
  	pub session_id: Option<String>,
@@ -3291,3 +5974,16 @@ index fe1d16ccce67430a6ed438fe955810a96fca350d..4dc243114811b71a1787864809543354
  	#[serde(default, skip_serializing_if = "Option::is_none")]
  	pub provider: Option<String>,
  	#[serde(rename = "modelId", default, skip_serializing_if = "Option::is_none")]
+diff --git a/sdk/rust/omp-rpc/tests/smoke.rs b/sdk/rust/omp-rpc/tests/smoke.rs
+index d8e79880df2c84de795a518c16a5e6d882d661e7..689bda666fd6f053042cdf494a9e1bac43c47b32 100644
+--- a/sdk/rust/omp-rpc/tests/smoke.rs
++++ b/sdk/rust/omp-rpc/tests/smoke.rs
+@@ -345,7 +345,7 @@ fn smoke_scripted_model() {
+ 					.iter()
+ 					.filter_map(|block| match block {
+ 						UserContent::Text(block) => block.text.clone(),
+-						UserContent::Image(_) => None,
++						UserContent::Image(_) | UserContent::Audio(_) => None,
+ 					})
+ 					.collect(),
+ 				None => String::new(),

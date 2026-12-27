@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
 import { replayBranch } from "../../contract/v2/history.js";
+import { terminalIdFor } from "../../candidate/v2/src/background.js";
 
 const message = (id: string, parentId: string | null, role: string, text: string) => ({
   type: "message",
@@ -47,7 +48,7 @@ it("preserves literal typed links without dereferencing or replaying untrusted f
     replayBranch({
       entries: [
         {
-          ...message("a", null, "user", "server projection"),
+          ...message("a", null, "user", 'see\n{"name":"doc","uri":"file:///private"}'),
           submittedContent: content.map((block) => ({ ...block, _meta: { private: true } })),
         },
       ],
@@ -98,4 +99,59 @@ it("restores the life of a retained tool without exposing arguments, result byte
     { sessionUpdate: "tool_call_update", toolCallId: "task", status: "completed" },
   ]);
   expect(JSON.stringify(replay)).not.toContain("private");
+});
+
+it("refuses two tool entities claiming the same id before replay begins", () => {
+  const begin = (id: string, parentId: string | null, name: string) => ({
+    type: "message",
+    id,
+    parentId,
+    message: { role: "assistant", content: [{ type: "toolCall", name, id: "same" }] },
+  });
+  const end = {
+    type: "message",
+    id: "b",
+    parentId: "a",
+    message: { role: "toolResult", toolName: "edit", toolCallId: "same", isError: false },
+  };
+  expect(() =>
+    replayBranch({ entries: [begin("a", null, "edit"), end, begin("c", "b", "read")], leafId: "c" }),
+  ).toThrow();
+});
+
+it("replays a process terminal and its verified exit without shell output", () => {
+  const begin = {
+    id: "a",
+    parentId: null,
+    type: "message",
+    message: { role: "assistant", content: [{ type: "toolCall", id: "bash-call", name: "bash" }] },
+  };
+  const running = {
+    id: "b",
+    parentId: "a",
+    type: "message",
+    message: {
+      role: "toolResult",
+      toolName: "bash",
+      toolCallId: "bash-call",
+      isError: false,
+      details: { async: { state: "running", type: "bash", jobId: "job" } },
+    },
+  };
+  const ended = {
+    id: "c",
+    parentId: "b",
+    type: "custom",
+    customType: "job_result",
+    data: {
+      toolCallId: "bash-call",
+      result: { details: { exitCode: 3, async: { type: "bash", jobId: "job", state: "failed" } } },
+    },
+  };
+  const updates = replayBranch({ entries: [begin, running, ended], leafId: "c" });
+  const terminalId = terminalIdFor("bash-call", "job");
+  expect(updates.filter((e) => e.sessionUpdate === "terminal_update")).toEqual([
+    { sessionUpdate: "terminal_update", terminalId },
+    { sessionUpdate: "terminal_update", terminalId, exitStatus: { exitCode: 3 } },
+  ]);
 });

@@ -5,5 +5,5 @@
     "noEmit": true,
     "rootDir": "."
   },
-  "include": ["src/**/*.ts", "test/**/*.ts", "contract/v2/**/*.ts"]
+  "include": ["src/**/*.ts", "test/**/*.ts", "contract/v2/**/*.ts", "candidate/v2/src/**/*.ts"]
 }

@@ -7,6 +7,27 @@
 | [02-oh-my-pi.patch](02-oh-my-pi.patch) | [oh-my-pi 19.8.14 · b5d5c078](https://github.com/can1357/oh-my-pi/tree/b5d5c0788df0edc83b960a1765eae2158de9b53e) | `rpc-submissions.ts` 的插入与查重，`rpc-mode.ts` 的会话绑定和终态，`session-manager.ts` 的原生日志，`openai-completions.ts` 对缺失用量的处理 |
 | [03-lody.patch](03-lody.patch) | [Lody · d529a100](https://github.com/LodyAI/Lody/tree/d529a1007de0fb8316498d461b497c9d8c296c66) | TS 和 Rust 的握手、恢复、回显与回执关联，首帧前断线时的重试策略，后台回收和按完成时间记账。未注册新 provider 或更新托管清单 |
 
+## 第二、三步联测
+
+本页两个补丁都是相对表中原始基线的完整改动。使用新文件前请先退出旧联测进程，
+在独立干净检出上重新应用。不要叠加在 [第一步版本](https://github.com/LodyAI/acp-extension-omp/tree/a73837f167ff6ea3c836d161d1d414469ce688a8/docs-ai/022-acp-v2-only/review) 上。
+
+- OMP 侧增加只读配置预览、持久化标题、图片槽位、单选问题、直接子任务的原生归属与 Goal 提交。
+  审查时重点看 `rpc-workspace.ts` 的非活动会话操作、`rpc-children.ts` 的父实例检查、
+  `rpc-submissions.ts` 的去重、目标变更时机与后台退出凭据，`rpc-history-pages.ts` 的分页快照，另核对 wire 生成物。
+  Rust SDK 的初始 `ReadyEvent` 对未握手字段保留未知。生成代码回归时还发现两处上游测试夹具已落后于协议，
+  Rust 文本回显检查漏了 `Audio` 分支，Python 的缓存预热事件缺少必填的 `method`。
+  这里补齐用例并断言相应方法，保留原解析器的严格要求。
+- Lody 侧补充 TS 和 Rust 同一规则的表单接收条件、Goal 能力协商及 Rust 根计划替换、
+  迟到移除保护。两端关闭未协商的子任务取消。补丁没有新增 provider 或修改运行时 manifest。
+- 在本机安装 [V2 私有候选](../../../candidate/v2/README.md)，分别将 TS `AgentClient` 和 Rust
+  `StdioAcpSession` 的 stdio 流接到真实 bin。每端新建后重启恢复，两次连接都指定同一合成视觉模型。
+  每端 10 个不同的提交键得到 10 个不同的插入 ID，1 次回放、1 次停止、2 次关闭。
+  问题选择、计划创建和更新、清空、Goal 暂停与恢复均通过，两端各产生 16 次本机模型请求。
+  计数包含工具执行后的续轮。客户端运行在临时目录，未使用真实 provider 或用户密钥。
+
+详细边界见[基础体验](../003-v2-candidate.md)及[协作实验](../004-collaboration.md)。
+
 ## Tern 如何提交消息
 
 1. [Tern 对 OMP 使用原生界面，另有独立的 ACP 聊天路径](https://github.com/stencil-hq/tern/blob/11827ab3310b499c2ec0fdb7c52758a26eb72d2f/docs/src/guide/agents.md#L12-L61)。在原生路径上，Tern [检查当前会话、焦点、编辑器和 `sendable`](https://github.com/stencil-hq/tern/blob/11827ab3310b499c2ec0fdb7c52758a26eb72d2f/app/tern/src/plugins/ops/agents.rs#L354-L429)，将 `sf`、节点 `id` 和 `text` 发给 OMP。这个 ID 指向输入框。
@@ -35,8 +56,8 @@
 ```sh
 set -eu
 D="$PWD"
-echo '153c3a4413d530b3105cd2094582c05a5f500ccca7d03f4a319dbf2df00ce5da  02-oh-my-pi.patch' | shasum -a 256 -c -
-echo '60fb391c00d2d70581e0889534285bf0a740fca8c2aef525e603eed41a5609c3  03-lody.patch' | shasum -a 256 -c -
+echo '401246bb67c882e8d4ea09a68307ba34b439755e731382b6d61ffccdf5ffe504  02-oh-my-pi.patch' | shasum -a 256 -c -
+echo 'a4c05c2421389a5261dc2a7ee0042f19b078ddc24c8e54874af1f9cdc75ba049  03-lody.patch' | shasum -a 256 -c -
 test "$(git -C "$OMP_REPO" rev-parse HEAD)" = b5d5c0788df0edc83b960a1765eae2158de9b53e
 test "$(git -C "$LODY_REPO" rev-parse HEAD)" = d529a1007de0fb8316498d461b497c9d8c296c66
 git -C "$OMP_REPO" apply --check "$D/02-oh-my-pi.patch"

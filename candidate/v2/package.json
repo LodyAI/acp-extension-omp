@@ -1,0 +1,32 @@
+{
+  "name": "acp-extension-omp",
+  "version": "0.2.0-v2.0",
+  "private": true,
+  "description": "Single-protocol ACP v2 candidate for a receipt-capable local OMP",
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": {
+    "acp-extension-omp": "dist/index.js"
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22.14.0 <23 || >=23.6.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepack": "node scripts/prepack.mjs"
+  },
+  "dependencies": {
+    "acp-sdk-preview": "npm:@agentclientprotocol/sdk@2.16.1",
+    "acp-extension-core": "0.1.8",
+    "zod": "4.3.6"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.1",
+    "typescript": "^5.9.3"
+  }
+}

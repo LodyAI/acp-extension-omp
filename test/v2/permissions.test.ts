@@ -48,6 +48,24 @@ async function setup(ask = true) {
   return { native, agent, updates, request, answer, cx };
 }
 
+it("does not transfer a nested approval to a same-id root tool", async () => {
+  const { native, cx, request, answer, updates } = await setup(false);
+  let asked = false;
+  void request.promise.then(() => {
+    asked = true;
+  });
+  try {
+    native.emit({ ...select, parentToolCallId: "different-source" });
+    answer.resolve({ outcome: { outcome: "selected", optionId: "once" } });
+    await vi.waitFor(() => expect(native.controls).toHaveLength(1));
+    expect(native.controls).toEqual([{ type: "extension_ui_response", id: select.id, cancelled: true }]);
+    expect(asked).toBe(false);
+    expect(updates.some((e) => e.sessionUpdate === "state_update" && e.state === "requires_action")).toBe(false);
+  } finally {
+    cx.close();
+  }
+});
+
 it("binds a one-shot permission to the native tool, waits for the user, and resumes once", async () => {
   const { native, updates, answer, request, cx } = await setup();
   const { params } = await request.promise;
@@ -114,3 +132,42 @@ it.each(["cancel", "close", "yield"])("cannot open a fresh permission from a too
   }
   cx.close();
 });
+
+it.each(["active", "closed", "next", "unknown-end", "error-detached", "wrong-end"])(
+  "does not rebind a tool ID or assert success without terminal evidence: %s",
+  async (mode) => {
+    const { native, cx, agent, answer, request, updates } = await setup(mode === "active");
+    try {
+      if (mode === "active") {
+        await request.promise;
+        native.emit({ ...start, toolName: "edit" });
+        answer.resolve({ outcome: { outcome: "selected", optionId: "once" } });
+      } else if (mode === "wrong-end") {
+        native.emit({ ...start, type: "tool_execution_end", toolName: "edit", isError: false });
+      } else if (mode === "error-detached") {
+        native.emit({
+          ...start,
+          type: "tool_execution_end",
+          isError: true,
+          result: { details: { async: { state: "running", jobId: "j" } } },
+        });
+      } else if (mode === "unknown-end") {
+        native.emit({ ...start, type: "tool_execution_end" });
+      } else {
+        native.emit({ ...start, type: "tool_execution_end", isError: false });
+        if (mode === "next") {
+          native.finish();
+          await vi.waitFor(() => expect(updates.at(-1)).toMatchObject({ state: "idle" }));
+          await agent.request("session/prompt", text("another"));
+        }
+        native.emit({ ...start, toolName: mode === "next" ? "bash" : "edit" });
+      }
+      await vi.waitFor(() => expect(cx.signal.aborted).toBe(true), { timeout: 350 });
+      expect(native.controls.some((frame) => frame.value === "Approve")).toBe(false);
+      if (mode === "unknown-end")
+        expect(updates.some((e) => e.sessionUpdate === "tool_call_update" && e.status === "completed")).toBe(false);
+    } finally {
+      cx.close();
+    }
+  },
+);

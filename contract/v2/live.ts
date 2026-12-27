@@ -184,9 +184,25 @@ export async function live(fixture: Fixture, stage: (name: string) => void) {
             assert(fixtureTool);
             const firstIdle = wake.findIndex((e) => e.sessionUpdate === "state_update" && e.state === "idle");
             assert(firstIdle > 0);
-            assert.deepEqual(Reflect.get(wake[firstIdle], "background"), [
-              { type: "tool_call", toolCallId: fixtureTool },
-            ]);
+            const [{ terminalId }] = z
+              .tuple([z.object({ type: z.literal("terminal"), terminalId: z.string().min(1) })])
+              .parse(Reflect.get(wake[firstIdle], "background"));
+            assert(
+              wake
+                .slice(0, firstIdle)
+                .some((e) => e.sessionUpdate === "terminal_update" && e.terminalId === terminalId && !e.exitStatus),
+            );
+            assert(
+              wake
+                .slice(0, firstIdle)
+                .some(
+                  (e) =>
+                    e.sessionUpdate === "tool_call_update" &&
+                    e.toolCallId === fixtureTool &&
+                    Array.isArray(e.content) &&
+                    e.content.some((c) => c.type === "terminal" && c.terminalId === terminalId),
+                ),
+            );
             assert(
               wake
                 .slice(0, firstIdle)
@@ -198,6 +214,20 @@ export async function live(fixture: Fixture, stage: (name: string) => void) {
                 ),
             );
             const later = wake.slice(firstIdle + 1);
+            const exit = later.findIndex(
+              (e) =>
+                e.sessionUpdate === "terminal_update" &&
+                e.terminalId === terminalId &&
+                z.object({ exitCode: z.literal(0) }).safeParse(e.exitStatus).success,
+            );
+            assert(
+              exit >= 0 &&
+                exit <
+                  later.findIndex(
+                    (e) =>
+                      e.sessionUpdate === "state_update" && Array.isArray(e.background) && !e.background.length,
+                  ),
+            );
             assert(
               later.some(
                 (e) =>

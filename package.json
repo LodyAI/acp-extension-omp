@@ -10,13 +10,18 @@
   "files": ["dist", "README.md", "LICENSE", "COMPATIBILITY.md", "TESTING.md", "RELEASE.md", "MIGRATION.md"],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json && tsc -p candidate/v2/tsconfig.json --noEmit",
     "test": "vitest run --dir test",
     "check": "npm run typecheck && npm run test",
     "smoke": "node scripts/smoke.mjs",
     "contract": "node scripts/contract.mjs",
-    "probe:v2": "tsc -p tsconfig.probe.json && node .probe-dist/probe.js",
-    "contract:v2": "tsc -p tsconfig.probe.json && node .probe-dist/probe.js --require-candidate",
+    "build:v2": "tsc -p candidate/v2/tsconfig.json",
+    "probe:v2": "tsc -p tsconfig.probe.json && node .probe-dist/contract/v2/probe.js",
+    "verify:v2": "node scripts/verify-package.mjs --v2-only",
+    "prepare:v2": "npm run build:v2 && tsc -p tsconfig.probe.json",
+    "smoke:v2": "npm run prepare:v2 && node scripts/run-v2.mjs smoke",
+    "capability-probe:v2": "npm run prepare:v2 && node scripts/run-v2.mjs capability",
+    "contract:v2": "npm run prepare:v2 && node scripts/run-v2.mjs contract",
     "prepack": "node scripts/prepack.mjs"
   },
   "engines": {

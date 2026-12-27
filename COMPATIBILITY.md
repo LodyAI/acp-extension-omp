@@ -23,6 +23,23 @@ Status: repository candidate; no production OMP version is declared supported ye
 
 ## 022 的独立验证范围
 
+**2026-12-27 的 V2 核对。** [官方发行列表](https://github.com/can1357/oh-my-pi/releases)
+当日最新稳定版为 [19.8.14](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.14)，
+上一版为 [19.8.13](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.13)。
+上表带日期的 V1 记录保留原测试时的角色。下表只记录私有 V2 候选在 macOS arm64 上的实测。
+
+| OMP | V2 握手 | 开放范围 |
+| --- | --- | --- |
+| 官方 19.8.14、19.8.13 | 拒绝 | 两行均缺少插入回执、目录和事件绑定，发布仍阻断 |
+| 官方 18.2.8、18.20.1、18.20.2 | 拒绝 | 历史对照只验证拒绝，没有发送 prompt |
+| 19.8.14 源码及 [OMP 配套补丁](docs-ai/022-acp-v2-only/review/02-oh-my-pi.patch) | 通过 | 仅在隔离工作区、合成回环模型和明确的客户端能力下联测 |
+
+V2 支持一个工作根、一个活动根会话。文本和链接走字面输入。图片、模型目录、标题和子任务按原生
+能力分别开放。单选表单还要求客户端支持 `elicitation.form`。Goal 需要双方声明同一组 Core 动作。
+计划只报告待办，不开放模式切换。子会话只报告已核实的直接关联和活动状态，缺少实时证据时为
+`unknown`。保持关闭的能力包括 fork、指定历史切点、定向停止、终端输出、插话已应用回执、
+Advisor、Loop 和 MCP 桥。见[测试明细](TESTING.md#022-的隔离验证)。
+
 在 macOS arm64 上，官方 `19.8.13` 和 `19.8.14` 通过原入口的 smoke 和主合同。两版独立能力探针都在
 `session/fork` 失败。第二个连接试图打开仍由源连接持有的会话时，原生切换虽返回成功，实际选中的文件
 与请求不符。保留精确身份拒绝。两版也均缺少插入回执、可信会话目录和事件绑定，无法通过

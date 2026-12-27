@@ -1,11 +1,11 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": {
-    "rootDir": "contract/v2",
+    "rootDir": ".",
     "outDir": ".probe-dist",
     "declaration": false,
     "lib": ["ES2024"],
     "noEmitOnError": true
   },
-  "include": ["contract/v2/probe.ts"]
+  "include": ["contract/v2/**/*.ts"]
 }

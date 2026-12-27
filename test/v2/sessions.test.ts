@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { cwd, initialize, opened, pair, sessionId, text } from "./peer.js";
+import { terminalIdFor } from "../../candidate/v2/src/background.js";
 
 it("validates workspace, cursor and authorization before switching or reading", async () => {
   const { native, connection, agent, updates } = pair();
@@ -181,14 +182,14 @@ it.each([false, true])(
 it("ends an observed promoted tool even when the first job snapshot is already complete", async () => {
   const { native, updates, agent, connection } = await opened();
   await agent.request("session/prompt", text("tool"));
-  const tool = { toolName: "bash", toolCallId: "tool" };
+  const tool = { toolName: "eval", toolCallId: "tool" };
   native.emit({ type: "tool_execution_start", ...tool });
   native.emit({
     type: "tool_execution_end",
     ...tool,
     result: { details: { async: { state: "running", jobId: "job" } } },
   });
-  native.jobs = [{ jobId: "job", name: "bash", toolCallId: "tool", status: "completed" }];
+  native.jobs = [{ jobId: "job", name: "eval", toolCallId: "tool", status: "completed" }];
   native.finish();
   await vi.waitFor(() => expect(updates.at(-1)).toMatchObject({ state: "idle", background: [] }));
   expect(updates.filter((e) => e.sessionUpdate === "tool_call_update")).toMatchObject([
@@ -244,7 +245,7 @@ it("does not let a prior async idle or a retry pause end a later wake", async ()
 
 it("publishes a promoted tool before idle, refreshes it on resume and keeps cancel from killing the job", async () => {
   const { agent, native, updates, connection } = await opened();
-  const job = { jobId: "bg", name: "bash", toolCallId: "call", status: "running" };
+  const job = { jobId: "bg", name: "bash", toolCallId: "call", status: "running", process: true };
   native.jobs = [];
   await agent.request("session/prompt", text("run"));
   native.emit({ type: "tool_execution_start", toolCallId: "call", toolName: "bash" });
@@ -260,18 +261,24 @@ it("publishes a promoted tool before idle, refreshes it on resume and keeps canc
   });
   native.jobs = [job];
   native.finish("completed", false);
-  const expected = { state: "idle", background: [{ type: "tool_call", toolCallId: "call" }] };
+  const terminalId = terminalIdFor("call", "bg");
+  const expected = { state: "idle", background: [{ type: "terminal", terminalId }] };
   await vi.waitFor(() => expect(updates.at(-1)).toMatchObject(expected));
   await agent.notify("session/cancel", { sessionId });
   await agent.request("session/resume", { cwd, sessionId });
   expect(native.calls.some((c) => c.type === "abort")).toBe(false);
-  expect(updates.slice(-2)).toMatchObject([{ toolCallId: "call", status: "in_progress" }, expected]);
-  native.jobs = [{ ...job, status: "completed" }];
+  expect(updates.slice(-3)).toMatchObject([
+    { sessionUpdate: "terminal_update", terminalId },
+    { toolCallId: "call", status: "in_progress" },
+    expected,
+  ]);
+  native.jobs = [{ ...job, status: "completed", exitStatus: { exitCode: 0 } }];
   native.emit({ type: "agent_start" });
   native.emit({ type: "agent_end", yielded: true, messages: [{ role: "assistant", stopReason: "stop" }] });
   native.emit({ type: "session_settled" });
   await vi.waitFor(() =>
-    expect(updates.slice(-3)).toMatchObject([
+    expect(updates.slice(-4)).toMatchObject([
+      { sessionUpdate: "terminal_update", terminalId, exitStatus: { exitCode: 0 } },
       { toolCallId: "call", status: "completed" },
       { state: "running", background: [] },
       { state: "idle", background: [] },

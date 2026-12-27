@@ -1,8 +1,8 @@
 diff --git a/.agents/notes/implemented/architecture/2026-12-01-acp-v2-dual-driver-architecture.md b/.agents/notes/implemented/architecture/2026-12-01-acp-v2-dual-driver-architecture.md
-index 3996e2ece801bf57e84f9e015129f55c848f2e4f..9c34d632085b0c997759a853c1984a7d78bb3e89 100644
+index 3996e2ece801bf57e84f9e015129f55c848f2e4f..bad4351022a1951b1bf3db20aa5a9d74e0f72b48 100644
 --- a/.agents/notes/implemented/architecture/2026-12-01-acp-v2-dual-driver-architecture.md
 +++ b/.agents/notes/implemented/architecture/2026-12-01-acp-v2-dual-driver-architecture.md
-@@ -25,6 +25,31 @@ Lody's original ACP client coupled `@agentclientprotocol/sdk` v1 wire types dire
+@@ -25,6 +25,42 @@ Lody's original ACP client coupled `@agentclientprotocol/sdk` v1 wire types dire
  - **Out-of-process `mcp/message` HTTP bridge (`apps/cli/src/agent/drivers/v2/mcp-over-acp-bridge.ts`)**: When a sandboxed V2 agent advertises `mcpTransports.acp`, `V2ProtocolDriver` lazily instantiates `McpOverAcpProvider` and forwards inbound `mcp/message` JSON-RPC requests and incrementally streamed SSE notifications via `response.body.getReader()` over loopback HTTP with session/workspace admission headers to `lody-mcp-http-host`, preserving the invariant that MCP tools never execute inside the daemon process.
  - **Quarantined V1 quirks and static AST boundary enforcement (`scripts/check-acp-architecture-boundary.mjs`)**: V1-only provider workarounds live exclusively under `drivers/v1/quirks/v1-provider-quirks.ts`, `drivers/v2/` stays 100% provider-neutral, `drivers/v1/` must use `@agentclientprotocol/sdk/unstable` (never the root entrypoint), and `session/` plus `lib/` import transitional boundary types from `drivers/protocol-driver.ts` rather than `@agentclientprotocol/sdk`.
  
@@ -22,6 +22,17 @@ index 3996e2ece801bf57e84f9e015129f55c848f2e4f..9c34d632085b0c997759a853c1984a7d
 +forward new messages as soon as the matching replay marker arrives, even before
 +the resume response. The history client keeps the other side of that boundary.
 +
++In the local OMP profile the live TS and Rust drivers admit a form only after
++confirming its root or observing its replay marker. A tool-scoped choice must
++specify exactly one required enum without a default. URL flows, free text and
++cross-session prompts are declined. Goal starts and resumes belong to keyed
++submissions. Pause and clear are status requests. A normal prompt receipt
++cannot confirm mid-turn steering. The client checks its target model against
++the standard configuration response before sending a first prompt.
++The two drivers track root plans by ID, replace their contents and ignore
++removals for a different plan. The strict profile declines subagent cancellation
++locally because native termination would also stop detached work.
++
 +When both peers select `ai.lody/usage` version 1 with `completionTime: 1`, the
 +terminal operation carries `usageOperationId`, `usageModel`, `completedAtMs` and
 +the Core scope. Both readers hash the JSON pair of scope and operation ID for the
@@ -35,10 +46,10 @@ index 3996e2ece801bf57e84f9e015129f55c848f2e4f..9c34d632085b0c997759a853c1984a7d
  
  - **Inline `if (isV2)` branches in `AgentClient` + V2-to-V1 notification downgrade**: Loses V2 `SubmissionOutcome` pre-insertion refusal semantics, `cursorId` anchors, and `state_update.background`, while letting V1 quirks leak into V2 execution.
 diff --git a/.agents/notes/implemented/architecture/2026-12-01-acp-v2-dual-driver-architecture.zh.md b/.agents/notes/implemented/architecture/2026-12-01-acp-v2-dual-driver-architecture.zh.md
-index 8917c87bbc74ca1cb68d7eb8e2f2e00bab411704..1e5db94c6ad46bf5a5a19c1e8c9e25236f6e5281 100644
+index 8917c87bbc74ca1cb68d7eb8e2f2e00bab411704..a1078c7b50f8891ec7916ca1c40c49d82ddbf8e9 100644
 --- a/.agents/notes/implemented/architecture/2026-12-01-acp-v2-dual-driver-architecture.zh.md
 +++ b/.agents/notes/implemented/architecture/2026-12-01-acp-v2-dual-driver-architecture.zh.md
-@@ -25,6 +25,23 @@ Lody 原有的 ACP 客户端将 `@agentclientprotocol/sdk` v1 线级类型直接
+@@ -25,6 +25,29 @@ Lody 原有的 ACP 客户端将 `@agentclientprotocol/sdk` v1 线级类型直接
  - **进程外 `mcp/message` HTTP 桥接（`apps/cli/src/agent/drivers/v2/mcp-over-acp-bridge.ts`）**：当受沙箱限制的 V2 Agent 声明 `mcpTransports.acp` 时，`V2ProtocolDriver` 惰性初始化 `McpOverAcpProvider`，将入站 `mcp/message` JSON-RPC 请求及通过 `response.body.getReader()` 增量流式读取的 SSE 通知携带会话/工作区准入请求头经本地回环 HTTP 转发至独立的 `lody-mcp-http-host`，严格保持「不在 daemon 进程内直接执行 MCP 工具」的故障隔离边界。
  - **V1 特判隔离与静态 AST 边界守卫（`scripts/check-acp-architecture-boundary.mjs`）**：V1 专属的 Provider 兼容特判全部隔离在 `drivers/v1/quirks/v1-provider-quirks.ts` 内，`drivers/v2/` 保持 100% Provider 中立，`drivers/v1/` 强制使用 `@agentclientprotocol/sdk/unstable`（禁止根入口），`session/` 与 `lib/` 通过 `drivers/protocol-driver.ts` 引用过渡期边界类型而不直接依赖 `@agentclientprotocol/sdk`。
  
@@ -51,6 +62,12 @@ index 8917c87bbc74ca1cb68d7eb8e2f2e00bab411704..1e5db94c6ad46bf5a5a19c1e8c9e2523
 +不能结算排队的新输入。首帧前断线时，上层执行器同样禁止自动重发。停止会撤回
 +待答的交互。未知状态清除活动显示，保护会话免遭回收。会话文档已持有旧历史，实时驱动在匹配的回放标记
 +后即可转发新消息，无须等待恢复响应。独立历史客户端只收标记前的历史。
++
++本地 OMP 配置下，TS 与 Rust 只向已确认的根会话或已收到回放标记的根会话交付提问。
++必须关联工具调用，只接受一个无默认值的必填枚举。拒绝 URL、自由文本和跨会话表单。
++目标设置、恢复随带键的提交执行。暂停和清除走状态请求。普通提交回执不能证明本轮已采纳插话。
++首轮发送前要根据标准配置响应确认显式指定的模型。
++双端按 ID 替换根会话的计划，忽略其他 ID 的移除。由于原生硬终止会连带停止后台工作，严格配置在本地拒绝子任务取消。
 +
 +双方协商 `ai.lody/usage` 版本 1 和 `completionTime: 1` 后，终端消息携带 Core 作用域、
 +`usageOperationId`、`usageModel` 和 `completedAtMs`。双端对作用域与操作 ID 组成的
@@ -774,7 +791,7 @@ index 07599c0ee86dd76538a1fd674d238bf7ca3ac59c..757f7a5ce1e0b04a64e8c34594806507
          rpc.state.lock().quirks.update_config_options(opts);
          if !opts.is_empty() {
 diff --git a/apps/cli-rs/crates/lody-agent/src/session/mod.rs b/apps/cli-rs/crates/lody-agent/src/session/mod.rs
-index 052bfa0fe09f802bf6626f7ec1580d849f94e314..d88ba01f7057da24c0a7c40b9f8956bb3226069d 100644
+index 052bfa0fe09f802bf6626f7ec1580d849f94e314..33012c23085b9babd3431a205b9b0942c4ec1b13 100644
 --- a/apps/cli-rs/crates/lody-agent/src/session/mod.rs
 +++ b/apps/cli-rs/crates/lody-agent/src/session/mod.rs
 @@ -231,7 +231,43 @@ pub(crate) enum ConnEffect {
@@ -879,7 +896,18 @@ index 052bfa0fe09f802bf6626f7ec1580d849f94e314..d88ba01f7057da24c0a7c40b9f8956bb
          if let Some(meta_val) = meta {
              params.insert("_meta".to_string(), meta_val.clone());
          }
-@@ -2005,6 +2064,10 @@ impl AcpSessionPort for StdioAcpSession {
+@@ -1946,6 +2005,10 @@ impl AcpSessionPort for StdioAcpSession {
+         }
+         let (is_v2_child, closed_err) = {
+             let st = self.rpc.state.lock();
++            // An OMP child registration carries no isolated cancellation capability.
++            if st.quirks.requires_v2_only() {
++                return Err(PortError::capability_unavailable("subagentCancel"));
++            }
+             (
+                 self.protocol_version == AcpProtocolVersion::V2
+                     && st.v2_child_session_ids.contains(trimmed),
+@@ -2005,6 +2068,10 @@ impl AcpSessionPort for StdioAcpSession {
      }
  }
  
@@ -891,7 +919,7 @@ index 052bfa0fe09f802bf6626f7ec1580d849f94e314..d88ba01f7057da24c0a7c40b9f8956bb
  #[path = "session_tests.rs"]
  mod tests;
 diff --git a/apps/cli-rs/crates/lody-agent/src/session/reader.rs b/apps/cli-rs/crates/lody-agent/src/session/reader.rs
-index 2a4f1c1090a159683670a8ea7f61bae41e5fae7d..79709e27a41d246222c3849af0217508acfcf050 100644
+index 2a4f1c1090a159683670a8ea7f61bae41e5fae7d..b367a1d0fed87baf359f9dd9e6442a3bf7c3affc 100644
 --- a/apps/cli-rs/crates/lody-agent/src/session/reader.rs
 +++ b/apps/cli-rs/crates/lody-agent/src/session/reader.rs
 @@ -522,7 +522,44 @@ fn handle_rpc_response(rpc: &RpcChannel, msg: &Value) {
@@ -1036,29 +1064,76 @@ index 2a4f1c1090a159683670a8ea7f61bae41e5fae7d..79709e27a41d246222c3849af0217508
                      && (in_turn_can_finish || has_stop_reason)
                      && let Ok(effs) = st.apply(ConnEvent::FinishTurn {
                          rpc_id: None,
-@@ -758,7 +849,20 @@ fn handle_remote_cancel_request(rpc: &RpcChannel, params: &Value, callbacks: &Re
+@@ -755,10 +846,56 @@ fn handle_remote_cancel_request(rpc: &RpcChannel, params: &Value, callbacks: &Re
+     drop(rpc.apply_and_run(ConnEvent::RemoteCancelRequest { request_id: req_id }));
+ }
+ 
++fn is_live_root(st: &super::ConnState, params: &Value) -> bool {
++    let root = match &st.phase {
++        ConnPhase::Opening { .. } if st.replay.marked && !st.replay.invalid => {
++            st.opening_root.as_deref()
++        }
++        ConnPhase::Ready { session_id, .. } | ConnPhase::InTurn { session_id, .. } => {
++            Some(session_id.as_str())
++        }
++        _ => None,
++    };
++    !st.replay.invalid
++        && root.is_some_and(|sid| {
++            !sid.is_empty() && params.get("sessionId").and_then(Value::as_str) == Some(sid)
++        })
++}
++
++/// A strict OMP question is a single enum on a known tool, never a free-form or defaulted reply.
++fn is_bound_choice(params: &Value) -> bool {
++    let schema = &params["requestedSchema"];
++    let field = &schema["properties"]["answer"];
++    let Some(values) = field["enum"].as_array() else {
++        return false;
++    };
++    let mut seen = std::collections::HashSet::new();
++    params["mode"] == "form"
++        && params["toolCallId"]
++            .as_str()
++            .is_some_and(|id| !id.is_empty())
++        && params.get("requestId").is_none()
++        && params["_meta"].is_null()
++        && schema["type"] == "object"
++        && schema["required"] == json!(["answer"])
++        && schema["properties"]
++            .as_object()
++            .is_some_and(|obj| obj.len() == 1)
++        && field["type"] == "string"
++        && field.as_object().is_some_and(|obj| obj.len() == 2)
++        && (1..=64).contains(&values.len())
++        && values.iter().all(|v| {
++            v.as_str()
++                .is_some_and(|s| !s.trim().is_empty() && seen.insert(s))
++        })
++}
++
  fn handle_permission_request(rpc: &RpcChannel, raw_id: Value, params: &Value) {
      let (rejected_v2_session, auto_outcome) = {
          let st = rpc.state.lock();
 -        let rejected = if let Some(req_sid) = params
 +        let rejected = if st.quirks.requires_v2_only() {
-+            let root = match &st.phase {
-+                ConnPhase::Opening { .. } if st.replay.marked && !st.replay.invalid => {
-+                    st.opening_root.as_deref()
-+                }
-+                ConnPhase::Ready { session_id, .. } | ConnPhase::InTurn { session_id, .. } => {
-+                    Some(session_id.as_str())
-+                }
-+                _ => None,
-+            };
-+            root.is_none_or(|sid| {
-+                sid.is_empty() || params.get("sessionId").and_then(Value::as_str) != Some(sid)
-+            })
++            !is_live_root(&st, params)
 +        } else if let Some(req_sid) = params
              .get("sessionId")
              .and_then(Value::as_str)
              .map(str::trim)
-@@ -1285,6 +1389,16 @@ fn run_stdout_reader_with_limit<R: BufRead>(
+@@ -849,7 +986,9 @@ fn handle_permission_request(rpc: &RpcChannel, raw_id: Value, params: &Value) {
+ fn handle_elicitation_request(rpc: &RpcChannel, raw_id: Value, params: Value, raw_line: &str) {
+     let rejected_v2_session = {
+         let st = rpc.state.lock();
+-        if let Some(req_sid) = params
++        if st.quirks.requires_v2_only() {
++            !is_live_root(&st, &params) || !is_bound_choice(&params)
++        } else if let Some(req_sid) = params
+             .get("sessionId")
+             .and_then(Value::as_str)
+             .map(str::trim)
+@@ -1285,6 +1424,16 @@ fn run_stdout_reader_with_limit<R: BufRead>(
          }
  
          let normalized_method = normalize_lody_extension_method(method);
@@ -1075,7 +1150,21 @@ index 2a4f1c1090a159683670a8ea7f61bae41e5fae7d..79709e27a41d246222c3849af0217508
          if try_apply_steer_notification(rpc, normalized_method, &params) {
              continue;
          }
-@@ -1311,8 +1425,39 @@ fn run_stdout_reader_with_limit<R: BufRead>(
+@@ -1295,6 +1444,13 @@ fn run_stdout_reader_with_limit<R: BufRead>(
+                     on_history_update(params);
+                     continue;
+                 }
++                ("elicitation/create", Some(raw_id)) => {
++                    rpc.write_json(
++                        &json!({"jsonrpc":"2.0","id":raw_id,"result":{"action":"cancel"}}),
++                    )
++                    .log_warn_if_err("acp.history_elicitation_reply_write");
++                    continue;
++                }
+                 ("session/request_permission", Some(raw_id)) => {
+                     rpc.write_json(&json!({
+                         "jsonrpc": "2.0",
+@@ -1311,8 +1467,39 @@ fn run_stdout_reader_with_limit<R: BufRead>(
          match normalized_method {
              "session/update" => handle_session_update(rpc, &params),
              "lody/session/usage_update" => {
@@ -1117,10 +1206,10 @@ index 2a4f1c1090a159683670a8ea7f61bae41e5fae7d..79709e27a41d246222c3849af0217508
              "lody/rate_limits/update" => {
                  let rate_limits = crate::rate_limits::extract_rate_limits_array(&params);
 diff --git a/apps/cli-rs/crates/lody-agent/src/session/reader_tests.rs b/apps/cli-rs/crates/lody-agent/src/session/reader_tests.rs
-index adbfcee726e2219bcfb89a4b45b5ad745cd03825..c4e7474f4f705b278f4e40ec504f0cb7e37a7ed0 100644
+index adbfcee726e2219bcfb89a4b45b5ad745cd03825..a158135e92bb537dcf6a2be73085759fa7356f11 100644
 --- a/apps/cli-rs/crates/lody-agent/src/session/reader_tests.rs
 +++ b/apps/cli-rs/crates/lody-agent/src/session/reader_tests.rs
-@@ -2071,3 +2071,177 @@ send({ jsonrpc: '2.0', id: msg.id, result: {} });
+@@ -2071,3 +2071,223 @@ send({ jsonrpc: '2.0', id: msg.id, result: {} });
              .expect("parse closed");
      assert_eq!(closed, json!({ "sessionId": "agy-s1" }));
  }
@@ -1198,6 +1287,52 @@ index adbfcee726e2219bcfb89a4b45b5ad745cd03825..c4e7474f4f705b278f4e40ec504f0cb7
 +        assert_eq!(finishes, 1);
 +        rpc.shutdown();
 +    }
++}
++
++#[test]
++fn strict_v2_binds_choices_to_a_live_root_after_the_marker() {
++    let (rpc, sink, _dir) = spawn_idle_rpc(false);
++    {
++        let mut state = rpc.state.lock();
++        *state = ConnState::new("builtin:omp");
++        state.opening_root = Some("s".into());
++        state.phase = ConnPhase::Opening {
++            version: AcpProtocolVersion::V2,
++            supports_load: false,
++            supports_resume: true,
++        };
++    }
++    let question = |id: i64, session_id: &str, free: bool| {
++        let schema = if free {
++            json!({"type":"string"})
++        } else {
++            json!({"type":"string","enum":["Red","Green"]})
++        };
++        let params = json!({"mode":"form","message":"Color?","toolCallId":"ask-1","sessionId":session_id,
++           "requestedSchema":{"type":"object","properties":{"answer":schema},"required":["answer"]}});
++        let line = json!({"params":params}).to_string();
++        handle_elicitation_request(&rpc, json!(id), params, &line);
++    };
++    question(1, "s", false);
++    handle_session_update(
++        &rpc,
++        &json!({"sessionId":"s","update":{"sessionUpdate":"replay_complete"}}),
++    );
++    question(2, "other", false);
++    question(3, "s", true);
++    question(4, "s", false);
++    question(5, " s ", false);
++    let ids: Vec<_> = sink
++        .events
++        .lock()
++        .iter()
++        .filter_map(|event| match event {
++            AcpInboundEvent::PermissionRequest { request_id, .. } => Some(request_id.clone()),
++            _ => None,
++        })
++        .collect();
++    assert_eq!(ids, vec!["4"]);
++    rpc.shutdown();
 +}
 +
 +#[test]
@@ -1299,7 +1434,7 @@ index adbfcee726e2219bcfb89a4b45b5ad745cd03825..c4e7474f4f705b278f4e40ec504f0cb7
 +    }
 +}
 diff --git a/apps/cli-rs/crates/lody-agent/src/session/router.rs b/apps/cli-rs/crates/lody-agent/src/session/router.rs
-index e9a9822a38c89ff7f6c6d6326c79c29de32fe94c..bc9ff9fbcfe34d19d0f7f1362e5437fcea998090 100644
+index e9a9822a38c89ff7f6c6d6326c79c29de32fe94c..47513ac55f9c46c30bface62751f9b2a5f6a30b2 100644
 --- a/apps/cli-rs/crates/lody-agent/src/session/router.rs
 +++ b/apps/cli-rs/crates/lody-agent/src/session/router.rs
 @@ -227,6 +227,7 @@ pub(crate) fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
@@ -1310,7 +1445,66 @@ index e9a9822a38c89ff7f6c6d6326c79c29de32fe94c..bc9ff9fbcfe34d19d0f7f1362e5437fc
                  _ => None,
              };
              let stop_reason = update
-@@ -561,11 +562,28 @@ pub(crate) fn route_session_update(
+@@ -359,6 +360,8 @@ pub(crate) fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
+ 
+ #[derive(Default)]
+ pub(crate) struct RouterObservationState {
++    // OMP has a single replaceable todo list. A late removal must not clear its successor.
++    pub omp_plan: Option<(String, String)>,
+     pub available_commands: Vec<Value>,
+     pub current_mode_id: Option<String>,
+     pub latest_usage: Option<Value>,
+@@ -482,6 +485,35 @@ pub(crate) struct RoutedUpdateResult {
+     pub v2_idle_finish: Option<Result<String, AcpFailure>>,
+ }
+ 
++fn omp_plan_update(
++    obs: &mut RouterObservationState,
++    session_id: &str,
++    update: &Value,
++) -> Option<AcpInboundEvent> {
++    match update["sessionUpdate"].as_str()? {
++        "plan_update" if update["plan"]["type"] == "items" => {
++            let plan = &update["plan"];
++            let id = plan["planId"].as_str().filter(|s| !s.is_empty())?;
++            let entries=plan["entries"].as_array()?.iter().map(|item|{
++                Some(json!({"content":item["content"].as_str()?,"status":item["status"].as_str()?,"priority":item["priority"].as_str()?}))
++            }).collect::<Option<Vec<_>>>()?;
++            obs.omp_plan = Some((session_id.to_owned(), id.to_owned()));
++            Some(AcpInboundEvent::PlanUpdated { entries })
++        }
++        "plan_removed" => {
++            let (owner, id) = obs.omp_plan.as_ref()?;
++            if owner != session_id || id != update["planId"].as_str()? {
++                return None;
++            }
++            obs.omp_plan = None;
++            Some(AcpInboundEvent::PlanUpdated {
++                entries: Vec::new(),
++            })
++        }
++        _ => None,
++    }
++}
++
+ pub(crate) fn route_session_update(
+     quirks: &mut ProviderQuirks,
+     obs: &mut RouterObservationState,
+@@ -494,6 +526,13 @@ pub(crate) fn route_session_update(
+     let mut v2_idle_finish = None;
+ 
+     for update in transformed {
++        if is_v2
++            && quirks.requires_v2_only()
++            && let Some(event) = omp_plan_update(obs, session_id, &update)
++        {
++            events.push(event);
++            continue;
++        }
+         let parsed = parse_session_update(&update);
+         match parsed {
+             ParsedSessionUpdate::MessageChunk {
+@@ -561,11 +600,28 @@ pub(crate) fn route_session_update(
                  error_message,
                  error_data,
              } => {
@@ -1340,12 +1534,50 @@ index e9a9822a38c89ff7f6c6d6326c79c29de32fe94c..bc9ff9fbcfe34d19d0f7f1362e5437fc
                      if sr == "error" {
                          let failure = super::classify_prompt_rpc_error(
                              Some(session_id),
+@@ -861,6 +917,37 @@ pub(crate) fn expand_leading_slash_skill_blocks(
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn strict_v2_root_plan_replaces_entries_and_only_clears_a_matching_identity() {
++        let mut quirks = ProviderQuirks::from_adapter_id("builtin:omp");
++        let mut obs = RouterObservationState::default();
++        let mut send = |session: &str, update: Value| {
++            route_session_update(&mut quirks, &mut obs, session, &update, true).events
++        };
++        let snapshot = |id: &str, entries: Value| json!({"sessionUpdate":"plan_update","plan":{"type":"items","planId":id,"entries":entries}});
++        let clear = |id: &str| json!({"sessionUpdate":"plan_removed","planId":id});
++        let first = json!({"content":"review","status":"pending","priority":"medium"});
++        for entries in [vec![first.clone()], vec![first.clone(), first.clone()]] {
++            let events = send("root", snapshot("one", json!(entries)));
++            assert!(
++                matches!(&events[..],[AcpInboundEvent::PlanUpdated{entries:actual}] if actual==&entries)
++            );
++        }
++        assert!(
++            send(
++                "root",
++                snapshot("invalid", json!([{"content":"missing status"}]))
++            )
++            .is_empty()
++        );
++        assert!(send("foreign", clear("one")).is_empty());
++        assert!(send("root", clear("old")).is_empty());
++        assert!(
++            matches!(&send("root",clear("one"))[..],[AcpInboundEvent::PlanUpdated{entries}] if entries.is_empty())
++        );
++        assert!(send("root", clear("one")).is_empty());
++    }
++
+     #[test]
+     fn preserves_tool_call_meta_including_claude_tool_response_and_parses_all_update_variants() {
+         let tc = json!({
 diff --git a/apps/cli-rs/crates/lody-agent/src/session/strict_v2_tests.rs b/apps/cli-rs/crates/lody-agent/src/session/strict_v2_tests.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..e92024d72601c5c8d55024da5cbd8b09168e0864
+index 0000000000000000000000000000000000000000..fcc4007e585ca8a2f4d8bcb2d667c960ed1afe3b
 --- /dev/null
 +++ b/apps/cli-rs/crates/lody-agent/src/session/strict_v2_tests.rs
-@@ -0,0 +1,244 @@
+@@ -0,0 +1,278 @@
 +use super::*;
 +use lody_ports::{AcpNativeActivity, McpServerMount, McpServerTransport};
 +use std::path::Path;
@@ -1416,6 +1648,7 @@ index 0000000000000000000000000000000000000000..e92024d72601c5c8d55024da5cbd8b09
 +    }
 +    state("running");
 +    update({sessionUpdate:"user_message",messageId:"user-"+id,content:params.prompt});
++    if(mode==="observe-child")update({sessionUpdate:"subagent_update",sessionId:"worker",capabilities:{},state:{state:"running"}});
 +    state("unknown");
 +    if(mode==="wake" && turn===2) {
 +      send({id,result:{messageId:"user-"+id}});
@@ -1464,6 +1697,39 @@ index 0000000000000000000000000000000000000000..e92024d72601c5c8d55024da5cbd8b09
 +        .lines()
 +        .map(|line| serde_json::from_str(line).unwrap())
 +        .collect()
++}
++
++#[test]
++fn ignores_child_cancel_when_only_observation_was_announced() {
++    let dir = tempfile::tempdir().unwrap();
++    let spec = fixture(dir.path(), "observe-child", false);
++    let (tx, rx) = mpsc::channel();
++    let session =
++        StdioAcpSession::spawn(&spec, Arc::new(Sink(tx)), Duration::from_secs(4)).unwrap();
++    session.send_prompt("work").unwrap();
++    loop {
++        if let AcpInboundEvent::PromptFinished { .. } =
++            rx.recv_timeout(Duration::from_secs(5)).unwrap()
++        {
++            break;
++        }
++    }
++    assert!(
++        session
++            .rpc
++            .state
++            .lock()
++            .v2_child_session_ids
++            .contains("worker")
++    );
++    assert!(session.cancel_subagent("worker").is_err());
++    session.terminate().unwrap();
++    assert!(
++        !events(dir.path())
++            .iter()
++            .any(|event| event["method"] == "session/cancel"
++                || event["method"] == "_lody/subagents/cancel")
++    );
 +}
 +
 +#[test]
@@ -1812,7 +2078,7 @@ index 72267414cf4a139740b820a989c1a02007563e83..dbdf7a6d1d35cea8757f6f8c38b4725b
                    versionCache: effectiveVersionCache,
                    cacheKey: {
 diff --git a/apps/cli/src/agent/agent-client.ts b/apps/cli/src/agent/agent-client.ts
-index c1fe8d64e9b8623afbe6ddc7e58dc3b061a8fbf7..8c09592f2d95005ee55d361c48e8036e48d3ab32 100644
+index c1fe8d64e9b8623afbe6ddc7e58dc3b061a8fbf7..b814ad3acccf264e97c44a5bec5e2900d38b402b 100644
 --- a/apps/cli/src/agent/agent-client.ts
 +++ b/apps/cli/src/agent/agent-client.ts
 @@ -115,6 +115,7 @@ import {
@@ -1901,7 +2167,21 @@ index c1fe8d64e9b8623afbe6ddc7e58dc3b061a8fbf7..8c09592f2d95005ee55d361c48e8036e
        const transitions =
          domainEvents.length > 0 ? await this.sessionRuntime.ingestEvents(domainEvents) : [];
        if (!this.isAcceptedV2SessionId(params.sessionId)) {
-@@ -2087,7 +2101,8 @@ export class AgentClient {
+@@ -1999,7 +2013,12 @@ export class AgentClient {
+       'prompt'
+     );
+     if (transport === 'promptMeta') {
+-      return { prompt, _meta: buildGoalPromptMeta(control) };
++      const meta = buildGoalPromptMeta(control);
++      if (this.transport.kind === 'v2' && this.transport.strictV2) {
++        const inner = isRecord(meta?.lody) ? meta.lody.goalControl : undefined;
++        return { prompt, _meta: { ...meta, 'ai.lody/goal_control': inner } };
++      }
++      return { prompt, _meta: meta };
+     }
+     if (transport === 'slashCommand') {
+       return { prompt: [{ type: 'text', text: buildGoalSlashCommandText(control) }] };
+@@ -2087,7 +2106,8 @@ export class AgentClient {
      const event = parseLodyExtensionMessage({
        method,
        params,
@@ -1911,7 +2191,7 @@ index c1fe8d64e9b8623afbe6ddc7e58dc3b061a8fbf7..8c09592f2d95005ee55d361c48e8036e
      });
      if (!event) {
        this.logger.debug(`[${this.options.sessionId}] Ignoring extension message ${logicalMethod}`);
-@@ -2123,6 +2138,11 @@ export class AgentClient {
+@@ -2123,6 +2143,11 @@ export class AgentClient {
          return;
        }
        case 'usage': {
@@ -1923,7 +2203,7 @@ index c1fe8d64e9b8623afbe6ddc7e58dc3b061a8fbf7..8c09592f2d95005ee55d361c48e8036e
          // Vendor cache facts (Sorbet's `_meta.sorbet.promptCache`) ride the same
          // notification but are not part of the extension contract; extract them
          // here where vendor namespaces are known, not inside the neutral codecs.
-@@ -2459,7 +2479,12 @@ export class AgentClient {
+@@ -2459,7 +2484,12 @@ export class AgentClient {
      };
      const startupStart = performance.now();
  
@@ -1937,15 +2217,25 @@ index c1fe8d64e9b8623afbe6ddc7e58dc3b061a8fbf7..8c09592f2d95005ee55d361c48e8036e
      externalMcpLoad?.catch(() => undefined);
  
      const initStart = performance.now();
-@@ -2539,6 +2564,7 @@ export class AgentClient {
+@@ -2539,6 +2569,17 @@ export class AgentClient {
          _meta: {
            'ai.lody/elicitation': { version: 1, answerNotes: true },
            'ai.lody/prompt_suggestions': { version: 1 },
-+          ...(strictV2 ? { 'ai.lody/usage': { version: 1, completionTime: 1 } } : {}),
++          ...(strictV2
++            ? {
++                'ai.lody/usage': { version: 1, completionTime: 1 },
++                'ai.lody/goal': {
++                  version: 1,
++                  actions: ['set', 'pause', 'resume', 'clear'],
++                  controlActions: ['pause', 'clear'],
++                  promptActions: ['set', 'resume'],
++                },
++              }
++            : {}),
            lody: {
              elicitation: { version: 1, answerNotes: true },
              subagentEvents: { version: 1 },
-@@ -2634,18 +2660,21 @@ export class AgentClient {
+@@ -2634,18 +2675,21 @@ export class AgentClient {
          | undefined;
        const lodyCapabilities = parseLodyExtensionCapabilities(extensionMeta);
        const v2AcknowledgedSteer = parseAcknowledgedSteerCapability(extensionMeta);
@@ -1967,7 +2257,7 @@ index c1fe8d64e9b8623afbe6ddc7e58dc3b061a8fbf7..8c09592f2d95005ee55d361c48e8036e
          connection: v2Conn,
          ports,
          capabilities,
-@@ -2659,12 +2688,14 @@ export class AgentClient {
+@@ -2659,12 +2703,14 @@ export class AgentClient {
          supportsFork: sessionCaps?.fork != null,
          supportsForkAtTurn: sessionCaps?.fork != null || lodyCapabilities.forkAtTurn?.version === 1,
          supportsAdditionalDirectories: sessionCaps?.additionalDirectories != null,
@@ -1988,7 +2278,7 @@ index c1fe8d64e9b8623afbe6ddc7e58dc3b061a8fbf7..8c09592f2d95005ee55d361c48e8036e
          mcpBridgeRegistration: null,
          closeListener,
        };
-@@ -2815,7 +2846,7 @@ export class AgentClient {
+@@ -2815,7 +2861,7 @@ export class AgentClient {
        return probeSynthesized;
      }
  
@@ -1997,7 +2287,7 @@ index c1fe8d64e9b8623afbe6ddc7e58dc3b061a8fbf7..8c09592f2d95005ee55d361c48e8036e
        const resolveEndpoint = this.options.mcpHttpEndpointOverride ?? getLodyMcpHttpEndpoint;
        if (
          !transport.supportsHttpMcp &&
-@@ -2840,10 +2871,9 @@ export class AgentClient {
+@@ -2840,10 +2886,9 @@ export class AgentClient {
        }
      }
  
@@ -2011,7 +2301,7 @@ index c1fe8d64e9b8623afbe6ddc7e58dc3b061a8fbf7..8c09592f2d95005ee55d361c48e8036e
      if (mcpMount) this.options.onExternalMcpServersMounted?.(mcpMount);
      const domainMcpServers = this.convertAcpMcpServersToDomain(rawMcpServers);
  
-@@ -2952,7 +2982,7 @@ export class AgentClient {
+@@ -2952,7 +2997,7 @@ export class AgentClient {
            resumeSession({
              ...sharedSetup,
              sessionId: asAgentWireSessionId(resumeSessionId),
@@ -2020,7 +2310,7 @@ index c1fe8d64e9b8623afbe6ddc7e58dc3b061a8fbf7..8c09592f2d95005ee55d361c48e8036e
              signal,
            }),
          operationName: shouldLoad ? 'connection.loadSession' : 'connection.resumeSession',
-@@ -2979,6 +3009,15 @@ export class AgentClient {
+@@ -2979,6 +3024,15 @@ export class AgentClient {
        });
      }
  
@@ -2036,7 +2326,7 @@ index c1fe8d64e9b8623afbe6ddc7e58dc3b061a8fbf7..8c09592f2d95005ee55d361c48e8036e
      this.authenticationRequired = false;
      const newSessionDurationMs = performance.now() - newSessionStart;
      this.options.onStartupStage?.({ type: 'new_session_end', durationMs: newSessionDurationMs });
-@@ -3182,6 +3221,9 @@ export class AgentClient {
+@@ -3182,6 +3236,9 @@ export class AgentClient {
      options?: { signal?: AbortSignal }
    ): SteerPromptRun {
      if (this.transport.kind === 'v2') {
@@ -2046,7 +2336,7 @@ index c1fe8d64e9b8623afbe6ddc7e58dc3b061a8fbf7..8c09592f2d95005ee55d361c48e8036e
        return this.steerPromptV2(this.transport, sessionId, prompt, options);
      }
      const capability = this.getAcknowledgedSteerCapability();
-@@ -3455,17 +3497,19 @@ export class AgentClient {
+@@ -3455,17 +3512,19 @@ export class AgentClient {
     * itself, waits on a permission request, or runs a detached background
     * subagent; else `background` while auxiliary background terminals/tasks
     * (such as a dev server or monitor) remain live so GC can spare the process
@@ -2069,7 +2359,7 @@ index c1fe8d64e9b8623afbe6ddc7e58dc3b061a8fbf7..8c09592f2d95005ee55d361c48e8036e
    hasUnsettledNativeWork(): boolean {
      return this.getNativeWork() !== null;
    }
-@@ -3546,10 +3590,11 @@ export class AgentClient {
+@@ -3546,10 +3605,11 @@ export class AgentClient {
            abortSignal.addEventListener('abort', abortCancelListener, { once: true });
          }
  
@@ -2082,7 +2372,7 @@ index c1fe8d64e9b8623afbe6ddc7e58dc3b061a8fbf7..8c09592f2d95005ee55d361c48e8036e
                signal: abortSignal,
                submit: (signal) => {
                  const submitPromise = transport.ports.submitPrompt({
-@@ -3578,6 +3623,17 @@ export class AgentClient {
+@@ -3578,6 +3638,17 @@ export class AgentClient {
                    : {}),
                });
              }
@@ -2291,7 +2581,7 @@ index 29865d88f6971a61b3b831c871dfcfeac3ad7628..63b056928f4a583f5457b7cee5441100
    const cachedVersion = params.cacheKey ? cache.get(params.cacheKey) : undefined;
  
 diff --git a/apps/cli/src/agent/drivers/v2/v2-driver.test.ts b/apps/cli/src/agent/drivers/v2/v2-driver.test.ts
-index 9b501b722b8a70ca80880fe9c126de1736b37855..72ae5dfa101c71a3ec9d0123a4a037d6e9009c22 100644
+index 9b501b722b8a70ca80880fe9c126de1736b37855..87bdccfbed97fdaf287d845812719ba077b24f4e 100644
 --- a/apps/cli/src/agent/drivers/v2/v2-driver.test.ts
 +++ b/apps/cli/src/agent/drivers/v2/v2-driver.test.ts
 @@ -67,7 +67,7 @@ import {
@@ -2303,7 +2593,7 @@ index 9b501b722b8a70ca80880fe9c126de1736b37855..72ae5dfa101c71a3ec9d0123a4a037d6
  import { mapV2NegotiatedCapabilities, mapV2SessionNotification } from './v2-event-mapper';
  import {
    V2_LEGACY_DIFFS_META_KEY,
-@@ -3077,3 +3077,573 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
+@@ -3077,3 +3077,727 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
      expect(encoded.map((server) => server.name)).toEqual(['posix', 'win', 'unc']);
    });
  });
@@ -2315,6 +2605,160 @@ index 9b501b722b8a70ca80880fe9c126de1736b37855..72ae5dfa101c71a3ec9d0123a4a037d6
 +    agentConfig: { cliType: 'builtin' as const, agentType: 'omp' },
 +    agentVersionKey: identity.versionKey,
 +  };
++
++  it('does not convert a child association into cancellation authority', async () => {
++    const agent = v2
++      .agent({ name: 'child', version: '1' })
++      .onRequest('initialize', () => ({
++        protocolVersion: 2,
++        info: { name: 'child', version: '1' },
++        capabilities: { session: {} },
++      }))
++      .onRequest('session/new', () => ({ sessionId: 'root' }))
++      .onRequest('session/prompt', async ({ client, params }) => {
++        const send = (update: v2.SessionUpdate) =>
++          client.notify('session/update', { sessionId: params.sessionId, update });
++        await send({ sessionUpdate: 'state_update', state: 'running' });
++        await send({ sessionUpdate: 'user_message', messageId: 'one', content: params.prompt });
++        await send({
++          sessionUpdate: 'subagent_update',
++          sessionId: 'worker',
++          state: { state: 'running' },
++          capabilities: {},
++        });
++        await send({
++          sessionUpdate: 'state_update',
++          state: 'idle',
++          stopReason: 'end_turn',
++          background: [{ type: 'subagent', sessionId: 'worker' }],
++        });
++        return { messageId: 'one' };
++      });
++    await withTestClient(agent, options, async ({ client, clientStream, clientSentMessages }) => {
++      await client.startSession(clientStream, '/fixture');
++      await client.prompt('root' as ACPSessionId, [{ type: 'text', text: 'start' }]);
++      await expect(client.cancelSubagent('worker')).rejects.toThrow('ACP_SUBAGENT_UNSUPPORTED');
++      expect(
++        clientSentMessages.some(
++          (m) =>
++            'method' in m &&
++            ['session/cancel', LODY_EXTENSION_METHODS.subagentsCancel].includes(m.method)
++        )
++      ).toBe(false);
++    });
++  });
++
++  it('negotiates prompt-owned goal starts separately from status requests', async () => {
++    const goal = {
++      version: 1,
++      actions: ['set', 'pause', 'resume', 'clear'],
++      controlActions: ['pause', 'clear'],
++      promptActions: ['set', 'resume'],
++    };
++    const controls: unknown[] = [];
++    let supported: unknown;
++    const agent = v2
++      .agent({ name: 'goal', version: '1' })
++      .onRequest('initialize', ({ params }) => {
++        supported = params.capabilities?._meta?.['ai.lody/goal'];
++        return {
++          protocolVersion: 2,
++          info: { name: 'goal', version: '1' },
++          capabilities: { session: {}, _meta: { 'ai.lody/goal': goal } },
++        };
++      })
++      .onRequest('session/new', () => ({ sessionId: 'native' }))
++      .onRequest('session/prompt', async ({ params, client }) => {
++        controls.push(params._meta?.['ai.lody/goal_control']);
++        const send = (update: v2.SessionUpdate) =>
++          client.notify('session/update', { sessionId: params.sessionId, update });
++        await send({ sessionUpdate: 'state_update', state: 'running' });
++        await send({ sessionUpdate: 'user_message', messageId: 'one', content: params.prompt });
++        await send({ sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' });
++        return { messageId: 'one' };
++      })
++      .onRequest('*', ({ method, params }) => {
++        if (method === LODY_EXTENSION_METHODS.sessionGoal) controls.push(params);
++        return { goal: null };
++      });
++    await withTestClient(agent, options, async ({ client, clientStream }) => {
++      await client.startSession(clientStream, '/fixture');
++      expect(supported).toEqual(goal);
++      await client.prompt('native' as ACPSessionId, [{ type: 'text', text: 'goal turn' }], {
++        goalControl: { action: 'set', objective: 'ship' },
++      });
++      await client.controlGoal('clear');
++      expect(controls).toEqual([
++        { version: 1, action: 'set', objective: 'ship' },
++        { sessionId: 'native', action: 'clear' },
++      ]);
++    });
++  });
++
++  it('only bridges typed choices for an exact live root after its marker', async () => {
++    const decisions: string[] = [];
++    const cards: string[] = [];
++    const agent = v2
++      .agent({ name: 'questions', version: '1' })
++      .onRequest('initialize', () => ({
++        protocolVersion: 2,
++        info: { name: 'questions', version: '1' },
++        capabilities: { session: {} },
++      }))
++      .onRequest('session/resume', async ({ client, params }) => {
++        const ask = async (sessionId: string, free = false) => {
++          const result = await client.request('elicitation/create', {
++            sessionId,
++            toolCallId: 'ask-1',
++            mode: 'form',
++            message: 'Color?',
++            requestedSchema: {
++              type: 'object',
++              properties: {
++                answer: free ? { type: 'string' } : { type: 'string', enum: ['Red', 'Green'] },
++              },
++              required: ['answer'],
++            },
++          });
++          decisions.push(result.action);
++          if (result.action === 'accept') expect(result.content).toEqual({ answer: 'Green' });
++        };
++        await ask(params.sessionId);
++        await client.notify('session/update', {
++          sessionId: params.sessionId,
++          update: { sessionUpdate: 'replay_complete' },
++        });
++        await ask('foreign');
++        await ask(params.sessionId, true);
++        await ask(params.sessionId);
++        await client.notify('session/update', {
++          sessionId: params.sessionId,
++          update: { sessionUpdate: 'state_update', state: 'idle', background: [] },
++        });
++        return {};
++      });
++    await withTestClient(
++      agent,
++      {
++        ...options,
++        onRequestPermission: async (_, req) => {
++          cards.push(req.sessionId);
++          return {
++            outcome: {
++              outcome: 'selected',
++              optionId: 'answer',
++              _meta: { lody: { elicitation: { version: 1, answers: { 'Color?': 'Green' } } } },
++            },
++          };
++        },
++      },
++      async ({ client, clientStream }) => {
++        await client.startSession(clientStream, '/fixture', 'native' as ACPSessionId);
++        expect(cards).toEqual(['native']);
++        expect(decisions).toEqual(['cancel', 'cancel', 'cancel', 'accept']);
++      }
++    );
++  });
 +
 +  it.each(['empty root', 'empty receipt', 'wrong echo', 'late wrong echo'])(
 +    'rejects %s without resubmitting',
@@ -2878,10 +3322,50 @@ index 9b501b722b8a70ca80880fe9c126de1736b37855..72ae5dfa101c71a3ec9d0123a4a037d6
 +  });
 +});
 diff --git a/apps/cli/src/agent/drivers/v2/v2-driver.ts b/apps/cli/src/agent/drivers/v2/v2-driver.ts
-index d697215a0f724c1f77fcb370510be35ea4c2ffd0..a9186bfffafd6577ada38d813092b5af2c647ad0 100644
+index d697215a0f724c1f77fcb370510be35ea4c2ffd0..62ab86a231a2c1d5736a423149d11f268691c931 100644
 --- a/apps/cli/src/agent/drivers/v2/v2-driver.ts
 +++ b/apps/cli/src/agent/drivers/v2/v2-driver.ts
-@@ -145,9 +145,14 @@ export interface V2WireConnection extends WireConnectionHandle {
+@@ -42,6 +42,39 @@ import {
+ 
+ export type V2ConnectTarget = v2.Stream | v2.AgentApp;
+ 
++/** OMP exposes a single, labelled choice, without URL flows, default answers or free text. */
++function isRootChoice(input: v2.CreateElicitationRequest, root: string | undefined): boolean {
++  const request = asRecord(input);
++  if (
++    !root ||
++    request.sessionId !== root ||
++    request.mode !== 'form' ||
++    typeof request.toolCallId !== 'string' ||
++    !request.toolCallId ||
++    request.requestId !== undefined ||
++    request._meta != null
++  )
++    return false;
++  const schema = asRecord(request.requestedSchema);
++  const fields = asRecord(schema.properties);
++  const choice = asRecord(fields.answer);
++  const values = choice.enum;
++  return (
++    schema.type === 'object' &&
++    Array.isArray(schema.required) &&
++    schema.required.length === 1 &&
++    schema.required[0] === 'answer' &&
++    Object.keys(fields).length === 1 &&
++    Object.keys(choice).every((key) => key === 'type' || key === 'enum') &&
++    choice.type === 'string' &&
++    Array.isArray(values) &&
++    values.length > 0 &&
++    values.length <= 64 &&
++    new Set(values).size === values.length &&
++    values.every((v) => typeof v === 'string' && v.trim().length > 0)
++  );
++}
++
+ /** Client-side callbacks implemented by the V2 host adapter. */
+ export interface V2ClientHostCallbacks {
+   recordInboundUpdate?(kind: string, sessionId?: string): number;
+@@ -145,9 +178,16 @@ export interface V2WireConnection extends WireConnectionHandle {
   */
  export const connectV2WireDriver = (
    target: V2ConnectTarget,
@@ -2894,10 +3378,12 @@ index d697215a0f724c1f77fcb370510be35ea4c2ffd0..a9186bfffafd6577ada38d813092b5af
 +  let confirmedRoot: string | undefined;
 +  let replayFailed = false;
 +  const blocked = () => replayFailed || replay?.invalid === true;
++  const liveRoot = () =>
++    replay ? (replay.marker && !replay.invalid ? replay.sessionId : undefined) : confirmedRoot;
    let mcpOverAcpProvider: v2.McpOverAcpProvider | null = null;
    const getMcpProvider = (): v2.McpOverAcpProvider => {
      mcpOverAcpProvider ??= new v2.McpOverAcpProvider();
-@@ -158,6 +163,30 @@ export const connectV2WireDriver = (
+@@ -158,6 +198,30 @@ export const connectV2WireDriver = (
    let app = v2
      .client({ name: 'lody-cli' })
      .onNotification(v2.methods.client.session.update, ({ params }) => {
@@ -2928,16 +3414,12 @@ index d697215a0f724c1f77fcb370510be35ea4c2ffd0..a9186bfffafd6577ada38d813092b5af
        const receivedSeq = callbacks.recordInboundUpdate?.(
          params.update.sessionUpdate,
          params.sessionId
-@@ -165,7 +194,18 @@ export const connectV2WireDriver = (
+@@ -165,7 +229,14 @@ export const connectV2WireDriver = (
        return updates.enqueue(() => callbacks.sessionUpdate(params, receivedSeq));
      })
      .onRequest(v2.methods.client.session.requestPermission, async ({ params, signal }) => {
 -      if (signal.aborted) return { outcome: { outcome: 'cancelled' } };
-+      const trustedRoot = replay
-+        ? replay.marker && !replay.invalid
-+          ? replay.sessionId
-+          : undefined
-+        : confirmedRoot;
++      const trustedRoot = liveRoot();
 +      if (
 +        signal.aborted ||
 +        blocked() ||
@@ -2948,12 +3430,13 @@ index d697215a0f724c1f77fcb370510be35ea4c2ffd0..a9186bfffafd6577ada38d813092b5af
        return await callbacks.requestPermission(params, signal);
      })
      .onRequest(v2.methods.client.mcp.message, (ctx) => getMcpProvider().handleRequest(ctx));
-@@ -173,23 +213,26 @@ export const connectV2WireDriver = (
+@@ -173,23 +244,27 @@ export const connectV2WireDriver = (
    if (callbacks.createElicitation) {
      const handler = callbacks.createElicitation;
      app = app.onRequest(v2.methods.client.elicitation.create, async ({ params, signal }) => {
 -      if (signal.aborted) return { action: 'cancel' };
-+      if (signal.aborted || policy?.strictV2 || policy?.historyOnly) return { action: 'cancel' };
++      if (signal.aborted || blocked() || policy?.historyOnly) return { action: 'cancel' };
++      if (policy?.strictV2 && !isRootChoice(params, liveRoot())) return { action: 'cancel' };
        return await handler(params, signal);
      });
    }
@@ -2979,7 +3462,7 @@ index d697215a0f724c1f77fcb370510be35ea4c2ffd0..a9186bfffafd6577ada38d813092b5af
    }
  
    const conn: v2.ClientConnection = app.connect(target as v2.Stream);
-@@ -227,16 +270,50 @@ export const connectV2WireDriver = (
+@@ -227,16 +302,50 @@ export const connectV2WireDriver = (
      rawNotify: sendCustomNotify,
      initialize: (params, options) =>
        conn.agent.request(v2.methods.agent.initialize, params, options),
@@ -3036,7 +3519,7 @@ index d697215a0f724c1f77fcb370510be35ea4c2ffd0..a9186bfffafd6577ada38d813092b5af
      deleteSession: (params, options) =>
        conn.agent.request(v2.methods.agent.session.delete, params, options),
      archiveSession: (params, options) =>
-@@ -249,8 +326,17 @@ export const connectV2WireDriver = (
+@@ -249,8 +358,17 @@ export const connectV2WireDriver = (
        conn.agent.request(v2.methods.agent.session.setTitle, params, options),
      setSessionConfigOption: (params, options) =>
        conn.agent.request(v2.methods.agent.session.setConfigOption, params, options),
@@ -3056,7 +3539,7 @@ index d697215a0f724c1f77fcb370510be35ea4c2ffd0..a9186bfffafd6577ada38d813092b5af
      cancel: (params) => conn.agent.notify(v2.methods.agent.session.cancel, params),
      cancelToolCall: (params, options) =>
        conn.agent.request(v2.methods.agent.toolCall.cancel, params, options),
-@@ -354,6 +440,7 @@ const projectV2SessionResult = (
+@@ -354,6 +472,7 @@ const projectV2SessionResult = (
  
  /** Assemble flat `AgentSessionPorts` for an initialized `V2WireConnection` (P1 > P2 > P3). */
  export const assembleV2SessionPorts = (args: {
@@ -3064,7 +3547,7 @@ index d697215a0f724c1f77fcb370510be35ea4c2ffd0..a9186bfffafd6577ada38d813092b5af
    readonly connection: V2WireConnection;
    readonly capabilities: NegotiatedAgentCapabilities;
    readonly lodyCapabilities: LodyExtensionCapabilities;
-@@ -378,15 +465,22 @@ export const assembleV2SessionPorts = (args: {
+@@ -378,15 +497,22 @@ export const assembleV2SessionPorts = (args: {
  
    return Object.freeze<AgentSessionPorts>({
      capabilities,
@@ -3089,7 +3572,7 @@ index d697215a0f724c1f77fcb370510be35ea4c2ffd0..a9186bfffafd6577ada38d813092b5af
        });
        const initialConfigOptions = encodeInitialConfigOptionsForV2(
          params.initialConfigValues,
-@@ -400,7 +494,7 @@ export const assembleV2SessionPorts = (args: {
+@@ -400,7 +526,7 @@ export const assembleV2SessionPorts = (args: {
        const res = await connection.newSession(
          {
            cwd: params.cwd,
@@ -3098,7 +3581,7 @@ index d697215a0f724c1f77fcb370510be35ea4c2ffd0..a9186bfffafd6577ada38d813092b5af
            ...(params.additionalDirectories?.length
              ? { additionalDirectories: [...params.additionalDirectories] }
              : {}),
-@@ -416,12 +510,19 @@ export const assembleV2SessionPorts = (args: {
+@@ -416,12 +542,19 @@ export const assembleV2SessionPorts = (args: {
      ...(capabilities.session.resume
        ? {
            async resumeSession(params): Promise<EstablishedAgentSession> {
@@ -3119,7 +3602,7 @@ index d697215a0f724c1f77fcb370510be35ea4c2ffd0..a9186bfffafd6577ada38d813092b5af
              });
              const initialConfigOptions = encodeInitialConfigOptionsForV2(
                params.initialConfigValues,
-@@ -436,7 +537,9 @@ export const assembleV2SessionPorts = (args: {
+@@ -436,7 +569,9 @@ export const assembleV2SessionPorts = (args: {
                {
                  sessionId: params.sessionId,
                  cwd: params.cwd,
@@ -3130,7 +3613,7 @@ index d697215a0f724c1f77fcb370510be35ea4c2ffd0..a9186bfffafd6577ada38d813092b5af
                  ...(params.additionalDirectories?.length
                    ? { additionalDirectories: [...params.additionalDirectories] }
                    : {}),
-@@ -543,6 +646,7 @@ export const assembleV2SessionPorts = (args: {
+@@ -543,6 +678,7 @@ export const assembleV2SessionPorts = (args: {
            .catch((error: unknown) => {
              // This exact rejection means the agent refused the key before inserting the prompt.
              if (
@@ -3138,7 +3621,7 @@ index d697215a0f724c1f77fcb370510be35ea4c2ffd0..a9186bfffafd6577ada38d813092b5af
                !(error instanceof v2.RequestError) ||
                error.code !== -32602 ||
                error.data !== 'Keyed prompts are not supported' ||
-@@ -552,6 +656,12 @@ export const assembleV2SessionPorts = (args: {
+@@ -552,6 +688,12 @@ export const assembleV2SessionPorts = (args: {
              }
              return connection.prompt(request, options);
            });
@@ -3151,6 +3634,16 @@ index d697215a0f724c1f77fcb370510be35ea4c2ffd0..a9186bfffafd6577ada38d813092b5af
          return { status: 'inserted' as const, messageId: res.messageId };
        } catch (error) {
          return classifyPromptSubmissionError(error, { includeCancelledCode: true });
+@@ -572,6 +714,9 @@ export const assembleV2SessionPorts = (args: {
+     },
+ 
+     async cancelSubagent(parentSessionId, target) {
++      // OMP only reports child activity. A known child id does not grant cancel.
++      if (args.strictV2)
++        throw new Error('[ACP_SUBAGENT_UNSUPPORTED] OMP child sessions are observation only');
+       if (target.childSessionId) {
+         await connection.cancel({ sessionId: target.childSessionId });
+         return;
 diff --git a/apps/cli/src/agent/drivers/v2/v2-event-mapper.ts b/apps/cli/src/agent/drivers/v2/v2-event-mapper.ts
 index 5e5eff114b097d0a4de35a05ded2ca0b7fa7c730..121339939241a726cee2e9e17476a7a838c4dd4d 100644
 --- a/apps/cli/src/agent/drivers/v2/v2-event-mapper.ts
