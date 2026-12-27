@@ -1,4 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { createInterface } from "node:readline";
+import { PassThrough } from "node:stream";
 import * as acp from "acp-sdk-preview/experimental/v2";
 import { expect, it } from "vitest";
 import { serve } from "../../candidate/v2/src/server.js";
@@ -16,6 +18,7 @@ require("node:readline").createInterface({input:process.stdin}).on("line", line=
   if (mode==="bad") process.stdout.write("not JSON\n");
   if (mode==="exit") process.exit(9);
   if (mode==="eof") process.stdout.end();
+  if (type==="list_sessions"&&mode==="stream-eof") process.stderr.write("fixture-eof\n");
   if (type==="list_sessions"&&mode==="ok")send({type:"response",id,command:type,success:true,data:{cwd:process.cwd(),sessions:[]}});
 });
 `;
@@ -25,6 +28,7 @@ function run(mode: string) {
   const result = new TransformStream<acp.AnyMessage>();
   const errors: Error[] = [];
   const children: ChildProcess[] = [];
+  let eofWhileAlive = false;
   const calls: string[][] = [];
   const server = serve(
     { readable: input.readable, writable: result.writable },
@@ -35,6 +39,21 @@ function run(mode: string) {
         calls.push([command, ...args]);
         if (mode === "missing") throw new Error("secret diagnostic");
         const child = spawn(process.execPath, ["-e", peer, mode], options);
+        if (mode === "stream-eof") {
+          // Windows keeps a duplicate stdio handle until the child exits.
+          // End the adapter's input after the real peer receives the request.
+          const source = child.stdout!;
+          const input = source.pipe(new PassThrough());
+          child.stdout = input;
+          createInterface({ input: child.stderr! }).on("line", (line) => {
+            if (line !== "fixture-eof") return;
+            source.unpipe(input);
+            input.end();
+          });
+        }
+        child.stdout!.once("end", () => {
+          eofWhileAlive = child.exitCode === null && child.signalCode === null;
+        });
         children.push(child);
         return child;
       },
@@ -49,7 +68,16 @@ function run(mode: string) {
       },
     }),
   });
-  return { server, client, agent: client.agent, errors, children, calls, eof: () => writer.close() };
+  return {
+    server,
+    client,
+    agent: client.agent,
+    errors,
+    children,
+    calls,
+    eofWhileAlive: () => eofWhileAlive,
+    eof: () => writer.close(),
+  };
 }
 
 it("rejects a raw V1 initialize without ever spawning OMP", async () => {
@@ -113,10 +141,11 @@ it("declines the v2 session group on an unpatched peer", async () => {
   }
 });
 
-it.each(["bad", "exit", "eof", "missing", "timeout"])(
+// Retain the physical live-child stdout half-close wherever Node supports it.
+it.each(["bad", "exit", "stream-eof", ...(process.platform === "win32" ? [] : ["eof"]), "missing", "timeout"])(
   "tears down on native %s without recovery or provider output",
   async (mode) => {
-    const { server, client, agent, errors, calls, children } = run(mode);
+    const { server, client, agent, errors, calls, children, eofWhileAlive } = run(mode);
     try {
       const ready = agent.request("initialize", initialize);
       if (mode === "timeout" || mode === "missing") await expect(ready).rejects.toBeDefined();
@@ -125,6 +154,7 @@ it.each(["bad", "exit", "eof", "missing", "timeout"])(
         await expect(agent.request("session/list", {})).rejects.toBeDefined();
       }
       await server.closed;
+      if (mode === "eof" || mode === "stream-eof") expect(eofWhileAlive()).toBe(true);
       expect(calls).toHaveLength(1);
       expect(errors).toHaveLength(1);
       expect(errors[0].message).not.toMatch(/secret|not JSON/);

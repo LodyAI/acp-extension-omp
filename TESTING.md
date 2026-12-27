@@ -49,6 +49,9 @@ headers, cookies, model prompts, or raw provider responses.
 - Windows 仍跳过 `test/signal.test.ts` 的 POSIX 进程／信号套件，以及
   `test/server.test.ts` 的 live-child stdout EOF 用例。其余合成测试执行；部分 Windows
   child 测试通过注入 Node runner 启动夹具，不证明真实 Windows OMP 启动或进程树回收。
+- V2 在三种系统上都用真实子进程接收请求，再由夹具关闭适配器读取的流，断言 EOF
+  到达时进程仍活着、请求失败且进程最终被回收。macOS 和 Linux 还测试子进程直接关闭
+  stdout。Windows 上 Node 保留标准输出句柄，这个差异见[历史验证](docs-ai/001-runtime-lifecycle/005-windows-ci-review.md)。
 
 真实 contract 保持 **manual/gated**，不是普通 PR job，也不以合成 CI 代替。
 `scripts/contract.mjs` 的本地模型端点无需 secrets，但仓库尚无维护者批准、预装且
