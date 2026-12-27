@@ -328,6 +328,40 @@ Local evidence, not a release declaration.
   工具链；原生后台任务、自动 compaction、真实进行中进程失败；真实 Lody 界面上的恢复、fork、
   发图片和发附件。本记录不替代能力宣告的发布审核或公开制品回读。
 
+## 022 的隔离验证
+
+本节单独验证 ACP v2 Preview。原有 Required cases 和 `npm run contract` 保持独立。
+需要 POSIX 进程组和明确选择的本机可执行文件。只在临时工作区运行，使用专用
+`probe` profile、新 HOME 和合成回环模型。不会读取已有会话或传入宿主凭据。
+
+```sh
+npm ci
+npm run check
+npm run build
+npm run smoke -- dist/index.js /absolute/path/to/omp
+npm run contract -- dist/index.js /absolute/path/to/omp
+node scripts/capability-probe.mjs dist/index.js /absolute/path/to/omp
+npm run probe:v2 -- /absolute/path/to/omp
+npm run contract:v2 -- /absolute/path/to/omp
+```
+
+`probe:v2` 输出脱敏观测。它可以在证明缺少能力时正常退出。`contract:v2` 在同一入口强制要求
+完整的候选链路。状态码 2 表示原生协议缺口，1 表示启动、验证或清理失败。0 仅证明该次
+进程实验通过。实际运行先观察原始 `prompt` 的排队与撤回，再按 `ready` 显式能力决定是否打开
+SDK 候选。后台场景只对本模型生成、命令和调用 ID 已核对的 `sleep 0.6` 选择一次性许可。
+其他测试审批均取消。正常客户端不会自动允许工具。不要对用户日常配置启动这个夹具。
+
+| 2026-12-26，macOS arm64，Node 26.13.1 | 二进制 SHA-256 | 原入口 smoke / 主合同 / 独立能力 | v2 |
+| --- | --- | --- | --- |
+| 官方 19.8.14 | `47c2af460568b8cab892eae098e7580044b381178ff5e7bf6176e1ae2679dc8d` | 通过 / 通过 / fork 失败 | 阻断 |
+| 官方 19.8.13 | `8dfd0cd24d568823218873d1f7ddc5b27f1b26c3484face2d0dbd36efca4d516` | 通过 / 通过 / fork 失败 | 阻断 |
+
+适配器基线为 `9bba2b1` 和本次 022 的工作树增量。运行时 Core `0.1.8`，
+验证用 SDK `2.16.1` 的 v2 schema 与 `schema-v2.0.0-beta.9` 逐字节相同。
+在本地 OMP 源码 `b5d5c078` 加配套补丁、Bun 1.5.0 和匹配的原生模块上，强制合同
+实测覆盖插入、撤销、前后台、审批、恢复、同键查回、断线与计量作用域。源码启动器
+的摘要不能用作发行二进制摘要。没有执行跨平台发布矩阵或线上日账写入。
+
 ## Remaining gates
 
 The OMP 18.2.8 baseline real contract passed on macOS arm64 / Node 22.22.3

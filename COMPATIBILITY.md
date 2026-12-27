@@ -21,6 +21,14 @@ Status: repository candidate; no production OMP version is declared supported ye
 | Previous stable | 上一稳定版回归目标 | 同一 V1 套件 | 截至 2026-11-15 为 18.20.1（[官方发布](https://github.com/can1357/oh-my-pi/releases/tag/v18.20.1)，2026-11-14T17:29:17Z 发布，非 draft/prerelease）。官方 `omp-darwin-arm64` 资产：224,046,224 字节，SHA-256 `2a080bfd790309001ea001140382a5850be284e984c2f8678a81a41a37e77490`。官方资产下载到隔离目录并核对摘要后，同一提交 `d6362de` 的归档在 macOS arm64 / Node 26.13.0 上通过 smoke、contract 和能力探针；见 `TESTING.md`。其他平台未验证 |
 | Unknown/future | Probe only | Base RPC schema and each optional primitive | Do not infer compatibility from a higher version number |
 
+## 022 的独立验证范围
+
+在 macOS arm64 上，官方 `19.8.13` 和 `19.8.14` 通过原入口的 smoke 和主合同。两版独立能力探针都在
+`session/fork` 失败。第二个连接试图打开仍由源连接持有的会话时，原生切换虽返回成功，实际选中的文件
+与请求不符。保留精确身份拒绝。两版也均缺少插入回执、可信会话目录和事件绑定，无法通过
+`contract:v2`。这些结果不更新发布目标。基于 `19.8.14` 源码的本地修改另列，不归入官方版本证据。
+详见 [测试记录](TESTING.md#022-的隔离验证)。
+
 ## Runtime and release policy
 
 Version strings record evidence; they do not prove protocol compatibility.

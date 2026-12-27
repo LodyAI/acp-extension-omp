@@ -28,6 +28,11 @@ function isImage(bytes) {
     || (head.startsWith("RIFF") && head.slice(8, 12) === "WEBP");
 }
 const endpoint = createServer(async (request, response) => {
+  if (request.method !== "POST" || request.url !== "/v1/chat/completions") {
+    request.resume();
+    response.writeHead(404).end();
+    return;
+  }
   let body = "";
   for await (const chunk of request) body += chunk;
   // 只保留观察值，不保存请求正文。每个请求单独判定，避免几项证据分别落在不同请求上。
@@ -76,7 +81,15 @@ function start() {
     const operation = pending.get(frame.id);
     if (!operation || frame.method) return;
     pending.delete(frame.id);
-    if (frame.error) operation.reject(new Error(frame.error.message ?? "ACP failure"));
+    if (frame.error) {
+      // 仅记录已知类别，避免把会话路径或原生错误正文写入报告。
+      const detail = JSON.stringify(frame.error);
+      const category = /lease|locked|already open|in use|owned by another/i.test(detail) ? "session in use"
+        : /work is still active|session_busy/i.test(detail) ? "busy"
+        : /sessionFile|persistent native session/i.test(detail) ? "identity"
+        : /cancelled/i.test(detail) ? "cancelled" : "unclassified";
+      operation.reject(new Error(`${operation.method} (${Number(frame.error.code)}, ${category})`));
+    }
     else operation.resolve(frame.result);
   });
   const client = {
@@ -85,7 +98,7 @@ function start() {
       if (stopping) return Promise.reject(new Error("Probe is shutting down"));
       const id = ++sequence;
       const operation = Promise.withResolvers();
-      pending.set(id, operation);
+      pending.set(id, { ...operation, method });
       child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
       let timer;
       return Promise.race([

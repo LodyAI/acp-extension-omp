@@ -15,6 +15,8 @@
     "check": "npm run typecheck && npm run test",
     "smoke": "node scripts/smoke.mjs",
     "contract": "node scripts/contract.mjs",
+    "probe:v2": "tsc -p tsconfig.probe.json && node .probe-dist/probe.js",
+    "contract:v2": "tsc -p tsconfig.probe.json && node .probe-dist/probe.js --require-candidate",
     "prepack": "node scripts/prepack.mjs"
   },
   "engines": {
@@ -27,6 +29,7 @@
   },
   "devDependencies": {
     "@types/node": "^24.10.1",
+    "acp-sdk-preview": "npm:@agentclientprotocol/sdk@2.16.1",
     "typescript": "^5.9.3",
     "vitest": "^3.2.4"
   }
