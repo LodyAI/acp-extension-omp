@@ -377,7 +377,7 @@ SDK 候选。随后跑独立 CLI 探针。后三个 V2 命令可在 OMP 路径�
 2026-12-27，macOS arm64，Node 26.13.1，独立 `0.2.0-v2.0` 候选，
 Core 0.1.8、SDK 2.16.1，隔离 `probe` profile。源代码为
 [#26](https://github.com/LodyAI/acp-extension-omp/pull/26) 的 `a73837f` 加本次变更，
-配套源码基线、文件摘要及撤回方式见[补丁说明](https://github.com/LodyAI/acp-extension-omp/blob/6ab47d8e349b7685f87b62b78ab811aaf8e174b7/docs-ai/022-acp-v2-only/review/README.md)。
+配套源码基线、文件摘要及撤回方式见[补丁说明](docs-ai/022-acp-v2-only/review/README.md)。
 以下各官方版本均校验 macOS arm64 Release 资产及 `--version`。每行独立运行，
 检查原生 `ready`，再从已安装的 CLI 验证未就绪时的拒绝。每行模型请求都为 0。
 
