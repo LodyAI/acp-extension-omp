@@ -15,6 +15,7 @@
     "check": "npm run typecheck && npm run test",
     "smoke": "node scripts/smoke.mjs",
     "contract": "node scripts/contract.mjs",
+    "probe:stock": "npm run build && node scripts/stock-preflight.mjs",
     "prepack": "node scripts/prepack.mjs"
   },
   "engines": {
