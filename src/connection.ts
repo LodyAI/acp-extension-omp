@@ -1,4 +1,6 @@
 import { stat } from "node:fs/promises";
+import path from "node:path";
+import { RequestError } from "@agentclientprotocol/sdk";
 import type * as acp from "@agentclientprotocol/sdk";
 import { z } from "zod";
 import { SessionUsageAccumulator, type SessionUsageUpdate } from "acp-extension-core";
@@ -28,8 +30,23 @@ const startupSessionConfigSchema = z.object({
 
 type OmpModel = z.infer<typeof ompModelSchema>;
 
+// Validate without resolving or rewriting OMP's opaque sessionFile.
+export function isAbsolutePath(value: string, paths: path.PlatformPath = path): boolean {
+  if (!paths.isAbsolute(value) || value.includes("\0")) return false;
+  if (paths.sep === "/") return true;
+  // Windows also calls drive-relative roots absolute. Inspect a copy only:
+  // accept a qualified drive, a UNC share, or their extended-length forms.
+  const windows = value.replaceAll("/", "\\");
+  const extended = windows.startsWith("\\\\?\\");
+  const root = extended ? windows.slice(4) : windows;
+  if (/^[a-z]:\\/i.test(root)) return true;
+  if (extended ? !/^UNC\\/i.test(root) : !root.startsWith("\\\\")) return false;
+  const [server, share] = root.slice(extended ? 4 : 2).split("\\");
+  return [server, share].every((part) => !!part && ![".", "..", "?"].includes(part));
+}
+
 const ompStateSchema = z.object({
-  sessionFile: z.string().optional(),
+  sessionFile: z.string().refine((file) => isAbsolutePath(file)).optional(),
   sessionId: z.string().optional(),
   model: ompModelSchema.optional(),
   sessionName: z.unknown().optional(),
@@ -208,7 +225,7 @@ function promptContent(blocks: acp.ContentBlock[]) {
     else if (block.type === "image") (images ??= []).push({ type: "image", data: block.data, mimeType: block.mimeType });
     // OMP's prompt has no link field; it gets the location as text and reads the file with its own tools.
     else if (block.type === "resource_link") text.push(`${block.name}: ${block.uri}`);
-    else throw new Error("OMP ACP adapter does not support this prompt content");
+    else throw RequestError.invalidParams(undefined, "OMP ACP adapter does not support this prompt content");
   }
   const message = text.join("\n\n");
   return images ? { message, images } : { message };
@@ -548,6 +565,7 @@ export class OmpRpcConnection {
   }
 
   private async requireSessionFile(sessionFile: string): Promise<void> {
+    if (!isAbsolutePath(sessionFile)) throw new Error("OMP native session file is invalid");
     const file = await stat(sessionFile);
     if (!file.isFile() || file.size === 0) throw new Error("OMP native session file is invalid");
   }

@@ -45,6 +45,10 @@ Lody → acp-extension-omp → 用户安装的 omp --mode rpc
 
 ## V1 contract
 
+新建、加载、恢复与分叉要求绝对工作目录。指定原生会话时也须传绝对文件路径。
+相对路径在启动或切换前返回 `-32602`，不改变活动身份。OMP 返回的相对文件名不能成为会话 ID。
+Windows 路径需含完整的盘符根或 UNC 根。合法原值原样保留。这项检查不证明工作区授权。
+
 The implementation currently contains the translation paths for ACP
 `newSession`, `prompt`, `cancel`, `loadSession`, `resumeSession`,
 `setSessionConfigOption`, and `unstable_forkSession` (`session/fork`), plus exact
@@ -91,7 +95,8 @@ new／load／resume／fork 等待真实目录及最终同文件 state 后才交�
 `data`／`mimeType`，支持 image-only；不读取 `uri`、不添加模型／MIME／编码
 预判。`resource_link` 按块顺序翻译成一段文字 `<name>: <uri>`，和其他文字一样拼接；
 适配器不读取链接内容、不校验 scheme，`file://` URI 保持宿主给的百分号编码。
-含 `audio` 或 `resource` 等未支持内容块时整请求拒绝；原生拒绝不重试纯文字。
+会话身份与空闲检查通过后，含 `audio` 或 `resource` 等未支持内容块的整条请求返回 `-32602`。
+原生拒绝后不重试纯文字。
 steering 与 interactions 等未实现控制仍不宣告。
 
 ACP initialize advertises `_meta.lody.usage: { version: 1 }`,
