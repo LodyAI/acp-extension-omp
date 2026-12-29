@@ -3,7 +3,7 @@ import { access, copyFile, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFil
 import { constants, readFileSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { createServer } from "node:http";
+import { createCompletionServer } from "./loopback-model.mjs";
 import { createInterface } from "node:readline";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve, sep } from "node:path";
@@ -26,13 +26,11 @@ let requestStarted;
 let streamClosed;
 let requestCount = 0;
 let requestHadHistory = false;
-const endpoint = createServer(async (request, response) => {
+const endpoint = createCompletionServer((messages, response) => {
   // 只保留“已知合成回答是否在历史中”这一布尔值；不记录请求正文或 headers。
-  let body = "";
-  for await (const chunk of request) body += chunk;
-  requestHadHistory = JSON.parse(body).messages?.some((message) =>
-    message.role === "assistant" && JSON.stringify(message.content).includes("contract answer")
-  ) ?? false;
+  requestHadHistory = messages.some((message) =>
+    message.role === "assistant" && JSON.stringify(message.content)?.includes("contract answer")
+  );
   requestCount++;
   if (nextMode === "error") {
     response.writeHead(400, { "content-type": "application/json" });

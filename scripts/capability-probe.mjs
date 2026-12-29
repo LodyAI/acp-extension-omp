@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { createServer } from "node:http";
+import { createCompletionServer } from "./loopback-model.mjs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -27,25 +27,21 @@ function isImage(bytes) {
   return head.startsWith("\x89PNG\r\n\x1a\n") || head.startsWith("\xff\xd8\xff") || head.startsWith("GIF8")
     || (head.startsWith("RIFF") && head.slice(8, 12) === "WEBP");
 }
-const endpoint = createServer(async (request, response) => {
-  let body = "";
-  for await (const chunk of request) body += chunk;
+const endpoint = createCompletionServer((messages, response, body) => {
   // 只保留观察值，不保存请求正文。每个请求单独判定，避免几项证据分别落在不同请求上。
-  let messages = [];
-  try { messages = JSON.parse(body).messages ?? []; } catch { /* 记为空请求，由断言报告失败 */ }
   const last = messages.filter((m) => m.role === "user").at(-1)?.content;
   const parts = Array.isArray(last) ? last : [];
-  const lastText = typeof last === "string" ? last : parts.filter((part) => part.type === "text").map((part) => part.text).join("\n");
+  const lastText = typeof last === "string" ? last : parts.filter((part) => part?.type === "text").map((part) => part.text).join("\n");
   // OMP 会把内联图片转码（观察到 PNG 变成 WebP），所以按文件签名核对图片部件，而不是比对原始字节。
-  const images = parts.filter((part) => part.type === "image_url").map((part) => /^data:(image\/[\w.+-]+);base64,(.+)$/.exec(String(part.image_url?.url)));
+  const images = parts.filter((part) => part?.type === "image_url").map((part) => /^data:(image\/[\w.+-]+);base64,(.+)$/.exec(String(part.image_url?.url)));
   requests.push({
     imageParts: images.length,
     imageMimes: images.map((match) => match?.[1] ?? "invalid"),
     imageDecodes: images.length > 0 && images.every((match) => match && isImage(Buffer.from(match[2], "base64"))),
     hasOriginalImageBytes: body.includes(PNG),
     hasLinkText: lastText.includes(`${LINK.name}: ${LINK.uri}`),
-    hasHistory: messages.some((m) => m.role === "assistant" && JSON.stringify(m.content).includes("probe answer"))
-      && messages.some((m) => m.role === "user" && JSON.stringify(m.content).includes("source turn one")),
+    hasHistory: messages.some((m) => m.role === "assistant" && JSON.stringify(m.content)?.includes("probe answer"))
+      && messages.some((m) => m.role === "user" && JSON.stringify(m.content)?.includes("source turn one")),
   });
   response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
   const chunk = (value) => response.write(`data: ${JSON.stringify({ id: "probe", object: "chat.completion.chunk", created: 1, model: "probe-model", ...value })}\n\n`);
@@ -76,7 +72,10 @@ function start() {
     const operation = pending.get(frame.id);
     if (!operation || frame.method) return;
     pending.delete(frame.id);
-    if (frame.error) operation.reject(new Error(frame.error.message ?? "ACP failure"));
+    if (frame.error) {
+      const code = Number.isInteger(frame.error.code) ? frame.error.code : "invalid error";
+      operation.reject(new Error(`${operation.method} (${code})`));
+    }
     else operation.resolve(frame.result);
   });
   const client = {
@@ -85,7 +84,7 @@ function start() {
       if (stopping) return Promise.reject(new Error("Probe is shutting down"));
       const id = ++sequence;
       const operation = Promise.withResolvers();
-      pending.set(id, operation);
+      pending.set(id, { method, ...operation });
       child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
       let timer;
       return Promise.race([
