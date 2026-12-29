@@ -118,25 +118,124 @@ index 0ceebc31ad1a7d0f6c2c24f32fe89208654fbb82..48994a03648fc406d029fb6adf1aa4c1
  
  - `{ id?, type: "prompt", message: string, images?: ImageContent[], streamingBehavior?: "steer" | "followUp" }`
 diff --git a/packages/ai/CHANGELOG.md b/packages/ai/CHANGELOG.md
-index 8fc13ea197c261e7e1ae231d078b8d6c523559dd..98e5f29bb6995ba36e21cf9e4cde70f8f5666db6 100644
+index 8fc13ea197c261e7e1ae231d078b8d6c523559dd..453e8474f4ad2ba5b2b1d6cbb4dd7e30a073d350 100644
 --- a/packages/ai/CHANGELOG.md
 +++ b/packages/ai/CHANGELOG.md
-@@ -2,6 +2,10 @@
+@@ -2,6 +2,11 @@
  
  ## [Unreleased]
  
 +### Fixed
 +
++- OpenAI, Azure OpenAI and Codex Responses now flag absent or incomplete token counts after dispatch, including interrupted requests.
 +- OpenAI-compatible chat completions now flag missing token counts after request dispatch, including failures before the first token, and preserve explicitly reported zero usage.
 +
  ## [19.8.13] - 2026-12-24
  
  ### Added
+diff --git a/packages/ai/src/providers/azure-openai-responses.ts b/packages/ai/src/providers/azure-openai-responses.ts
+index 665aad18f0615cfe2f6cf2c917a1513769a1f2ab..078f2760b7e434a9cbf92a6f5f7e01cea047b66c 100644
+--- a/packages/ai/src/providers/azure-openai-responses.ts
++++ b/packages/ai/src/providers/azure-openai-responses.ts
+@@ -148,6 +148,7 @@ const streamAzureOpenAIResponsesOnce = (
+ 				}
+ 				try {
+ 					const headersWithTimeout = withStainlessTimeout(headers, requestTimeoutMs);
++					output.usage.tokensMissing = true;
+ 					const handle = await postOpenAIStream<ResponseStreamEvent>({
+ 						url,
+ 						headers: headersWithTimeout,
+diff --git a/packages/ai/src/providers/openai-codex-responses.ts b/packages/ai/src/providers/openai-codex-responses.ts
+index b7ccbe72dc224dde3293e3b679d28f746e3beda1..35ba8bcd7fa71254b1d470aa4d1ac1b80399cdfb 100644
+--- a/packages/ai/src/providers/openai-codex-responses.ts
++++ b/packages/ai/src/providers/openai-codex-responses.ts
+@@ -793,6 +793,7 @@ interface CodexRequestContext {
+ }
+ 
+ interface CodexRequestSetup {
++	onDispatch?: () => void;
+ 	requestSignal: AbortSignal;
+ 	wrapCodexSseStream: (source: AsyncGenerator<Record<string, unknown>>) => AsyncGenerator<Record<string, unknown>>;
+ 	requestAbortController: AbortController;
+@@ -1294,6 +1295,7 @@ function dropUnofferedServiceTier(
+ function resetOutputState(output: AssistantMessage): void {
+ 	output.content.length = 0;
+ 	output.usage = {
++		tokensMissing: true,
+ 		input: 0,
+ 		output: 0,
+ 		cacheRead: 0,
+@@ -1305,7 +1307,10 @@ function resetOutputState(output: AssistantMessage): void {
+ 	output.stopDetails = undefined;
+ }
+ 
+-function createRequestSetup(options: OpenAICodexResponsesOptions | undefined): CodexRequestSetup {
++function createRequestSetup(
++	options: OpenAICodexResponsesOptions | undefined,
++	onDispatch?: () => void,
++): CodexRequestSetup {
+ 	const requestAbortController = new AbortController();
+ 	const requestSignal = options?.signal
+ 		? AbortSignal.any([options.signal, requestAbortController.signal])
+@@ -1328,6 +1333,7 @@ function createRequestSetup(options: OpenAICodexResponsesOptions | undefined): C
+ 			isProgressItem: isResponsesWebSocketProgressEvent,
+ 		});
+ 	return {
++		onDispatch,
+ 		requestAbortController,
+ 		requestSignal,
+ 		wrapCodexSseStream,
+@@ -2071,6 +2077,7 @@ async function openCodexWebSocketTransport(
+ 			});
+ 		const notification = websocketConnection.notifyHandshake(options?.onResponse, model);
+ 		if (notification) await notification;
++		requestSetup.onDispatch?.();
+ 		const eventStream = websocketConnection.streamRequest(
+ 			{ send: withCodexRoutingFieldsFirst(websocketRequest) },
+ 			timeouts,
+@@ -2138,6 +2145,7 @@ async function openCodexSseTransport(
+ 	const open = async (wireBody: RequestBody) => {
+ 		// Keep the 400 dump honest: record the body actually sent on the wire.
+ 		requestContext.rawRequestDump.body = wireBody;
++		requestSetup.onDispatch?.();
+ 		return requestSetup.wrapCodexSseStream(
+ 			await openCodexSseEventStream(
+ 				requestContext.url,
+@@ -3368,7 +3376,7 @@ class CodexStreamProcessor {
+ 		resetOutputState(this.output);
+ 		this.firstTokenTime = undefined;
+ 		if (this.requestSetup.requestAbortController.signal.aborted) {
+-			this.requestSetup = createRequestSetup(this.options);
++			this.requestSetup = createRequestSetup(this.options, this.requestSetup.onDispatch);
+ 		}
+ 		await scheduler.wait(CODEX_RETRY_DELAY_MS * this.runtime.providerRetryAttempt, {
+ 			signal: this.requestSetup.requestSignal,
+@@ -3470,7 +3478,11 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
+ 			stopReason: "stop",
+ 			timestamp: Date.now(),
+ 		};
+-		const requestSetup = createRequestSetup(options);
++		// The payload hook may reject locally. Only mark a request once it
++		// reaches the transport, including a retry or a WebSocket fallback.
++		const requestSetup = createRequestSetup(options, () => {
++			output.usage.tokensMissing = true;
++		});
+ 		let processingContext: CodexStreamProcessor | undefined;
+ 		let requestContext: CodexRequestContext | undefined;
+ 
 diff --git a/packages/ai/src/providers/openai-completions.ts b/packages/ai/src/providers/openai-completions.ts
-index df164fcda87001e640ef3f5ba08cd8757f378df8..8213bececea43efb5bded9f1f8e0f121eb255208 100644
+index df164fcda87001e640ef3f5ba08cd8757f378df8..2b52bb02ffdbde0eaa2275cebb93afb4c0b6c869 100644
 --- a/packages/ai/src/providers/openai-completions.ts
 +++ b/packages/ai/src/providers/openai-completions.ts
-@@ -483,6 +483,7 @@ type OpenAICompletionsToolMessageParam = ChatCompletionToolMessageParam & {
+@@ -133,6 +133,7 @@ import {
+ 	applyReportedUsageCost,
+ 	applyWireModelIdTransform,
+ 	calculateOpenAIUsageAccounting,
++	isOpenAITokenCount as validCount,
+ 	clearOpenAIStrictToolsState,
+ 	createOpenAIStrictToolsState,
+ 	disableStrictToolsForScope,
+@@ -483,6 +484,7 @@ type OpenAICompletionsToolMessageParam = ChatCompletionToolMessageParam & {
  
  type OpenAICompletionsUsageLike = {
  	cost?: unknown;
@@ -144,7 +243,7 @@ index df164fcda87001e640ef3f5ba08cd8757f378df8..8213bececea43efb5bded9f1f8e0f121
  	completion_tokens?: unknown;
  	prompt_tokens?: unknown;
  	cached_tokens?: unknown;
-@@ -1066,6 +1067,10 @@ const streamOpenAICompletionsOnce = (
+@@ -1066,6 +1068,10 @@ const streamOpenAICompletionsOnce = (
  				}
  				try {
  					const headersWithTimeout = withStainlessTimeout(headers, requestTimeoutMs);
@@ -155,13 +254,12 @@ index df164fcda87001e640ef3f5ba08cd8757f378df8..8213bececea43efb5bded9f1f8e0f121
  					const { events, response, requestId } = await postOpenAIStream<ChatCompletionChunk>({
  						url: completionsUrl,
  						headers: headersWithTimeout,
-@@ -2592,6 +2597,23 @@ export function parseChunkUsage(
+@@ -2592,6 +2598,22 @@ export function parseChunkUsage(
  	const cachedContentTokenCount = usageLike.cachedContentTokenCount;
  	const completionReasoningTokens = completionTokenDetails?.reasoning_tokens;
  	const cacheWriteTokens = promptTokenDetails?.cache_write_tokens;
 +	// Validate provider counts before cache accounting clamps invalid values
 +	// or substitutes defaults for unreported fields.
-+	const validCount = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
 +	const countsReported =
 +		validCount(promptTokens) &&
 +		validCount(completionTokens) &&
@@ -197,6 +295,115 @@ index df164fcda87001e640ef3f5ba08cd8757f378df8..8213bececea43efb5bded9f1f8e0f121
  		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
  		...(premiumRequests !== undefined ? { premiumRequests } : {}),
  	};
+diff --git a/packages/ai/src/providers/openai-responses.ts b/packages/ai/src/providers/openai-responses.ts
+index e03de0a2701f376880f349ffe6aab8def8ac8863..14e5b061fca0aaae114b6c0431275555e30f848c 100644
+--- a/packages/ai/src/providers/openai-responses.ts
++++ b/packages/ai/src/providers/openai-responses.ts
+@@ -1068,11 +1068,14 @@ const streamOpenAIResponsesOnce = (
+ 							onSseEvent: rawSseObserver,
+ 							onChainResult: accepted => lease.recordChainResult(accepted),
+ 							onSend: input => {
++								output.usage.tokensMissing = true;
+ 								sentInput = input;
+ 							},
+ 						});
+ 					}
+ 					const headersWithTimeout = withStainlessTimeout(headers, requestTimeoutMs);
++					// A dispatched request can fail before any terminal usage arrives.
++					output.usage.tokensMissing = true;
+ 					const { events, response, requestId } = await postOpenAIStream<ResponseStreamEvent>({
+ 						url: requestUrl,
+ 						headers: headersWithTimeout,
+@@ -1598,7 +1601,7 @@ const streamOpenAIResponsesOnce = (
+ 					output.errorId = undefined;
+ 					output.stopDetails = undefined;
+ 					output.providerPayload = undefined;
+-					output.usage = retryOutput.usage;
++					output.usage = { ...retryOutput.usage, tokensMissing: true };
+ 					if (premiumRequestsTotal !== undefined) output.usage.premiumRequests = premiumRequestsTotal;
+ 					output.stopReason = "stop";
+ 					output.duration = undefined;
+diff --git a/packages/ai/src/providers/openai-shared.ts b/packages/ai/src/providers/openai-shared.ts
+index dfbe662d695a706e11302a1b444de0b78f1f6b3c..770000140480a19326f38849520b854bbc63d1c3 100644
+--- a/packages/ai/src/providers/openai-shared.ts
++++ b/packages/ai/src/providers/openai-shared.ts
+@@ -604,6 +604,10 @@ export interface OpenAIUsageAccounting {
+ 	orchestration?: Usage["orchestration"];
+ }
+ 
++export function isOpenAITokenCount(value: unknown): value is number {
++	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
++}
++
+ export function calculateOpenAIUsageAccounting(accounting: OpenAIUsageAccountingInput): OpenAIUsageAccounting {
+ 	const cacheWriteTokens = accounting.cacheWriteOpenRouter ?? accounting.cacheWriteDeepSeek ?? 0;
+ 	const isDeepSeekUsage =
+@@ -5199,9 +5203,29 @@ export function populateResponsesUsageFromResponse(
+ 		| null
+ 		| undefined,
+ ): void {
+-	if (!usage) return;
++	if (!usage) {
++		output.usage.tokensMissing = true;
++		return;
++	}
+ 	const details = usage.input_tokens_details;
+ 	const outputDetails = usage.output_tokens_details;
++	// An omitted count is not a reported zero. Check the raw values before
++	// normalization clamps negative counts or substitutes defaults.
++	const ttl = details?.cache_write_tokens_details ?? usage.cache_write_tokens_details;
++	const reported =
++		isOpenAITokenCount(usage.input_tokens) &&
++		isOpenAITokenCount(usage.output_tokens) &&
++		[
++			usage.total_tokens,
++			details?.cached_tokens ?? usage.prompt_cache_hit_tokens,
++			usage.prompt_cache_miss_tokens,
++			details?.cache_write_tokens,
++			...(details?.cache_write_tokens == null ? [ttl?.ttl_30m_tokens, ttl?.ttl_12h_tokens] : []),
++			details?.orchestration_input_tokens,
++			details?.orchestration_input_cached_tokens,
++			outputDetails?.orchestration_output_tokens,
++			outputDetails?.reasoning_tokens,
++		].every(value => value == null || isOpenAITokenCount(value));
+ 	const reportedInputTokens = usage.input_tokens ?? 0;
+ 	const reportedOutputTokens = usage.output_tokens ?? 0;
+ 	const reportedCachedTokens = details?.cached_tokens ?? usage.prompt_cache_hit_tokens ?? 0;
+@@ -5224,15 +5248,22 @@ export function populateResponsesUsageFromResponse(
+ 		outputTokens: Math.max(0, reportedOutputTokens - (primaryIncludesOrchestration ? orchestrationOutputTokens : 0)),
+ 		cachedTokens: Math.max(0, reportedCachedTokens - (primaryIncludesOrchestration ? orchestrationInputCached : 0)),
+ 		reasoningTokens: outputDetails?.reasoning_tokens ?? 0,
+-		cacheWriteOpenRouter: responsesCacheWriteTokens(
+-			details?.cache_write_tokens,
+-			details?.cache_write_tokens_details ?? usage.cache_write_tokens_details,
+-		),
++		cacheWriteOpenRouter: responsesCacheWriteTokens(details?.cache_write_tokens, ttl),
+ 		cacheWriteDeepSeek: usage.prompt_cache_miss_tokens ?? undefined,
+ 		hasDeepSeekCacheHitAndMiss:
+ 			usage.prompt_cache_hit_tokens !== undefined && usage.prompt_cache_miss_tokens !== undefined,
+ 	});
+ 	const orchestrationTotal = orchestrationInput + orchestrationInputCached + orchestrationOutputTokens;
++	const total = accounting.totalTokens + orchestrationTotal;
++	const consistent =
++		reported &&
++		isOpenAITokenCount(total) &&
++		orchestrationInputCachedTokens <= orchestrationInputTokens &&
++		(!primaryIncludesOrchestration ||
++			(orchestrationInputTokens <= reportedInputTokens && orchestrationOutputTokens <= reportedOutputTokens)) &&
++		(accounting.reasoningTokens ?? 0) <= accounting.output &&
++		total === (primaryIncludesOrchestration ? reportedPrimaryTokens : reportedWithSeparateOrchestration) &&
++		(reportedTotalTokens === undefined || total === reportedTotalTokens);
+ 	if (orchestrationTotal > 0) {
+ 		accounting.orchestration = {
+ 			...(orchestrationInput > 0 ? { input: orchestrationInput } : {}),
+@@ -5248,6 +5279,7 @@ export function populateResponsesUsageFromResponse(
+ 	const premiumRequests = output.usage.premiumRequests;
+ 	output.usage = {
+ 		...accounting,
++		...(!consistent ? { tokensMissing: true } : {}),
+ 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+ 	};
+ 	if (premiumRequests !== undefined) {
 diff --git a/packages/ai/test/openai-completions-error-finish-reason.test.ts b/packages/ai/test/openai-completions-error-finish-reason.test.ts
 index d4a8c63b9f46f329c40e9cf2f0cd4a4a6e1e93e7..6ea886ce8b9d5176ca867f78d522970604b88674 100644
 --- a/packages/ai/test/openai-completions-error-finish-reason.test.ts
@@ -286,6 +493,171 @@ index d4a8c63b9f46f329c40e9cf2f0cd4a4a6e1e93e7..6ea886ce8b9d5176ca867f78d5229706
  			if (choice.finish_reason === "repetition" && choice.stop_reason) {
  				expect(result.errorMessage).toContain("finish_reason=repetition");
  				expect(result.errorMessage).toContain("stop_reason=repetition_detected");
+diff --git a/packages/ai/test/openai-responses-stream-retry.test.ts b/packages/ai/test/openai-responses-stream-retry.test.ts
+index 680f084fa7412af17a112b95c03573516b25b567..c3dbe237799041a57cabb0f97095935e59f6ff92 100644
+--- a/packages/ai/test/openai-responses-stream-retry.test.ts
++++ b/packages/ai/test/openai-responses-stream-retry.test.ts
+@@ -120,6 +120,7 @@ describe("OpenAI Responses transient stream retry", () => {
+ 			if (attempts === 2 && first !== truncatedToolCall) {
+ 				expect(result.stopReason).toBe("stop");
+ 				expect(result.content).toMatchObject([{ type: "text", text: "recovered" }]);
++				expect(result.usage.tokensMissing).toBeUndefined();
+ 			} else {
+ 				expect(result.stopReason).toBe("error");
+ 			}
+@@ -287,6 +288,7 @@ describe("OpenAI Responses transient stream retry", () => {
+ 		expect(bodies).toHaveLength(1);
+ 		expect(types).toEqual(["start", "error"]);
+ 		expect(result).toMatchObject({ stopReason: "aborted", content: [], usage: ZERO_USAGE });
++		expect(result.usage.tokensMissing).toBe(true);
+ 		expect(result.responseId).toBeUndefined();
+ 		expect(result.providerPayload).toBeUndefined();
+ 		expect(result.ttft).toBeUndefined();
+diff --git a/packages/ai/test/openai-responses-usage.test.ts b/packages/ai/test/openai-responses-usage.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..05dbf3d2e91a5989f16193252ae3385ef9414746
+--- /dev/null
++++ b/packages/ai/test/openai-responses-usage.test.ts
+@@ -0,0 +1,118 @@
++import { describe, expect, it } from "bun:test";
++import { streamAzureOpenAIResponses } from "@oh-my-pi/pi-ai/providers/azure-openai-responses";
++import { streamOpenAICodexResponses } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
++import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
++import type { AssistantMessage, StreamOptions } from "@oh-my-pi/pi-ai/types";
++import { buildModel } from "@oh-my-pi/pi-catalog/build";
++import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
++import { codexResponseEvents, createCodexTestToken, createSseTestModel } from "./helpers/tai5";
++import { recordingFetch, userContext } from "./helpers/tai8";
++
++const baseUrl = "http://127.0.0.1:1/v1";
++const model = { ...getBundledModel<"openai-responses">("openai", "gpt-5-mini"), baseUrl, preferWebsockets: false };
++const azure = buildModel({
++	api: "azure-openai-responses",
++	provider: "azure-openai",
++	baseUrl,
++	id: model.id,
++	name: model.name,
++	input: ["text"],
++	reasoning: false,
++	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
++	contextWindow: 8192,
++	maxTokens: 2048,
++});
++const transports: Record<string, (opts: StreamOptions) => Promise<AssistantMessage>> = {
++	OpenAI: opts => streamOpenAIResponses(model, userContext(), { ...opts, maxHttpAttempts: 1 }).result(),
++	Azure: opts =>
++		streamAzureOpenAIResponses(azure, userContext(), {
++			...opts,
++			azureBaseUrl: baseUrl,
++		}).result(),
++	Codex: opts =>
++		streamOpenAICodexResponses(createSseTestModel(baseUrl), userContext(), {
++			...opts,
++			apiKey: createCodexTestToken(),
++			codexSseMaxAttempts: 1,
++		}).result(),
++};
++
++const frames = (usage?: unknown) => codexResponseEvents({ text: "visible", response: { usage } });
++const rejected = () => Response.json({ error: { message: "request failed" } }, { status: 400 });
++
++for (const [name, send] of Object.entries(transports)) {
++	describe(name + " Responses usage", () => {
++		async function run(reply: Response | unknown[], extra: StreamOptions = {}) {
++			const fetch = recordingFetch(reply);
++			const result = await send({ apiKey: "synthetic", fetch, providerRetryWait: async () => {}, ...extra });
++			return { result, calls: fetch.urls.length };
++		}
++
++		it("keeps missing and partial counts unknown after visible output", async () => {
++			for (const usage of [
++				undefined,
++				null,
++				{},
++				{ input_tokens: 6 },
++				{ output_tokens: 4 },
++				{ input_tokens: 6, output_tokens: -1 },
++				{ input_tokens: 6, output_tokens: 4, total_tokens: 21 },
++				{ input_tokens: 6, output_tokens: 4, input_tokens_details: { cached_tokens: 7 } },
++				{ input_tokens: 6, output_tokens: 4, output_tokens_details: { reasoning_tokens: 5 } },
++			]) {
++				const { result, calls } = await run(frames(usage));
++				expect(calls).toBe(1);
++				expect(result).toMatchObject({
++					stopReason: "stop",
++					content: [{ text: "visible" }],
++					usage: { tokensMissing: true },
++				});
++			}
++		});
++
++		it("does not infer a zero charge from a rejection, disconnect or failed terminal event", async () => {
++			const partial = frames().slice(0, -1);
++			const failed = {
++				type: "response.failed",
++				response: { status: "failed", error: { code: "invalid_request_error", message: "invalid" } },
++			};
++			for (const reply of [rejected(), partial, [...partial, failed]]) {
++				const { result, calls } = await run(reply);
++				expect(calls).toBe(1);
++				expect(result.stopReason).toBe("error");
++				expect(result.usage.tokensMissing).toBe(true);
++			}
++		});
++
++		it("preserves reported zeros, counts with no details, and the reasoning subset", async () => {
++			for (const [input, output, reasoning] of [
++				[0, 0, undefined],
++				[6, 4, undefined],
++				[6, 4, 3],
++			] as const) {
++				const { result } = await run(
++					frames({
++						input_tokens: input,
++						output_tokens: output,
++						output_tokens_details: reasoning === undefined ? undefined : { reasoning_tokens: reasoning },
++					}),
++				);
++				expect(result.stopReason).toBe("stop");
++				expect(result.usage).toMatchObject({ input, output, totalTokens: input + output });
++				expect(result.usage.reasoningTokens).toBe(reasoning);
++				expect(result.usage.tokensMissing).toBeUndefined();
++			}
++		});
++
++		it("leaves a failure before dispatch unmetered", async () => {
++			const { result, calls } = await run(rejected(), {
++				onPayload: () => {
++					throw new Error("before transport");
++				},
++			});
++			expect(calls).toBe(0);
++			expect(result.stopReason).toBe("error");
++			expect(result.usage.tokensMissing).toBeUndefined();
++		});
++	});
++}
+diff --git a/packages/ai/test/openai-responses-websocket.test.ts b/packages/ai/test/openai-responses-websocket.test.ts
+index 7f757e84d0b7ba71f879b5f798c3997296f68c7b..a9e234e6d9f5d492df436473f7d59ea435ea9c24 100644
+--- a/packages/ai/test/openai-responses-websocket.test.ts
++++ b/packages/ai/test/openai-responses-websocket.test.ts
+@@ -305,6 +305,7 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
+ 			},
+ 		});
+ 		expect(result).toMatchObject({ stopReason: "stop", responseId: "resp_done", usage: { input: 5 } });
++		expect(result.usage.tokensMissing).toBeUndefined();
+ 		expect(f.requests).toHaveLength(1);
+ 	});
+ 
+@@ -794,7 +795,7 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
+ 		expect((await first).stopReason).toBe("stop");
+ 		await f.waitForClosed(1);
+ 		secondPeer.terminate();
+-		expect((await second).stopReason).toBe("error");
++		expect(await second).toMatchObject({ stopReason: "error", usage: { tokensMissing: true } });
+ 		expectText(await f.run(options), "HTTP");
+ 		expect(f.counts()).toEqual({ ws: 2, upgrades: 2, http: 1 });
+ 	});
 diff --git a/packages/ai/test/usage-attribution.test.ts b/packages/ai/test/usage-attribution.test.ts
 index 3756c97345fd1b2a8a49d72388798b1c0870fdbb..06fd0774d3b12ea8e14bf935c3f4529aaf51f518 100644
 --- a/packages/ai/test/usage-attribution.test.ts
