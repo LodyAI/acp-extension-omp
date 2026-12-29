@@ -330,7 +330,7 @@ index 9075a00df16a93e35302b0400d3ace48b9491967..fc8674956d1801a4e2f25f1b803ef2dc
  zstd.workspace = true
  
 diff --git a/apps/cli-rs/crates/lody-agent/src/extensions.rs b/apps/cli-rs/crates/lody-agent/src/extensions.rs
-index f072294e0619ee12b75774e0ebd891d6acf0fb21..797bbb7dcebab5f51260993e51ccd9374a065242 100644
+index f072294e0619ee12b75774e0ebd891d6acf0fb21..a1fcd7167b89d32b771ff44419d7c58f46d1d7cb 100644
 --- a/apps/cli-rs/crates/lody-agent/src/extensions.rs
 +++ b/apps/cli-rs/crates/lody-agent/src/extensions.rs
 @@ -5,6 +5,96 @@ use lody_ports::{
@@ -430,7 +430,52 @@ index f072294e0619ee12b75774e0ebd891d6acf0fb21..797bbb7dcebab5f51260993e51ccd937
  
  pub mod lody_extension_methods {
      pub const RATE_LIMITS_GET: &str = "_lody/rate_limits/get";
-@@ -604,6 +694,61 @@ pub fn encode_v2_initial_config_options(cfg: &AcpSessionStartupConfig) -> Option
+@@ -457,6 +547,13 @@ pub type OrderedStartupConfig = (Option<String>, Vec<(String, Value)>);
+ /// `agent_preset` (DSH) -> `model` -> `mode` (`permission_mode`) -> dependent options (`ultracode`,
+ /// `fast_mode`, `reasoning_effort`/`effort`/`thinking`, etc.), splitting legacy Codex `model[effort]`.
+ pub fn order_session_startup_config(cfg: &AcpSessionStartupConfig) -> Option<OrderedStartupConfig> {
++    ordered_startup_config(cfg, true)
++}
++
++fn ordered_startup_config(
++    cfg: &AcpSessionStartupConfig,
++    legacy_brackets: bool,
++) -> Option<OrderedStartupConfig> {
+     let raw_model_id = cfg
+         .model_id
+         .as_deref()
+@@ -472,10 +569,12 @@ pub fn order_session_startup_config(cfg: &AcpSessionStartupConfig) -> Option<Ord
+         .map(str::to_owned);
+     let parsed_legacy = raw_model_id
+         .as_deref()
++        .filter(|_| legacy_brackets)
+         .and_then(parse_legacy_codex_bracketed_model_id)
+         .map(|(m, e)| (m.to_owned(), e.to_owned()));
+     let parsed_cfg = raw_config_model
+         .as_deref()
++        .filter(|_| legacy_brackets)
+         .and_then(parse_legacy_codex_bracketed_model_id)
+         .map(|(m, e)| (m.to_owned(), e.to_owned()));
+     let effective_model = parsed_cfg
+@@ -575,7 +674,16 @@ pub fn encode_session_setup_config_meta(
+ }
+ 
+ pub fn encode_v2_initial_config_options(cfg: &AcpSessionStartupConfig) -> Option<Vec<Value>> {
+-    let (_, ordered) = order_session_startup_config(cfg)?;
++    encode_startup_options(cfg, true)
++}
++
++/// Strict V2 peers use literal catalog IDs. The legacy bracket notation is
++/// never a source of another setting when this policy is selected.
++pub(crate) fn encode_startup_options(
++    cfg: &AcpSessionStartupConfig,
++    legacy_brackets: bool,
++) -> Option<Vec<Value>> {
++    let (_, ordered) = ordered_startup_config(cfg, legacy_brackets)?;
+     if ordered.is_empty() {
+         return None;
+     }
+@@ -604,6 +712,61 @@ pub fn encode_v2_initial_config_options(cfg: &AcpSessionStartupConfig) -> Option
  #[cfg(test)]
  mod tests {
      use super::*;
@@ -675,9 +720,18 @@ index e0792f988ea154879eca5ab1ec7bb79bb1d89f65..a10c20168f8538bc724ab996b2759b81
              root.insert("clientCapabilities".to_string(), v1_caps.clone());
          }
 diff --git a/apps/cli-rs/crates/lody-agent/src/session/handshake.rs b/apps/cli-rs/crates/lody-agent/src/session/handshake.rs
-index 07599c0ee86dd76538a1fd674d238bf7ca3ac59c..757f7a5ce1e0b04a64e8c34594806507e9221d61 100644
+index 07599c0ee86dd76538a1fd674d238bf7ca3ac59c..ee2a127e20161ae3e5207d754885e75e27c73e71 100644
 --- a/apps/cli-rs/crates/lody-agent/src/session/handshake.rs
 +++ b/apps/cli-rs/crates/lody-agent/src/session/handshake.rs
+@@ -3,7 +3,7 @@
+ use super::ConnEvent;
+ use super::rpc::{HttpMcpBridgeTarget, RpcChannel};
+ use crate::extensions::{
+-    AcknowledgedSteerCapability, encode_session_setup_config_meta,
++    AcknowledgedSteerCapability, encode_session_setup_config_meta, encode_startup_options,
+     encode_v2_initial_config_options, has_acknowledged_steer_flag, lody_extension_methods,
+     lody_meta_keys, parse_goal_actions, parse_lody_extension_capabilities,
+     read_lody_extension_meta,
 @@ -303,6 +303,8 @@ pub(crate) fn negotiate(
              detail: e.to_string(),
          })?;
@@ -766,21 +820,22 @@ index 07599c0ee86dd76538a1fd674d238bf7ca3ac59c..757f7a5ce1e0b04a64e8c34594806507
      let requested_resume = spec
          .resume_session_id
          .as_deref()
-@@ -627,7 +669,26 @@ pub(crate) fn open_session_with_policy(
+@@ -627,7 +669,27 @@ pub(crate) fn open_session_with_policy(
          return Err(AcpFailure::Unsupported(AcpOp::SessionResume));
      }
  
-+    let requested_model = spec
++    // Validate exactly the model ID sent on the wire. An empty option cannot
++    // hide a request inherited from model_id, nor can a legacy id override it.
++    let initial_options = spec
 +        .session_config
 +        .as_ref()
-+        .and_then(|config| {
-+            config
-+                .config_option_values
-+                .get("model")
-+                .and_then(Value::as_str)
-+                .or(config.model_id.as_deref())
-+        })
-+        .filter(|model| !model.is_empty());
++        .filter(|_| negotiated.protocol_version == AcpProtocolVersion::V2)
++        .and_then(|config| encode_startup_options(config, !strict));
++    let requested_model = initial_options
++        .iter()
++        .flatten()
++        .find(|item| item["configId"] == "model")
++        .and_then(|item| item["value"].as_str());
 +    if strict && requested_model.is_some() && !negotiated.options_probe {
 +        return Err(AcpFailure::ProtocolNegotiation {
 +            detail: "Cannot verify the selected model before the first turn".to_owned(),
@@ -793,15 +848,36 @@ index 07599c0ee86dd76538a1fd674d238bf7ca3ac59c..757f7a5ce1e0b04a64e8c34594806507
          let base = rpc
              .state
              .lock()
-@@ -662,6 +723,7 @@ pub(crate) fn open_session_with_policy(
+@@ -638,12 +700,9 @@ pub(crate) fn open_session_with_policy(
+             None => base,
+         }
+     };
+-    let setup_v2_config_options = || {
+-        (negotiated.protocol_version == AcpProtocolVersion::V2 && negotiated.options_probe)
+-            .then_some(spec.session_config.as_ref())
+-            .flatten()
+-            .and_then(encode_v2_initial_config_options)
+-    };
++    let setup_v2_config_options = initial_options
++        .as_ref()
++        .filter(|_| negotiated.options_probe);
+ 
+     let additional_directories = resolve_additional_directories(spec, negotiated)?;
+ 
+@@ -662,9 +721,10 @@ pub(crate) fn open_session_with_policy(
              );
          }
          if is_v2_resume {
 +            rpc.state.lock().opening_root = Some(existing_sid.to_string());
              params.insert("replayFrom".to_string(), json!({ "type": "start" }));
-             if let Some(cfg_opts) = setup_v2_config_options() {
-                 params.insert("configOptions".to_string(), Value::Array(cfg_opts));
-@@ -673,6 +735,16 @@ pub(crate) fn open_session_with_policy(
+-            if let Some(cfg_opts) = setup_v2_config_options() {
+-                params.insert("configOptions".to_string(), Value::Array(cfg_opts));
++            if let Some(cfg_opts) = setup_v2_config_options {
++                params.insert("configOptions".to_string(), json!(cfg_opts));
+             }
+         }
+         if let Some(meta) = setup_meta(Some(existing_sid)) {
+@@ -673,6 +733,16 @@ pub(crate) fn open_session_with_policy(
  
          match rpc.call_blocking(method, Value::Object(params), timeout) {
              Ok(res) => {
@@ -818,7 +894,18 @@ index 07599c0ee86dd76538a1fd674d238bf7ca3ac59c..757f7a5ce1e0b04a64e8c34594806507
                  let sid = res
                      .get("sessionId")
                      .and_then(Value::as_str)
-@@ -759,6 +831,22 @@ pub(crate) fn open_session_with_policy(
+@@ -739,8 +809,8 @@ pub(crate) fn open_session_with_policy(
+                     json!(additional_directories),
+                 );
+             }
+-            if let Some(cfg_opts) = setup_v2_config_options() {
+-                params.insert("configOptions".to_string(), Value::Array(cfg_opts));
++            if let Some(cfg_opts) = setup_v2_config_options {
++                params.insert("configOptions".to_string(), json!(cfg_opts));
+             }
+             if let Some(meta) = setup_meta(Some(&rpc.supervisor.pid().to_string())) {
+                 params.insert("_meta".to_string(), meta);
+@@ -759,6 +829,22 @@ pub(crate) fn open_session_with_policy(
          }
      };
  
@@ -842,7 +929,7 @@ index 07599c0ee86dd76538a1fd674d238bf7ca3ac59c..757f7a5ce1e0b04a64e8c34594806507
          rpc.state.lock().quirks.update_config_options(opts);
          if !opts.is_empty() {
 diff --git a/apps/cli-rs/crates/lody-agent/src/session/mod.rs b/apps/cli-rs/crates/lody-agent/src/session/mod.rs
-index 052bfa0fe09f802bf6626f7ec1580d849f94e314..33012c23085b9babd3431a205b9b0942c4ec1b13 100644
+index 052bfa0fe09f802bf6626f7ec1580d849f94e314..ff5ef6dbefcc911b7a938a31c8cd2efac33cec7a 100644
 --- a/apps/cli-rs/crates/lody-agent/src/session/mod.rs
 +++ b/apps/cli-rs/crates/lody-agent/src/session/mod.rs
 @@ -231,7 +231,43 @@ pub(crate) enum ConnEffect {
@@ -932,7 +1019,17 @@ index 052bfa0fe09f802bf6626f7ec1580d849f94e314..33012c23085b9babd3431a205b9b0942
              let is_in_turn = {
                  let mut st = self.rpc.state.lock();
                  if let Some(closed_err) = st.closed_error_for_method("session/prompt") {
-@@ -1844,6 +1895,14 @@ impl AcpSessionPort for StdioAcpSession {
+@@ -1662,7 +1713,8 @@ impl AcpSessionPort for StdioAcpSession {
+                 let direct_hit = model_opt.is_some_and(|opt| {
+                     ProviderQuirks::config_option_has_select_choice(opt, raw_model)
+                 });
+-                if !direct_hit
++                if !st.quirks.requires_v2_only()
++                    && !direct_hit
+                     && let Some((base_model, effort)) =
+                         parse_legacy_codex_bracketed_model_id(raw_model)
+                     && model_opt.is_some_and(|opt| {
+@@ -1844,6 +1896,14 @@ impl AcpSessionPort for StdioAcpSession {
          let mut params = serde_json::Map::new();
          params.insert("sessionId".to_string(), json!(self.acp_session_id));
          params.insert("prompt".to_string(), json!(prompt_items));
@@ -947,7 +1044,7 @@ index 052bfa0fe09f802bf6626f7ec1580d849f94e314..33012c23085b9babd3431a205b9b0942
          if let Some(meta_val) = meta {
              params.insert("_meta".to_string(), meta_val.clone());
          }
-@@ -1946,6 +2005,10 @@ impl AcpSessionPort for StdioAcpSession {
+@@ -1946,6 +2006,10 @@ impl AcpSessionPort for StdioAcpSession {
          }
          let (is_v2_child, closed_err) = {
              let st = self.rpc.state.lock();
@@ -958,7 +1055,7 @@ index 052bfa0fe09f802bf6626f7ec1580d849f94e314..33012c23085b9babd3431a205b9b0942
              (
                  self.protocol_version == AcpProtocolVersion::V2
                      && st.v2_child_session_ids.contains(trimmed),
-@@ -2005,6 +2068,10 @@ impl AcpSessionPort for StdioAcpSession {
+@@ -2005,6 +2069,10 @@ impl AcpSessionPort for StdioAcpSession {
      }
  }
  
@@ -1625,12 +1722,12 @@ index e9a9822a38c89ff7f6c6d6326c79c29de32fe94c..47513ac55f9c46c30bface62751f9b2a
          let tc = json!({
 diff --git a/apps/cli-rs/crates/lody-agent/src/session/strict_v2_tests.rs b/apps/cli-rs/crates/lody-agent/src/session/strict_v2_tests.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..fcc4007e585ca8a2f4d8bcb2d667c960ed1afe3b
+index 0000000000000000000000000000000000000000..111dc7b9a9ebfc718a6982895bc353355424bebb
 --- /dev/null
 +++ b/apps/cli-rs/crates/lody-agent/src/session/strict_v2_tests.rs
-@@ -0,0 +1,278 @@
+@@ -0,0 +1,362 @@
 +use super::*;
-+use lody_ports::{AcpNativeActivity, McpServerMount, McpServerTransport};
++use lody_ports::{AcpNativeActivity, AcpSessionStartupConfig, McpServerMount, McpServerTransport};
 +use std::path::Path;
 +use std::sync::mpsc;
 +
@@ -1663,12 +1760,25 @@ index 0000000000000000000000000000000000000000..fcc4007e585ca8a2f4d8bcb2d667c960
 +  }
 +  fs.appendFileSync("events",JSON.stringify({method,version:params?.protocolVersion,
 +    mounts:params?.mcpServers?.length, key:params?.idempotencyKey, secret:line.includes("test-secret"),
-+    compat:params?.clientCapabilities!==undefined})+"\n");
++    compat:params?.clientCapabilities!==undefined, options:params?.configOptions, value:params?.value})+"\n");
 +  if(method==="initialize"){
 +    if(mode==="reject") return send({id,error:{code:-32022,message:"No v2"}});
 +    if(mode==="v1") return send({id,result:{protocolVersion:1}});
 +    return send({id,result:{protocolVersion:2,info:{name:"test",version:"1"},capabilities:{
-+      session:{mcp:{http:{},stdio:{},acp:{}}}}}});
++      session:{...(mode==="model"?{options:{}}:{}),mcp:{http:{},stdio:{},acp:{}}}}}});
++  }
++  if(mode==="model" && (method==="session/resume" || method==="session/new")){
++    if(method==="session/resume"){update({sessionUpdate:"replay_complete"});state("idle");}
++    const target=params.configOptions?.find(o=>o.configId==="model")?.value;
++    const allowed=["probe/base","probe/id[x]"];
++    return send({id,result:{sessionId:"native",configOptions:[{
++      configId:"model",type:"select",category:"model",currentValue:allowed.includes(target)?target:allowed[0],
++      options:allowed.map(value=>({value,name:value}))
++    }]}});
++  }
++  if(mode==="model"&&method==="session/set_config_option"){
++    if(params.value!=="probe/base")return send({id,error:{code:-32602,message:"unknown model"}});
++    return send({id,result:{configOptions:[]}});
 +  }
 +  if(method==="session/resume"){
 +    if(mode==="permission"){
@@ -1748,6 +1858,77 @@ index 0000000000000000000000000000000000000000..fcc4007e585ca8a2f4d8bcb2d667c960
 +        .lines()
 +        .map(|line| serde_json::from_str(line).unwrap())
 +        .collect()
++}
++
++#[test]
++fn strict_model_ids_are_literal_on_new_resume_and_live_switch() {
++    for resume in [false, true] {
++        let dir = tempfile::tempdir().unwrap();
++        let mut spec = fixture(dir.path(), "model", resume);
++        let mut config = AcpSessionStartupConfig {
++            model_id: Some("probe/id[x]".into()),
++            ..Default::default()
++        };
++        if resume {
++            config.model_id = Some("probe/legacy[high]".into());
++            config
++                .config_option_values
++                .insert("model".into(), json!(" probe/id[x] "));
++        }
++        spec.session_config = Some(config);
++        let (tx, _rx) = mpsc::channel();
++        let session =
++            StdioAcpSession::spawn(&spec, Arc::new(Sink(tx)), Duration::from_secs(4)).unwrap();
++        let method = if resume {
++            "session/resume"
++        } else {
++            "session/new"
++        };
++        let wire = events(dir.path());
++        let request = wire.iter().find(|e| e["method"] == method).unwrap();
++        assert_eq!(
++            request["options"],
++            json!([{"configId":"model","type":"id","value":"probe/id[x]"}])
++        );
++        assert!(
++            session
++                .set_config_option("model", &json!("probe/base[unknown]"))
++                .is_err()
++        );
++        let attempts = events(dir.path())
++            .into_iter()
++            .filter(|e| e["method"] == "session/set_config_option")
++            .map(|e| e["value"].clone())
++            .collect::<Vec<_>>();
++        assert_eq!(attempts, [json!("probe/base[unknown]")]);
++    }
++}
++
++#[test]
++fn an_empty_override_cannot_disable_confirmation_of_a_requested_model() {
++    for mode in ["model", "no-options"] {
++        let dir = tempfile::tempdir().unwrap();
++        let mut spec = fixture(dir.path(), mode, false);
++        let mut config = AcpSessionStartupConfig {
++            model_id: Some("probe/missing".into()),
++            ..Default::default()
++        };
++        config
++            .config_option_values
++            .insert("model".into(), json!(""));
++        spec.session_config = Some(config);
++        let (tx, _rx) = mpsc::channel();
++        let result = StdioAcpSession::spawn(&spec, Arc::new(Sink(tx)), Duration::from_secs(4));
++        assert!(result.is_err(), "opened an unconfirmed model for {mode}");
++        let wire = events(dir.path());
++        let setup = wire.iter().find(|e| e["method"] == "session/new");
++        if mode == "model" {
++            assert_eq!(setup.unwrap()["options"][0]["value"], "probe/missing");
++        } else {
++            assert!(setup.is_none());
++        }
++        assert!(!wire.iter().any(|e| e["method"] == "session/prompt"));
++    }
 +}
 +
 +#[test]

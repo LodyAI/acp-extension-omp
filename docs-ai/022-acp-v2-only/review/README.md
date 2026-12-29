@@ -55,6 +55,8 @@
 
 - Rust 历史读取按父子关系核对各自的完成标记，根会话只导入自己的历史。与 V2 SDK 的 stdio 联测覆盖带子任务和纯文本的会话，原生快照为合成输入。
 
+- 严格 V2 模型 ID 按目录原样传输。Rust 以实际下发值为准，在 new、resume 时核对模型。空白覆盖项不会绕过确认，运行中切换也不会把方括号拆成其他配置。
+
 ## 下载、校验和撤回
 
 在 GitHub 打开补丁并下载原始文件。以下命令在本目录执行，`OMP_REPO`、`LODY_REPO` 指向各自基线的独立干净检出。先核对摘要和目标仓库，再选择是否应用。
@@ -63,7 +65,7 @@
 set -eu
 D="$PWD"
 echo '401246bb67c882e8d4ea09a68307ba34b439755e731382b6d61ffccdf5ffe504  02-oh-my-pi.patch' | shasum -a 256 -c -
-echo 'ad8a5defa98e6b354b402adcb83bd79bf9adaa5cabab5907e641c28660f28251  03-lody.patch' | shasum -a 256 -c -
+echo 'b124aa5eefc2b36d03565725efd98c1b206fbd9834898c2449de1e3d4de177a1  03-lody.patch' | shasum -a 256 -c -
 test "$(git -C "$OMP_REPO" rev-parse HEAD)" = b5d5c0788df0edc83b960a1765eae2158de9b53e
 test "$(git -C "$LODY_REPO" rev-parse HEAD)" = d529a1007de0fb8316498d461b497c9d8c296c66
 git -C "$OMP_REPO" apply --check "$D/02-oh-my-pi.patch"
