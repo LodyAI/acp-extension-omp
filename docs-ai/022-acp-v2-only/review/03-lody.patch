@@ -493,10 +493,10 @@ index f072294e0619ee12b75774e0ebd891d6acf0fb21..797bbb7dcebab5f51260993e51ccd937
  
      #[test]
 diff --git a/apps/cli-rs/crates/lody-agent/src/history_replay.rs b/apps/cli-rs/crates/lody-agent/src/history_replay.rs
-index e51c5ce86b9b48b4dab4e0860d122bb82cd39de5..936636c89622a15ed59a3f15eac8e9aa9087b967 100644
+index e51c5ce86b9b48b4dab4e0860d122bb82cd39de5..27293655b9e435791fbb05a196e410bc221f5766 100644
 --- a/apps/cli-rs/crates/lody-agent/src/history_replay.rs
 +++ b/apps/cli-rs/crates/lody-agent/src/history_replay.rs
-@@ -4,11 +4,11 @@
+@@ -4,18 +4,18 @@
  //! what an adapter replays, and both engines must derive the same turns from one conversation.
  
  use crate::extensions::{lody_extension_methods, lody_meta_keys, read_lody_extension_meta};
@@ -509,6 +509,14 @@ index e51c5ce86b9b48b4dab4e0860d122bb82cd39de5..936636c89622a15ed59a3f15eac8e9aa
  use lody_ports::{
      AcpEventSink, AcpFailure, AcpInboundEvent, AcpProtocolVersion, AcpSpawnSpec,
      AgentHistoryListQuery, AgentHistoryReplay, AgentHistorySession,
+ };
+ use parking_lot::Mutex;
+ use serde_json::{Value, json};
+-use std::collections::HashSet;
++use std::collections::{HashMap, HashSet};
+ use std::sync::{Arc, mpsc};
+ use std::time::Duration;
+ 
 @@ -102,9 +102,10 @@ impl HistoryConnection {
                  "fs": { "readTextFile": false, "writeTextFile": false },
              },
@@ -532,7 +540,56 @@ index e51c5ce86b9b48b4dab4e0860d122bb82cd39de5..936636c89622a15ed59a3f15eac8e9aa
          } else {
              self.protocol_version = AcpProtocolVersion::V1;
              "agentCapabilities"
-@@ -205,7 +210,9 @@ pub(crate) fn read_session(
+@@ -198,6 +203,48 @@ pub(crate) fn list_sessions(
+     Ok(sessions)
+ }
+ 
++/// Each announced child owns a marker, independent of its parent's replay cut.
++/// Accept only descendants announced in order on this connection. A later
++/// subagent_update can patch the same association, never reparent it.
++fn strict_replay_end(updates: &[Value], root: &str) -> Option<usize> {
++    let mut children: HashMap<&str, (&str, bool)> = HashMap::new();
++    let mut progress = ReplayProgress::default();
++    let mut end = None;
++    for (index, params) in updates.iter().enumerate() {
++        let id = params.get("sessionId")?.as_str()?;
++        let update = params.get("update")?;
++        let kind = update.get("sessionUpdate")?.as_str()?;
++        if id == root {
++            if kind == "replay_complete" {
++                end = Some(index + 1);
++            }
++            progress.observe(update);
++        } else {
++            let (_, marked) = children.get_mut(id)?;
++            match kind {
++                "replay_complete" if !*marked => *marked = true,
++                "replay_complete" => return None,
++                "state_update" if !*marked => return None,
++                _ => {}
++            }
++        }
++        if kind == "subagent_update" {
++            let child = update.get("sessionId")?.as_str()?;
++            if child.is_empty() || child == root {
++                return None;
++            }
++            let (parent, _) = children.entry(child).or_insert((id, false));
++            if *parent != id {
++                return None;
++            }
++        }
++    }
++    if !progress.verified() || children.values().any(|(_, marked)| !*marked) {
++        return None;
++    }
++    end
++}
++
+ pub(crate) fn read_session(
+     spec: &AcpSpawnSpec,
+     session_id: &str,
+@@ -205,7 +252,9 @@ pub(crate) fn read_session(
      let connection = HistoryConnection::open(spec)?;
      let is_v2 = connection.protocol_version == AcpProtocolVersion::V2;
      let mut open = json!({ "sessionId": session_id, "cwd": spec.cwd, "mcpServers": [] });
@@ -543,7 +600,7 @@ index e51c5ce86b9b48b4dab4e0860d122bb82cd39de5..936636c89622a15ed59a3f15eac8e9aa
          connection.call(
              lody_extension_methods::SESSION_HISTORY_READ,
              json!({ "sessionId": session_id }),
-@@ -217,8 +224,26 @@ pub(crate) fn read_session(
+@@ -217,8 +266,17 @@ pub(crate) fn read_session(
          }
          open["replayFrom"] = json!({ "type": "start" });
          let response = connection.call("session/resume", open)?;
@@ -551,17 +608,8 @@ index e51c5ce86b9b48b4dab4e0860d122bb82cd39de5..936636c89622a15ed59a3f15eac8e9aa
 -        if connection
 +        if strict {
 +            let updates = connection.updates.lock();
-+            let mut progress = ReplayProgress::default();
-+            for (index, params) in updates.iter().enumerate() {
-+                if params["sessionId"].as_str() != Some(session_id) {
-+                    return Err(connection.unsupported("unbound replay session"));
-+                }
-+                if !progress.marked && params["update"]["sessionUpdate"] == "replay_complete" {
-+                    replay_count = Some(index + 1);
-+                }
-+                progress.observe(&params["update"]);
-+            }
-+            if !progress.verified()
++            replay_count = strict_replay_end(&updates, session_id);
++            if replay_count.is_none()
 +                || response
 +                    .get("sessionId")
 +                    .is_some_and(|v| v.as_str() != Some(session_id))
@@ -572,7 +620,7 @@ index e51c5ce86b9b48b4dab4e0860d122bb82cd39de5..936636c89622a15ed59a3f15eac8e9aa
              .replay_complete
              .recv_timeout(REPLAY_COMPLETE_GRACE)
              .is_err()
-@@ -244,7 +269,10 @@ pub(crate) fn read_session(
+@@ -244,7 +302,13 @@ pub(crate) fn read_session(
      } else {
          return Err(connection.unsupported("loadSession"));
      };
@@ -580,6 +628,9 @@ index e51c5ce86b9b48b4dab4e0860d122bb82cd39de5..936636c89622a15ed59a3f15eac8e9aa
 +    let mut updates = std::mem::take(&mut *connection.updates.lock());
 +    if let Some(len) = replay_count {
 +        updates.truncate(len);
++        // A catalog read imports only the requested conversation, not child
++        // messages or any live updates after its own replay marker.
++        updates.retain(|params| params["sessionId"].as_str() == Some(session_id));
 +    }
      Ok(AgentHistoryReplay {
          protocol_version: connection.protocol_version,
@@ -1856,6 +1907,81 @@ index 0000000000000000000000000000000000000000..fcc4007e585ca8a2f4d8bcb2d667c960
 +        assert_ne!(calls[0]["key"], calls[1]["key"]);
 +    }
 +}
+diff --git a/apps/cli-rs/crates/lody-agent/tests/history_replay.rs b/apps/cli-rs/crates/lody-agent/tests/history_replay.rs
+index b77dd0de6ea8b638a80c32fba41a83790b8f9bcf..df897564217b4f3f362d17132b5343a4293e9c22 100644
+--- a/apps/cli-rs/crates/lody-agent/tests/history_replay.rs
++++ b/apps/cli-rs/crates/lody-agent/tests/history_replay.rs
+@@ -80,6 +80,70 @@ fn replays_every_stored_update_over_both_protocol_versions() {
+     }
+ }
+ 
++fn read_strict_history(updates: &[Value]) -> Result<Vec<Value>, lody_ports::PortError> {
++    let dir = tempfile::tempdir().unwrap();
++    let fixture = json!({
++        "protocol":2,
++        "initialize":{"protocolVersion":2,"info":{"name":"reference","version":"1"},"capabilities":{"session":{}}},
++        "updates": updates,
++        "readResult": {"sessionId":"root"}
++    });
++    StdioAcpLauncher::default()
++        .read_history_session(&spec(dir.path(), "builtin:omp", &fixture), "root")
++        .map(|replay| replay.updates)
++}
++
++#[test]
++fn history_accepts_own_child_markers_in_either_order_without_importing_child_content() {
++    let announce = json!({"sessionId":"root","update":{"sessionUpdate":"subagent_update","sessionId":"child"}});
++    let user = json!({"sessionId":"root","update":{"sessionUpdate":"user_message","messageId":"one","content":[{"type":"text","text":"root"}]}});
++    let child = json!({"sessionId":"child","update":{"sessionUpdate":"agent_message","messageId":"one","content":[{"type":"text","text":"private"}]}});
++    let marker = |id: &str| json!({"sessionId":id,"update":{"sessionUpdate":"replay_complete"}});
++    for (one, two) in [("root", "child"), ("child", "root")] {
++        let updates = json!([user,announce,child,marker(one),marker(two),announce,
++            {"sessionId":"child","update":{"sessionUpdate":"state_update","state":"unknown"}},
++            {"sessionId":"root","update":{"sessionUpdate":"state_update","state":"idle"}}]);
++        let replay = read_strict_history(updates.as_array().unwrap()).unwrap();
++        assert_eq!(
++            Value::Array(replay),
++            json!([user, announce, marker("root")])
++        );
++    }
++}
++
++#[test]
++fn history_rejects_unknown_reparented_and_incomplete_child_streams() {
++    let announce = |id: &str, child: &str| json!({"sessionId":id,"update":{"sessionUpdate":"subagent_update","sessionId":child}});
++    let marker = |id: &str| json!({"sessionId":id,"update":{"sessionUpdate":"replay_complete"}});
++    let sync = json!({"sessionId":"root","update":{"sessionUpdate":"state_update","state":"idle"}});
++    for invalid in [
++        json!([marker("child"), announce("root", "child")]),
++        json!([announce("root", "child")]),
++        json!([announce("root", "child"), marker("child"), marker("child")]),
++        json!([
++            announce("root", "child"),
++            announce("child", "root"),
++            marker("child")
++        ]),
++        json!([
++            announce("root", "child"),
++            announce("root", "peer"),
++            announce("peer", "child"),
++            marker("peer"),
++            marker("child")
++        ]),
++        json!([
++            announce("root", "child"),
++            marker("child"),
++            marker("foreign")
++        ]),
++    ] {
++        let mut frames = invalid.as_array().unwrap().clone();
++        frames.extend([marker("root"), sync.clone()]);
++        assert!(read_strict_history(&frames).is_err(), "{invalid}");
++    }
++}
++
+ #[test]
+ fn listing_follows_pages_and_keeps_required_conversations_past_the_limit() {
+     let launcher = StdioAcpLauncher::default();
 diff --git a/apps/cli-rs/crates/ports/src/backend.rs b/apps/cli-rs/crates/ports/src/backend.rs
 index 3322807eff47d684e33becf844c592fb70410ddc..32fc30df83ac01ae7d502db566ae194b7ae113bf 100644
 --- a/apps/cli-rs/crates/ports/src/backend.rs

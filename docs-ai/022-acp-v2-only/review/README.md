@@ -49,6 +49,12 @@
 - 两版官方 OMP 的阻断结果和本地组合实验见[第一步记录](../002-contract-evidence.md)与[复验命令](../../../TESTING.md#022-的隔离验证)。TS、Rust 联测各经历两次激活、四个不同回执、一次流式停止、一次回放及两次关闭。使用合成回环模型。
 - 完整 Rust 工作区依赖受限。公开模块中注册表数量断言在原始基线与补丁树上均失败，实际 6、预期 7。未验证真实云端日账、发布矩阵或公开制品。现有发行入口继续使用 V1。
 
+## 堆栈复查
+
+以下记录对应本层及后续堆栈的完整补丁。应用时只取所选层最新文件，原 [#26 快照](https://github.com/LodyAI/acp-extension-omp/tree/6ab47d8e349b7685f87b62b78ab811aaf8e174b7/docs-ai/022-acp-v2-only/review) 仅供对照。
+
+- Rust 历史读取按父子关系核对各自的完成标记，根会话只导入自己的历史。与 V2 SDK 的 stdio 联测覆盖带子任务和纯文本的会话，原生快照为合成输入。
+
 ## 下载、校验和撤回
 
 在 GitHub 打开补丁并下载原始文件。以下命令在本目录执行，`OMP_REPO`、`LODY_REPO` 指向各自基线的独立干净检出。先核对摘要和目标仓库，再选择是否应用。
@@ -57,7 +63,7 @@
 set -eu
 D="$PWD"
 echo '401246bb67c882e8d4ea09a68307ba34b439755e731382b6d61ffccdf5ffe504  02-oh-my-pi.patch' | shasum -a 256 -c -
-echo 'a4c05c2421389a5261dc2a7ee0042f19b078ddc24c8e54874af1f9cdc75ba049  03-lody.patch' | shasum -a 256 -c -
+echo 'ad8a5defa98e6b354b402adcb83bd79bf9adaa5cabab5907e641c28660f28251  03-lody.patch' | shasum -a 256 -c -
 test "$(git -C "$OMP_REPO" rev-parse HEAD)" = b5d5c0788df0edc83b960a1765eae2158de9b53e
 test "$(git -C "$LODY_REPO" rev-parse HEAD)" = d529a1007de0fb8316498d461b497c9d8c296c66
 git -C "$OMP_REPO" apply --check "$D/02-oh-my-pi.patch"
