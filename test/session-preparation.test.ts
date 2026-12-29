@@ -35,7 +35,7 @@ function preparationPeer(): Peer {
   const updates: acp.SessionNotification[] = [];
   const usages: SessionUsageUpdate[] = [];
   const failures: Error[] = [];
-  const state = { sessionFile: "/tmp/previous-preparation.jsonl", sessionId: "native-preparation" };
+  const state = { sessionFile: join(tmpdir(), "previous-preparation.jsonl"), sessionId: "native-preparation" };
   const emit = (frame: Frame) => output.enqueue(new TextEncoder().encode(`${JSON.stringify(frame)}\n`));
   const reply = (command: Frame, data: unknown = {}) => emit({
     type: "response", id: command.id, command: command.type, success: true, data,

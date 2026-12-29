@@ -2,9 +2,9 @@
 
 | | |
 | --- | --- |
-| **状态** | 计划中 |
+| **状态** | 已核对（仅限[第一步的原版适配器范围](002-stock-boundary.md)） |
 | **锚点日期** | 2026-12-26 |
-| **规格核对** | 未核对 |
+| **规格核对** | 2026-12-29 独立核对者 `stock_spec_review` 允许实现第一步的输入校验、计量修复和隔离验证。其余待核对。 |
 | **相关** | [现有合同](../../README.md) · [仓库边界](../../MIGRATION.md) · [LodyAI/Lody#930](https://github.com/LodyAI/Lody/issues/930) · [备选提案 #24](https://github.com/LodyAI/acp-extension-omp/pull/24) |
 
 ## 背景
@@ -116,4 +116,4 @@ MCP 策略在 Lody。即使 RPC 有 `set_host_tools`，也不证明端到端授�
 
 ## 修订记录
 
-暂无。
+- 更新于 2026-12-29：限定为只改适配器的第一步，保留切换门禁 — 见 [002-stock-boundary.md](002-stock-boundary.md)

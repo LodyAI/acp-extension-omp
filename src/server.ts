@@ -6,7 +6,7 @@ import { AgentSideConnection, RequestError, type Agent, type Stream } from "@age
 import { LODY_EXTENSION_METHODS, type LodyExtensionCapabilities } from "acp-extension-core";
 import packageJson from "../package.json" with { type: "json" };
 
-import { OmpRpcConnection } from "./connection.js";
+import { isAbsolutePath, OmpRpcConnection } from "./connection.js";
 
 const SHUTDOWN_GRACE_MS = 1_000;
 const SHUTDOWN_POLL_MS = 25;
@@ -232,8 +232,14 @@ export function serve(stream: Stream, options: ServeOptions) {
   });
 
   const connection = new AgentSideConnection((client): Agent => {
-    const get = async (directory?: string) => {
+    const get = async (directory?: string, sessionFile?: string) => {
       if (closing) throw new Error("ACP connection closed");
+      if (directory !== undefined && !isAbsolutePath(directory)) {
+        throw RequestError.invalidParams(undefined, "Expected an absolute working directory");
+      }
+      if (sessionFile !== undefined && !isAbsolutePath(sessionFile)) {
+        throw RequestError.invalidParams(undefined, "Expected an absolute OMP session file");
+      }
       if (runtime) {
         if (directory && directory !== cwd) {
           throw RequestError.invalidRequest(undefined, "Use another ACP connection for a different working directory");
@@ -289,13 +295,13 @@ export function serve(stream: Stream, options: ServeOptions) {
         return (await get(request.cwd)).newSession(request);
       },
       resumeSession: async (request) => {
-        return (await get(request.cwd)).resumeSession(request);
+        return (await get(request.cwd, request.sessionId)).resumeSession(request);
       },
       loadSession: async (request) => {
-        return (await get(request.cwd)).loadSession(request);
+        return (await get(request.cwd, request.sessionId)).loadSession(request);
       },
       unstable_forkSession: async (request) => {
-        return (await get(request.cwd)).forkSession(request);
+        return (await get(request.cwd, request.sessionId)).forkSession(request);
       },
       setSessionConfigOption: async (request) => (await get()).setSessionConfigOption(request),
       prompt: async (request) => (await get()).prompt(request),

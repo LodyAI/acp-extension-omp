@@ -1,10 +1,10 @@
 import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type * as acp from "@agentclientprotocol/sdk";
 import type { SessionUsageUpdate } from "acp-extension-core";
-import { OmpRpcConnection } from "../src/connection.js";
+import { isAbsolutePath, OmpRpcConnection } from "../src/connection.js";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -59,7 +59,7 @@ function peer(): Peer {
     },
   });
   const state: Peer["state"] = {
-    sessionFile: "/tmp/omp-session.jsonl",
+    sessionFile: join(tmpdir(), "omp-session.jsonl"),
     sessionId: "native-omp-session",
     thinkingLevel: "high",
     model: { provider: "fixture", id: "model", name: "Fixture" },
@@ -362,7 +362,7 @@ describe("OMP RPC connection", () => {
         { type: "image", data: "AAEC", mimeType: "image/png" },
         unsupported,
       ],
-    })).rejects.toThrow();
+    })).rejects.toMatchObject({ code: -32602 });
     expect(p.received.filter((value) => value.type === "prompt")).toEqual([]);
     expect(p.updates).toEqual([]);
     await expect(p.connection.prompt({
@@ -2035,7 +2035,7 @@ describe("OMP RPC connection", () => {
         ]);
       });
       await p.connection.prompt({ sessionId: first.sessionId, prompt: [{ type: "text", text: "first" }] });
-      p.state.sessionFile = "/tmp/replacement-generation.jsonl";
+      p.state.sessionFile = join(tmpdir(), "replacement-generation.jsonl");
       p.state.sessionId = "replacement-native-id";
       const current = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
       if (origin === "idle") {
@@ -2134,7 +2134,7 @@ describe("OMP RPC connection", () => {
     await started.promise;
     await p.connection.cancel({ sessionId: first.sessionId });
     await expect(pending).resolves.toEqual({ stopReason: "cancelled" });
-    p.state.sessionFile = "/tmp/after-cancel.jsonl";
+    p.state.sessionFile = join(tmpdir(), "after-cancel.jsonl");
     const current = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
     p.setPrompt((command) => {
       p.emitBatch([
@@ -2514,7 +2514,7 @@ describe("OMP RPC connection", () => {
     const p = peer();
     peers.push(p);
     const previous = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    p.state.sessionFile = "/tmp/other.jsonl";
+    p.state.sessionFile = join(tmpdir(), "other.jsonl");
     const directory = await mkdtemp(join(tmpdir(), "omp-session-test-"));
     directories.push(directory);
     const expected = join(directory, "expected.jsonl");
@@ -2524,6 +2524,30 @@ describe("OMP RPC connection", () => {
     ).rejects.toThrow("different session");
     await expect(p.connection.prompt({ sessionId: previous.sessionId, prompt: [{ type: "text", text: "old identity" }] }))
       .rejects.toThrow("identity");
+  });
+
+  it("requires a drive or complete UNC root for Windows identities", () => {
+    for (const value of [
+      "/tmp/x", "\\folder\\x", "C:relative", "\\\\server", "\\\\?\\UNC\\server", "\\\\?\\C:relative", "\\\\.\\pipe\\name",
+    ]) {
+      expect(isAbsolutePath(value, win32)).toBe(false);
+    }
+    for (const value of [
+      "C:/folder/x", "C:\\x", "\\\\server\\share\\x", "\\\\?\\C:\\folder\\x", "\\\\?\\UNC\\host\\share\\x",
+    ]) {
+      expect(isAbsolutePath(value, win32)).toBe(true);
+    }
+  });
+
+  it("does not export a relative native identity or adopt it for later prompts", async () => {
+    const p = peer();
+    peers.push(p);
+    p.state.sessionFile = "native-relative.jsonl";
+    await expect(p.connection.newSession({ cwd: "/work", mcpServers: [] })).rejects.toThrow();
+    await expect(p.connection.prompt({
+      sessionId: p.state.sessionFile, prompt: [{ type: "text", text: "unverified" }],
+    })).rejects.toThrow("identity");
+    expect(p.received.some((command) => command.type === "prompt")).toBe(false);
   });
 
   it("rejects a missing native session instead of creating an empty replacement", async () => {
@@ -3825,7 +3849,7 @@ describe("018 startup session model", () => {
         } else {
           const selected = p.models[1]!;
           if (failure !== "model") p.state.model = selected;
-          if (failure === "identity") p.state.sessionFile = "/tmp/different-startup-session.jsonl";
+          if (failure === "identity") p.state.sessionFile = join(tmpdir(), "different-startup-session.jsonl");
           p.reply(command, failure === "response" ? p.models[0] : selected);
         }
       });

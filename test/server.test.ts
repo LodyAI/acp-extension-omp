@@ -91,7 +91,7 @@ async function fakeOmp(
   if (mode === "missing") return directory;
   const executable = join(directory, "omp");
   const sessionFile = mode === "mcp-session" || mode === "model-config" || mode === "title-control" ? join(directory, "native-session.jsonl")
-    : mode === "fork-session" ? join(directory, "source-session.jsonl") : "/tmp/fake-omp-session.jsonl";
+    : mode === "fork-session" ? join(directory, "source-session.jsonl") : join(tmpdir(), "fake-omp-session.jsonl");
   const forkFile = join(directory, "native fork 精确.jsonl");
   if (mode === "mcp-session" || mode === "model-config" || mode === "title-control" || (mode === "fork-session" && forkCase !== "source-missing")) {
     await writeFile(sessionFile, forkCase === "source-empty" ? "" : '{"type":"session","id":"synthetic-source"}\n');
@@ -339,7 +339,7 @@ function answerRpc(stdin: PassThrough, stdout: PassThrough): void {
       const command = JSON.parse(buffered.slice(0, separator)) as { id: string; type: string };
       buffered = buffered.slice(separator + 1);
       const data = command.type === "get_state"
-        ? { sessionFile: "/tmp/fake-omp-session.jsonl", model: { provider: "fixture", id: "model", name: "Fixture" } }
+        ? { sessionFile: join(tmpdir(), "fake-omp-session.jsonl"), model: { provider: "fixture", id: "model", name: "Fixture" } }
         : command.type === "get_available_models" ? { models: [modelCatalog[0]] } : {};
       stdout.write(`${JSON.stringify({ type: "response", id: command.id, success: true, data })}\n`);
     }
@@ -391,13 +391,13 @@ function harness(
         const line = buffered.slice(0, separator);
         buffered = buffered.slice(separator + 1);
         if (!line) continue;
-        const message = JSON.parse(line) as { id?: number; method?: string; result?: unknown; params?: unknown; error?: { message?: string } };
+        const message = JSON.parse(line) as { id?: number; method?: string; result?: unknown; params?: unknown; error?: { message?: string; code?: number } };
         await onOutput(message, controller);
         if (message.id === undefined) continue;
         const request = pending.get(message.id);
         if (!request) continue;
         pending.delete(message.id);
-        if (message.error) request.reject(new Error(message.error.message ?? "ACP request failed"));
+        if (message.error) request.reject(Object.assign(new Error(message.error.message ?? "ACP request failed"), { code: message.error.code }));
         else request.resolve(message.result);
       }
     },
@@ -743,7 +743,7 @@ describe("015 model config ACP consumer", () => {
     { configId: "other", value: "fixture/model" },
     { configId: "model", value: "not-listed/model" },
     { configId: "model", value: true, type: "boolean" },
-    { sessionId: "/tmp/unprepared-model-session.jsonl", configId: "model", value: "fixture/model" },
+    { sessionId: join(tmpdir(), "unprepared-model-session.jsonl"), configId: "model", value: "fixture/model" },
   ])("rejects an unlisted config choice before native mutation: $configId/$value", async (choice) => {
     const directory = await fakeOmp("model-config");
     const previousPath = process.env.PATH;
@@ -920,6 +920,53 @@ describe("015 model config ACP consumer", () => {
 });
 
 describe("OMP ACP server lifecycle", () => {
+  it("rejects relative paths before launching OMP for any session entry", async () => {
+    const spawnProcess = vi.fn(() => { throw new Error("unexpected launch"); });
+    const client = harness(spawnProcess);
+    try {
+      for (const method of ["session/new", "session/load", "session/resume", "session/fork"]) {
+        for (const cwd of [".", "sibling", "../other", "", tmpdir() + "\0suffix"]) {
+          await expect(client.request(method, { cwd, sessionId: join(tmpdir(), "active.jsonl"), mcpServers: [] }))
+            .rejects.toMatchObject({ code: -32602 });
+        }
+        if (method !== "session/new") {
+          await expect(client.request(method, { cwd: tmpdir(), sessionId: "relative.jsonl", mcpServers: [] }))
+            .rejects.toMatchObject({ code: -32602 });
+        }
+      }
+      expect(spawnProcess).not.toHaveBeenCalled();
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("keeps the active session usable after invalid ACP paths or unsupported input", async () => {
+    const directory = await fakeOmp("mcp-session");
+    const previousPath = process.env.PATH;
+    process.env.PATH = [directory, dirname(process.execPath)].join(delimiter);
+    const client = harness(syntheticSpawn(directory));
+    try {
+      const { sessionId } = await client.request<acp.NewSessionResponse>("session/new", { cwd: directory, mcpServers: [] });
+      const log = join(directory, "rpc-commands.jsonl");
+      const before = await readFile(log, "utf8");
+      await expect(client.request("session/new", { cwd: ".", mcpServers: [] })).rejects.toMatchObject({ code: -32602 });
+      await expect(client.request("session/resume", { cwd: directory, sessionId: "./other", mcpServers: [] }))
+        .rejects.toMatchObject({ code: -32602 });
+      await expect(client.request("session/prompt", {
+        sessionId, prompt: [
+          { type: "text", text: "do not submit" },
+          { type: "audio", data: "AQID", mimeType: "audio/wav" },
+        ],
+      })).rejects.toMatchObject({ code: -32602 });
+      expect(await readFile(log, "utf8")).toBe(before);
+      await expect(client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "still usable" }] }))
+        .resolves.toEqual({ stopReason: "end_turn" });
+    } finally {
+      restorePath(previousPath);
+      await client.close();
+    }
+  });
+
   it("launches OMP with only the supported RPC arguments", async () => {
     const directory = await fakeOmp("serve");
     const previousPath = process.env.PATH;
@@ -950,7 +997,7 @@ describe("OMP ACP server lifecycle", () => {
         "session/new",
         RPC_TIMEOUT_MS
       );
-      expect(session.sessionId).toBe("/tmp/fake-omp-session.jsonl");
+      expect(session.sessionId).toBe(join(tmpdir(), "fake-omp-session.jsonl"));
     } finally {
       restorePath(previousPath);
       await client.close();
