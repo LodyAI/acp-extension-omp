@@ -1939,6 +1939,161 @@ describe("OMP RPC connection", () => {
     await expect(prompt).resolves.toEqual({ stopReason: "end_turn" });
   });
 
+  it.each(["messageId", "responseId"] as const)("keeps missing usage out of the %s ledger until a measured zero arrives", async (key) => {
+    const p = peer();
+    peers.push(p);
+    const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+    const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+    const end = (usage: object) => ({
+      type: "message_end", ...(key === "messageId" ? { messageId: "zero" } : {}),
+      message: { role: "assistant", responseId: "alias", provider: "fixture", model: "meter", usage },
+    });
+    p.setPrompt((command) => p.emitBatch([
+      { type: "response", id: command.id, command: "prompt", success: true },
+      end({ ...zero, tokensMissing: true, cost: { total: 0 } }),
+      end({ ...zero, tokensMissing: true, input: 99, cost: { total: 1 } }),
+      end({ ...zero, tokensMissing: false, cost: {} }),
+      end({ ...zero }),
+      { type: "prompt_result", id: command.id, status: "completed", sessionSettled: true },
+    ]));
+    await p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "meter" }] });
+    expect(p.usages).toHaveLength(1);
+    const row = p.usages[0]!.modelUsage!["fixture/meter"]!;
+    expect(row).toMatchObject({ inputTokens: 0, outputTokens: 0 });
+    expect(row).not.toHaveProperty("costUSD");
+    expect(p.usages[0]!.delta?.usage).not.toHaveProperty("costUSD");
+  });
+
+  it("counts reasoning once when native totals already include it, keeping cache and legacy buckets intact", async () => {
+    const p = peer();
+    peers.push(p);
+    const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+    const end = (messageId: string, fields: object) => ({
+      type: "message_end", messageId,
+      message: { role: "assistant", provider: "fixture", model: messageId, usage: {
+        input: 4, output: 10, reasoningTokens: 8, cacheRead: 2, cacheWrite: 1, ...fields,
+      } },
+    });
+    p.setPrompt((command) => p.emitBatch([
+      { type: "response", id: command.id, command: "prompt", success: true },
+      end("included", { totalTokens: 17 }),
+      end("included", { totalTokens: 17 }),
+      end("separate", { totalTokens: 25 }),
+      end("legacy", {}),
+      end("impossible", { totalTokens: 17, reasoningTokens: 11 }),
+      { type: "prompt_result", id: command.id, status: "completed", sessionSettled: true },
+    ]));
+    await p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "usage" }] });
+    expect(p.usages).toHaveLength(3);
+    for (const row of [p.usages[0].usage, p.usages[0].delta?.usage, p.usages[2].modelUsage?.["fixture/included"]]) {
+      expect(row).toMatchObject({
+        inputTokens: 4, outputTokens: 2, reasoningOutputTokens: 8, cacheReadInputTokens: 2, cacheCreationInputTokens: 1,
+      });
+    }
+    for (const model of ["separate", "legacy"]) {
+      expect(p.usages[2].modelUsage?.["fixture/" + model]).toMatchObject({ outputTokens: 10, reasoningOutputTokens: 8 });
+    }
+  });
+
+  it.each([true, false])("does not add late reasoning detail across aliases (initial total present: %s)", async (initialTotal) => {
+    const p = peer();
+    peers.push(p);
+    const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+    const end = (output: number, fields: object, legacy = false) => ({
+      type: "message_end", ...(legacy ? {} : { messageId: "one" }),
+      message: { role: "assistant", provider: "fixture", model: "meter", responseId: "alias", usage: {
+        input: 0, output, totalTokens: output, cacheRead: 0, cacheWrite: 0, ...fields,
+      } },
+    });
+    p.setPrompt((command) => p.emitBatch([
+      { type: "response", id: command.id, command: "prompt", success: true },
+      end(5, initialTotal ? {} : { totalTokens: undefined }),
+      end(5, { reasoningTokens: 3 }),
+      end(5, { reasoningTokens: 3, totalTokens: undefined, cost: { total: 0.25 } }, true),
+      end(10, { reasoningTokens: 3 }),
+      end(10, {}, true),
+      end(10, { reasoningTokens: 8 }),
+      { type: "prompt_result", id: command.id, status: "completed", sessionSettled: true },
+    ]));
+    await p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "corrections" }] });
+    const combined = (row: SessionUsageUpdate["usage"]) => row.outputTokens + (row.reasoningOutputTokens ?? 0);
+    expect(p.usages.map((update) => combined(update.modelUsage!["fixture/meter"]))).toEqual([5, 5, 10]);
+    expect(p.usages.map((update) => combined(update.delta!.usage))).toEqual([5, 0, 5]);
+    expect(p.usages[0].usage).not.toHaveProperty("costUSD");
+    expect(p.usages[1].usage.costUSD).toBe(0.25);
+  });
+
+  it.each([
+    { name: "late cost without total", first: { output: 5, reasoningTokens: 3, totalTokens: 5 },
+      second: { output: 5, reasoningTokens: 3 }, later: { output: 8, reasoningTokens: 3, totalTokens: 8 } },
+    { name: "cache read reclassification", first: { input: 5, totalTokens: 5 },
+      second: { input: 2, cacheRead: 3, totalTokens: 5 }, later: { input: 5, cacheRead: 3, totalTokens: 8 } },
+    { name: "cache write reclassification", first: { cacheRead: 5, totalTokens: 5 },
+      second: { cacheRead: 4, cacheWrite: 2, totalTokens: 6 }, later: { cacheRead: 6, cacheWrite: 2, totalTokens: 8 } },
+  ])("never bills the same token twice on $name", async ({ first, second, later }) => {
+    const p = peer();
+    peers.push(p);
+    const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+    const end = (counts: object, withCost = false) => ({
+      type: "message_end", ...(withCost ? {} : { messageId: "top" }),
+      message: { role: "assistant", provider: "fixture", model: "meter", responseId: "alias", usage: {
+        input: 0, output: 0, cacheRead: 0, cacheWrite: 0, ...counts, ...(withCost ? { cost: { total: 0.5 } } : {}),
+      } },
+    });
+    p.setPrompt((command) => p.emitBatch([
+      { type: "response", id: command.id, command: "prompt", success: true },
+      end(first), end(second, true), end(second, true), end(later),
+      { type: "prompt_result", id: command.id, status: "completed", sessionSettled: true },
+    ]));
+    await p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "usage" }] });
+    const sum = (row: SessionUsageUpdate["usage"]) => row.inputTokens + row.cacheReadInputTokens
+      + (row.cacheCreationInputTokens ?? 0) + row.outputTokens + (row.reasoningOutputTokens ?? 0);
+    expect(p.usages.map((event) => sum(event.modelUsage!["fixture/meter"]))).toEqual([5, 5, 8]);
+    expect(p.usages.map((event) => sum(event.delta!.usage))).toEqual([5, 0, 3]);
+    expect(p.usages[1].usage.costUSD).toBe(0.5);
+  });
+
+  it("does not combine distinct provider/model pairs with the same display key", async () => {
+    const p = peer();
+    peers.push(p);
+    const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+    const end = (messageId: string, provider: string, model: string, output: number) => ({
+      type: "message_end", messageId, message: { role: "assistant", provider, model,
+        usage: { input: 0, output, cacheRead: 0, cacheWrite: 0, totalTokens: output } },
+    });
+    p.setPrompt((command) => p.emitBatch([
+      { type: "response", id: command.id, command: "prompt", success: true },
+      end("first", "org/a", "b", 5),
+      end("first", "org", "a/b", 12),
+      end("second", "org", "a/b", 9),
+      end("third", "org/a", "b", 2),
+      { type: "prompt_result", id: command.id, status: "completed", sessionSettled: true },
+    ]));
+    await p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "attribution" }] });
+    expect(p.usages.map((event) => event.modelUsage?.["org/a/b"].outputTokens)).toEqual([5, 7]);
+  });
+
+  it("does not let a frame with no reasoning detail change an established disjoint layout", async () => {
+    const p = peer();
+    peers.push(p);
+    const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+    const end = (output: number, details: object) => ({
+      type: "message_end", messageId: "one",
+      message: { role: "assistant", provider: "fixture", model: "meter",
+        usage: { input: 0, output, cacheRead: 0, cacheWrite: 0, ...details } },
+    });
+    p.setPrompt((command) => p.emitBatch([
+      { type: "response", id: command.id, command: "prompt", success: true },
+      end(2, { reasoningTokens: 3, totalTokens: 5 }),
+      end(2, { totalTokens: 2 }),
+      end(3, { reasoningTokens: 4, cost: { total: 0.25 } }),
+      { type: "prompt_result", id: command.id, status: "completed", sessionSettled: true },
+    ]));
+    await p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "usage" }] });
+    expect(p.usages).toHaveLength(2);
+    expect(p.usages[1].usage).toMatchObject({ outputTokens: 3, reasoningOutputTokens: 4, costUSD: 0.25 });
+  });
+
   it("accounts each OMP message id once without inventing a missing cost", async () => {
     const p = peer();
     peers.push(p);

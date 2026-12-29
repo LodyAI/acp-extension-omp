@@ -117,3 +117,4 @@ MCP 策略在 Lody。即使 RPC 有 `set_host_tools`，也不证明端到端授�
 ## 修订记录
 
 - 更新于 2026-12-29：限定为只改适配器的第一步，保留切换门禁 — 见 [002-stock-boundary.md](002-stock-boundary.md)
+- 更新于 2026-12-29：按终端计数证据区分缺失与推理分项 — 见 [003-token-evidence.md](003-token-evidence.md)

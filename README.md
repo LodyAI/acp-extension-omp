@@ -112,6 +112,12 @@ The adapter launches only `omp --mode rpc`. OMP diagnostics go to stderr; ACP
 and OMP RPC traffic remain separate. Transport failure and child-process exit
 fail the ACP connection rather than synthesizing a successful prompt result.
 
+计量仅取终端 assistant 消息。`usage.tokensMissing: true` 时跳过整条计量，保留以后用实测值补报的机会。
+总数能证明推理包含在输出内时，先从普通输出中扣除推理分项，再交给 Core。
+首次没有总数的旧帧沿用原有分项。后续补报省略总数时沿用该消息已核实的口径。
+对已上报的同一消息，若修正要求下调任一分项，保留上一组计数，仍可补报费用。
+这可能少计暂时无法表达的增量。缺少原生标记时无法可靠区分未知用量与零。
+
 ACP 文本、用量、模型配置、显式标题或改名确认通知发送失败时，适配器立即关闭 RPC／ACP 连接并回收 OMP，
 不等待 prompt ACK 或 native terminal；缓慢但成功的通知仍按顺序排空。
 
