@@ -11,7 +11,7 @@ import { Submissions, type Outcome } from "./submissions.js";
 import { LiveUsage } from "./usage.js";
 import { Permissions } from "./permissions.js";
 import { Background, jobs } from "./background.js";
-import { configure } from "./configuration.js";
+import { configure, confirmModel } from "./configuration.js";
 import { publicThought } from "./projection.js";
 
 const publicKey = (u: TranscriptUpdate) => u.sessionUpdate + "\0" + u.messageId;
@@ -242,7 +242,12 @@ export class NativeSession {
               await this.rpc.request("set_subagent_subscription", { level: "progress" }),
             );
         }
-        this.options = await configure(this.rpc, this.identity, selection);
+        // Cold resume applied its validated target in switch_session. A
+        // changed directory or a different selection must stop replay here.
+        this.options =
+          resume && !this.opened && selection !== undefined
+            ? await confirmModel(this.rpc, this.identity, selection)
+            : await configure(this.rpc, this.identity, selection);
         const cut = await this.read();
         if (!this.opened && !resume && (cut.updates.length || cut.running)) throw acp.RequestError.internalError();
         if (!this.opened || replay) this.plans = cut.plans;

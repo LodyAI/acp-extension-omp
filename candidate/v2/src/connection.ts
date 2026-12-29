@@ -6,7 +6,7 @@ import type { NativeRpc } from "./rpc-transport.js";
 import type { Frame } from "./frames.js";
 import { NativeSession, root } from "./session.js";
 import { Activation } from "./activation.js";
-import { preview, startingModel, storeTitle, sameWorkspace } from "./configuration.js";
+import { preview, resumeModel, startingModel, storeTitle, sameWorkspace } from "./configuration.js";
 import { goalMeta, negotiatedGoals, statusAction } from "./goals.js";
 import { LODY_EXTENSION_METHODS } from "acp-extension-core";
 
@@ -223,12 +223,17 @@ export function createConnection(rpc: NativeRpc, cwd: string) {
         if (!(await sameWorkspace(params.cwd, cwd))) throw acp.RequestError.sessionNotFound(sessionId);
         const entry = (await list()).find((item) => item.sessionFile === sessionId);
         if (!entry) throw acp.RequestError.sessionNotFound(sessionId);
+        const target = await resumeModel(rpc, entry, selection);
         changed.parse(
-          await rpc.request("switch_session", { sessionPath: sessionId, workspaceSessionId: entry.sessionId }),
+          await rpc.request("switch_session", {
+            sessionPath: sessionId,
+            workspaceSessionId: entry.sessionId,
+            ...target,
+          }),
         );
         session = new NativeSession(entry, rpc, client, usage, fail, forms, goals);
         if (replayFrom) activation.onReply(requestId, session.children.beginReplay());
-        await session.open(true, replayFrom != null, undefined, selection);
+        await session.open(true, replayFrom != null, undefined, target ? selection : undefined);
         activation.expose(requestId, sessionId);
         return session.settings;
       }),

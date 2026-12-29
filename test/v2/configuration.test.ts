@@ -140,6 +140,111 @@ it("ignores unavailable initial values and legacy hints, applies the standard se
   }
 });
 
+class SavedModel extends Configured {
+  override model = "retired";
+  override models = ["a", "b"];
+  fault?: "identity" | "drift" | "removed";
+  override async request(type: string, fields: Record<string, unknown> = {}, id?: string): Promise<unknown> {
+    if (type === "switch_session") {
+      this.calls.push({ type, ...fields });
+      if (fields.provider === "p" && typeof fields.modelId === "string" && this.models.includes(fields.modelId)) {
+        this.model = this.fault === "drift" ? "a" : fields.modelId;
+        if (this.fault === "removed") this.models = ["a"];
+      } else if (!this.models.includes(this.model)) throw new Error("stored model unavailable");
+      return { cancelled: false };
+    }
+    const result = await super.request(type, fields, id);
+    if (type === "workspace_options" && this.fault === "identity")
+      return { ...(result as object), sessionId: "replaced" };
+    return result;
+  }
+}
+
+it("supplies an available replacement once during cold switch, before binding and replay", async () => {
+  const native = new SavedModel();
+  native.models.push("special/id[x]");
+  native.append("user", "first");
+  const { agent, updates, connection } = pair(native);
+  try {
+    await agent.request("initialize", initialize);
+    const result = await agent.request("session/resume", {
+      cwd,
+      sessionId,
+      replayFrom: { type: "start" },
+      configOptions: [select("p/special/id[x]")],
+      _meta: { model: "p/a" },
+    });
+    expect(result.configOptions).toMatchObject([{ currentValue: "p/special/id[x]" }]);
+    expect(native.calls.map((c) => c.type)).toEqual([
+      "list_sessions",
+      "workspace_options",
+      "switch_session",
+      "bind_session",
+      "workspace_options",
+      "read_session",
+    ]);
+    expect(native.calls.filter((c) => c.type === "workspace_options")).toEqual(
+      Array(2).fill({ type: "workspace_options", sessionFile: sessionId, sessionId: "native" }),
+    );
+    expect(native.calls.find((c) => c.type === "switch_session")).toEqual({
+      type: "switch_session",
+      sessionPath: sessionId,
+      workspaceSessionId: "native",
+      provider: "p",
+      modelId: "special/id[x]",
+    });
+    expect(updates.map((u) => u.sessionUpdate)).toEqual(["user_message", "replay_complete", "state_update"]);
+  } finally {
+    connection.close();
+  }
+});
+
+it.each(["identity", "drift", "removed"] as const)(
+  "rejects %s during cold model selection without replay or follow-up writes",
+  async (fault) => {
+    const native = new SavedModel();
+    native.fault = fault;
+    const { agent, connection, updates } = pair(native);
+    try {
+      await agent.request("initialize", initialize);
+      await expect(
+        agent.request("session/resume", { cwd, sessionId, configOptions: [wanted], replayFrom: { type: "start" } }),
+      ).rejects.toBeDefined();
+      expect(native.calls.filter((c) => c.type === "switch_session")).toHaveLength(fault === "identity" ? 0 : 1);
+      expect(native.calls.filter((c) => c.type === "workspace_options")).toHaveLength(fault === "identity" ? 1 : 2);
+      expect(native.calls.filter((c) => c.type === "bind_session")).toHaveLength(fault === "identity" ? 0 : 1);
+      expect(
+        native.calls.some((c) => ["set_model", "new_session", "read_session", "submit_prompt"].includes(c.type)),
+      ).toBe(false);
+      expect(updates).toEqual([]);
+    } finally {
+      connection.close();
+    }
+  },
+);
+
+it("never substitutes a default for an unavailable saved model, or forwards an unknown target", async () => {
+  for (const configOptions of [undefined, [select("p/gone")]]) {
+    const native = new SavedModel();
+    const { agent, connection } = pair(native);
+    try {
+      await agent.request("initialize", initialize);
+      await expect(agent.request("session/resume", { cwd, sessionId, configOptions })).rejects.toMatchObject({
+        code: -32603,
+      });
+      native.model = "a";
+      const result = await agent.request("session/resume", { cwd, sessionId, configOptions });
+      expect(result.configOptions).toMatchObject([{ currentValue: "p/a" }]);
+      expect(native.calls.filter((c) => c.type === "switch_session")).toEqual(
+        Array(2).fill({ type: "switch_session", sessionPath: sessionId, workspaceSessionId: "native" }),
+      );
+      expect(native.calls.some((c) => c.type === "set_model")).toBe(false);
+    } finally {
+      connection.close();
+    }
+  }
+});
+
 it("verifies a busy model change and rejects removed models without a second native selection", async () => {
   const { agent, native, connection, updates } = await setup();
   try {

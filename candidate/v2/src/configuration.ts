@@ -85,6 +85,24 @@ export async function preview(rpc: NativeRpc, cwd: string, root?: Root): Promise
   return { configOptions };
 }
 
+// A retired saved model can prevent OMP from opening the file at all.
+// Send an explicitly selected, available replacement with the switch itself.
+export async function resumeModel(rpc: NativeRpc, root: Root, selection?: string) {
+  if (selection === undefined) return;
+  const target = (await catalog(rpc, root, root.cwd)).models.get(selection);
+  if (target) return { provider: target.provider, modelId: target.id };
+}
+
+export async function confirmModel(
+  rpc: NativeRpc,
+  root: Root,
+  selection: string,
+): Promise<acp.SessionConfigOption[]> {
+  const actual = await catalog(rpc, root, root.cwd);
+  if (actual.current !== selection || !actual.configOptions.length) throw acp.RequestError.internalError();
+  return actual.configOptions;
+}
+
 export async function configure(
   rpc: NativeRpc,
   root: Root,
@@ -101,10 +119,8 @@ export async function configure(
   }
   if (before.current === selection) return before.configOptions;
   const applied = model.parse(await rpc.request("set_model", { provider: target.provider, modelId: target.id }));
-  const after = await catalog(rpc, root, root.cwd);
-  if (name(applied) !== selection || after.current !== selection || !after.configOptions.length)
-    throw acp.RequestError.internalError();
-  return after.configOptions;
+  if (name(applied) !== selection) throw acp.RequestError.internalError();
+  return confirmModel(rpc, root, selection);
 }
 
 export async function storeTitle(rpc: NativeRpc, root: Root, title: string) {
