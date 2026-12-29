@@ -32,7 +32,7 @@ Status: repository candidate; no production OMP version is declared supported ye
 | --- | --- | --- |
 | 官方 19.8.14、19.8.13 | 拒绝 | 两行均缺少插入回执、目录和事件绑定，发布仍阻断 |
 | 官方 18.2.8、18.20.1、18.20.2 | 拒绝 | 历史对照只验证拒绝，没有发送 prompt |
-| 19.8.14 源码及 [OMP 配套补丁](https://github.com/LodyAI/acp-extension-omp/blob/6ab47d8e349b7685f87b62b78ab811aaf8e174b7/docs-ai/022-acp-v2-only/review/02-oh-my-pi.patch) | 通过 | 仅在隔离工作区、合成回环模型和明确的客户端能力下联测 |
+| 19.8.14 源码及 [OMP 配套补丁](docs-ai/022-acp-v2-only/review/02-oh-my-pi.patch) | 通过 | 仅在隔离工作区、合成回环模型和明确的客户端能力下联测 |
 
 V2 支持一个工作根、一个活动根会话。文本和链接走字面输入。图片、模型目录、标题和子任务按原生
 能力分别开放。单选表单还要求客户端支持 `elicitation.form`。Goal 需要双方声明同一组 Core 动作。
