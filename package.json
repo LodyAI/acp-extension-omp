@@ -27,6 +27,7 @@
   },
   "devDependencies": {
     "@types/node": "^24.10.1",
+    "acp-sdk-preview": "npm:@agentclientprotocol/sdk@2.16.1",
     "typescript": "^5.9.3",
     "vitest": "^3.2.4"
   }
