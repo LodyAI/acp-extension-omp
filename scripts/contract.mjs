@@ -27,12 +27,26 @@ let streamClosed;
 let requestCount = 0;
 let requestHadHistory = false;
 const endpoint = createServer(async (request, response) => {
+  // OMP 19 还会发目录探测请求。只有模型调用能消耗本次测试的回答。
+  if (request.method !== "POST" || request.url !== "/v1/chat/completions") {
+    request.resume();
+    response.writeHead(404).end();
+    return;
+  }
   // 只保留“已知合成回答是否在历史中”这一布尔值；不记录请求正文或 headers。
   let body = "";
-  for await (const chunk of request) body += chunk;
-  requestHadHistory = JSON.parse(body).messages?.some((message) =>
+  let messages;
+  try {
+    for await (const chunk of request) body += chunk;
+    messages = JSON.parse(body)?.messages;
+  } catch { /* 拒绝残缺请求，不记录内容。 */ }
+  if (!Array.isArray(messages)) {
+    response.writeHead(400).end();
+    return;
+  }
+  requestHadHistory = messages.some((message) =>
     message.role === "assistant" && JSON.stringify(message.content).includes("contract answer")
-  ) ?? false;
+  );
   requestCount++;
   if (nextMode === "error") {
     response.writeHead(400, { "content-type": "application/json" });

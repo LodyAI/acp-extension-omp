@@ -117,3 +117,6 @@ MCP 策略在 Lody。即使 RPC 有 `set_host_tools`，也不证明端到端授�
 ## 修订记录
 
 暂无。
+
+- 更新于 2026-12-26，第一步加入独立合同验证，发行切换仍被阻断。见 [002-contract-evidence.md](002-contract-evidence.md)
+- 更新于 2026-12-27：[单独打包 V2 候选](003-v2-candidate.md)，迁移基础体验并独立验证协作能力。 — 见 [004-collaboration.md](004-collaboration.md)

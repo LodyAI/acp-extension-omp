@@ -6,6 +6,10 @@ publish artifacts or update Lody's manifest from an unreviewed branch.
 
 ## Before the first release
 
+022 的 `candidate/v2` 标为 `private`。它只用于联测，并且与根包分开打包。
+五个官方版本的预期拒绝、配套源码实验和本地可复现检查，均不能勾选下列发布条件。
+独立审核和官方兼容性证据完成前，保持已固定的产品组合。
+
 - [x] Confirm canonical repository ownership and maintainer permissions.
 - [x] Keep the adapter independent from Lody's workspace and use a released,
       pinned `acp-extension-core` dependency.

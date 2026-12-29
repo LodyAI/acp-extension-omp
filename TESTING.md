@@ -49,6 +49,9 @@ headers, cookies, model prompts, or raw provider responses.
 - Windows 仍跳过 `test/signal.test.ts` 的 POSIX 进程／信号套件，以及
   `test/server.test.ts` 的 live-child stdout EOF 用例。其余合成测试执行；部分 Windows
   child 测试通过注入 Node runner 启动夹具，不证明真实 Windows OMP 启动或进程树回收。
+- V2 在三种系统上都用真实子进程接收请求，再由夹具关闭适配器读取的流，断言 EOF
+  到达时进程仍活着、请求失败且进程最终被回收。macOS 和 Linux 还测试子进程直接关闭
+  stdout。Windows 上 Node 保留标准输出句柄，这个差异见[历史验证](docs-ai/001-runtime-lifecycle/005-windows-ci-review.md)。
 
 真实 contract 保持 **manual/gated**，不是普通 PR job，也不以合成 CI 代替。
 `scripts/contract.mjs` 的本地模型端点无需 secrets，但仓库尚无维护者批准、预装且
@@ -327,6 +330,92 @@ Local evidence, not a release declaration.
   `file://` URI；探针和 contract 运行期间 OMP 是否有外网访问（没有抓包）；其他平台/架构和 Node
   工具链；原生后台任务、自动 compaction、真实进行中进程失败；真实 Lody 界面上的恢复、fork、
   发图片和发附件。本记录不替代能力宣告的发布审核或公开制品回读。
+
+## 022 的隔离验证
+
+本节单独验证 ACP v2 Preview。原有 Required cases 和 `npm run contract` 保持独立。
+需要 POSIX 进程组和明确选择的本机可执行文件。只在临时工作区运行，使用专用
+`probe` profile、新 HOME 和合成回环模型。不会读取已有会话或传入宿主凭据。
+
+```sh
+npm ci
+npm run check
+npm run build
+npm run smoke -- dist/index.js /absolute/path/to/omp
+npm run contract -- dist/index.js /absolute/path/to/omp
+node scripts/capability-probe.mjs dist/index.js /absolute/path/to/omp
+npm run probe:v2 -- /absolute/path/to/omp
+npm run verify:v2
+npm run smoke:v2 -- /absolute/path/to/patched-omp
+npm run capability-probe:v2 -- /absolute/path/to/patched-omp
+npm run contract:v2 -- /absolute/path/to/patched-omp
+# 也可指定独立安装的入口。以下只验官方版本的预期拒绝。
+npm run capability-probe:v2 -- /absolute/path/to/stock-omp /absolute/path/to/installed/dist/index.js expect-blocked
+```
+
+`probe:v2` 输出脱敏观测。它可以在证明缺少能力时正常退出。`contract:v2` 在同一入口强制要求
+完整的候选链路。状态码 2 表示原生协议缺口，1 表示启动、验证或清理失败。0 仅证明该次
+进程实验通过。实际运行先观察原始 `prompt` 的排队与撤回，再按 `ready` 显式能力决定是否打开
+SDK 候选。随后跑独立 CLI 探针。后三个 V2 命令可在 OMP 路径后指定已安装的入口，
+缺省使用 `candidate/v2/dist/index.js`。只在合成场景中对核实过的 `sleep 0.6`、
+临时工作区的 `probe.txt` 和无外部工具调用的本机模拟子任务给一次性许可。正常客户端不会自动允许工具。
+不要对用户日常配置启动这个夹具。
+
+| 2026-12-26，macOS arm64，Node 26.13.1 | 二进制 SHA-256 | 原入口 smoke / 主合同 / 独立能力 | v2 |
+| --- | --- | --- | --- |
+| 官方 19.8.14 | `47c2af460568b8cab892eae098e7580044b381178ff5e7bf6176e1ae2679dc8d` | 通过 / 通过 / fork 失败 | 阻断 |
+| 官方 19.8.13 | `8dfd0cd24d568823218873d1f7ddc5b27f1b26c3484face2d0dbd36efca4d516` | 通过 / 通过 / fork 失败 | 阻断 |
+
+适配器基线为 `9bba2b1` 和本次 022 的工作树增量。运行时 Core `0.1.8`，
+验证用 SDK `2.16.1` 的 v2 schema 与 `schema-v2.0.0-beta.9` 逐字节相同。
+在本地 OMP 源码 `b5d5c078` 加配套补丁、Bun 1.5.0 和匹配的原生模块上，强制合同
+实测覆盖插入、撤销、前后台、审批、恢复、同键查回、断线与计量作用域。源码启动器
+的摘要不能用作发行二进制摘要。没有执行跨平台发布矩阵或线上日账写入。
+
+### 第二、三步的复验范围
+
+2026-12-27，macOS arm64，Node 26.13.1，独立 `0.2.0-v2.0` 候选，
+Core 0.1.8、SDK 2.16.1，隔离 `probe` profile。源代码为
+[#26](https://github.com/LodyAI/acp-extension-omp/pull/26) 的 `a73837f` 加本次变更，
+配套源码基线、文件摘要及撤回方式见[补丁说明](https://github.com/LodyAI/acp-extension-omp/blob/6ab47d8e349b7685f87b62b78ab811aaf8e174b7/docs-ai/022-acp-v2-only/review/README.md)。
+以下各官方版本均校验 macOS arm64 Release 资产及 `--version`。每行独立运行，
+检查原生 `ready`，再从已安装的 CLI 验证未就绪时的拒绝。每行模型请求都为 0。
+
+| 官方 OMP | SHA-256 | 入口结果 |
+| --- | --- | --- |
+| 19.8.14 | `47c2af460568b8cab892eae098e7580044b381178ff5e7bf6176e1ae2679dc8d` | 缺少三项原生前置能力，拒绝 |
+| 19.8.13 | `8dfd0cd24d568823218873d1f7ddc5b27f1b26c3484face2d0dbd36efca4d516` | 同上 |
+| 18.20.2 | `e2de0974ce581bfcf2044ea795c712fa240fdf8304f7bdb4b3d81b154d2b57fc` | 同上 |
+| 18.20.1 | `2a080bfd790309001ea001140382a5850be284e984c2f8678a81a41a37e77490` | 同上 |
+| 18.2.8 | `cf8d34a7fe6f60de1acbe74f29c82026e4c07888e9d89f7ebceeb922159e5787` | 同上 |
+
+只在 OMP `b5d5c078` 加配套补丁时测成功路径。测试启动器用相同 Bun 和原生模块执行该检出的
+`packages/coding-agent/src/cli.ts`，只透传版本查询或 `--mode rpc`。不得把它计作官方发行版。
+
+| Required cases | 真实进程 | 合成反例或限制 |
+| --- | --- | --- |
+| 1、2 | V2 握手、原生目录核实、新建后文件持久化、只读预览不改文件 | 原始 V1 握手拒绝，错误工作区与目录替换 |
+| 3、4 | 文本流、先回插入 ID、原生报错、停止审批、取消后新输入、等待中的子任务停止 | 提交和终态乱序、同键并发合并、迟答无效 |
+| 5 | V2 精确恢复、活动重放、消息 ID 连续、空历史、带图历史、子会话标记 | 断链和错文件拒绝，不用空会话兜底。V2 没有旧 load |
+| 6、7、8 | 真实用量和文字先于前台 idle，重启轮换 scope，模型切换后核对请求，回放不重计 | 重复终态、缺 cost、缺 token 与真实零、固定 UTC+8 跨日。未做云端写入 |
+| 9 | CLI stdin EOF 后回收，真实 OMP 插入前后断开并验证重启 | 合成子进程覆盖启动超时、坏帧、EOF、异常退出、父进程断开 |
+
+分页另用原生会话管理器写入隔离的空会话，160 条合成文本共 73,400,850 字节。
+重启真实进程后通过 V2 CLI 从头恢复，逐条核对全部内容、顺序和 ID，只见一个完成标记，
+模型调用 0 次。OMP 单测用 12 条各 4 MiB 的合成图片数据验证快照在追加记录时保持一致。
+适配器单测另验目录、偏移、父链、页末、游标和快照被替换时拒绝交付。
+
+独立能力探针还会核对磁盘变更与 Diff、单选值往返、Plan 整体替换与移除、子任务活动与关闭、
+Goal 两种传输，以及会话树、Steering、Advisor、Loop、MCP 的未开放路径。
+模型切换后恢复带图片的历史时，纯文本模型不会另调视觉模型描述图片。公开思考摘要、
+工具失败和重复后台作业的异常顺序由合成测试覆盖。双端联测和仍未开放的控制见
+[基础体验](docs-ai/022-acp-v2-only/003-v2-candidate.md)和[协作验证](docs-ai/022-acp-v2-only/004-collaboration.md)。
+
+离线回退只在隔离的合成会话上演练。校验两份安装归档，V2 写入一条带键文本，
+等前台完成并关闭进程。分别用官方 19.8.13 和 19.8.14 配原 V1 制品恢复同一文件并追加一条文本，
+本机模型收到两条完整输入。旧进程退出后重新固定补丁版 OMP 和 V2 包，核对两个原生 ID，
+带原键重提获得第一个 ID。每组总计两次模型调用，未重复执行。此证据只覆盖普通文本，
+未验证带后台任务、工具扩展或未知提交的文件可安全回退。
 
 ## Remaining gates
 

@@ -6,6 +6,11 @@ does not bundle OMP, inspect credentials, or persist user session data.
 
 ## Collaboration status
 
+[#26](https://github.com/LodyAI/acp-extension-omp/pull/26) 在
+[`candidate/v2`](candidate/v2/README.md) 提供独立的私有 ACP v2 候选。它只有一个协议入口，
+用原生插入回执确认提交。当前官方 OMP 缺少强制能力，会在握手阶段被拒绝。联测说明见
+[022 测试记录](TESTING.md#022-的隔离验证)。根包继续构建原有 V1 制品，以下介绍均指根包。
+
 这是一个可运行的协作分支，不是已发布的 Lody provider，也不是 OMP 兼容性发布。
 哪些 OMP 版本有真实合同证据、当前目标版本是什么，以 `COMPATIBILITY.md` 为准，
 运行记录见 `TESTING.md`。

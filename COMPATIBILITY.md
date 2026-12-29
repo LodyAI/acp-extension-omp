@@ -21,6 +21,31 @@ Status: repository candidate; no production OMP version is declared supported ye
 | Previous stable | 上一稳定版回归目标 | 同一 V1 套件 | 截至 2026-11-15 为 18.20.1（[官方发布](https://github.com/can1357/oh-my-pi/releases/tag/v18.20.1)，2026-11-14T17:29:17Z 发布，非 draft/prerelease）。官方 `omp-darwin-arm64` 资产：224,046,224 字节，SHA-256 `2a080bfd790309001ea001140382a5850be284e984c2f8678a81a41a37e77490`。官方资产下载到隔离目录并核对摘要后，同一提交 `d6362de` 的归档在 macOS arm64 / Node 26.13.0 上通过 smoke、contract 和能力探针；见 `TESTING.md`。其他平台未验证 |
 | Unknown/future | Probe only | Base RPC schema and each optional primitive | Do not infer compatibility from a higher version number |
 
+## 022 的独立验证范围
+
+**2026-12-27 的 V2 核对。** [官方发行列表](https://github.com/can1357/oh-my-pi/releases)
+当日最新稳定版为 [19.8.14](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.14)，
+上一版为 [19.8.13](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.13)。
+上表带日期的 V1 记录保留原测试时的角色。下表只记录私有 V2 候选在 macOS arm64 上的实测。
+
+| OMP | V2 握手 | 开放范围 |
+| --- | --- | --- |
+| 官方 19.8.14、19.8.13 | 拒绝 | 两行均缺少插入回执、目录和事件绑定，发布仍阻断 |
+| 官方 18.2.8、18.20.1、18.20.2 | 拒绝 | 历史对照只验证拒绝，没有发送 prompt |
+| 19.8.14 源码及 [OMP 配套补丁](https://github.com/LodyAI/acp-extension-omp/blob/6ab47d8e349b7685f87b62b78ab811aaf8e174b7/docs-ai/022-acp-v2-only/review/02-oh-my-pi.patch) | 通过 | 仅在隔离工作区、合成回环模型和明确的客户端能力下联测 |
+
+V2 支持一个工作根、一个活动根会话。文本和链接走字面输入。图片、模型目录、标题和子任务按原生
+能力分别开放。单选表单还要求客户端支持 `elicitation.form`。Goal 需要双方声明同一组 Core 动作。
+计划只报告待办，不开放模式切换。子会话只报告已核实的直接关联和活动状态，缺少实时证据时为
+`unknown`。保持关闭的能力包括 fork、指定历史切点、定向停止、终端输出、插话已应用回执、
+Advisor、Loop 和 MCP 桥。见[测试明细](TESTING.md#022-的隔离验证)。
+
+在 macOS arm64 上，官方 `19.8.13` 和 `19.8.14` 通过原入口的 smoke 和主合同。两版独立能力探针都在
+`session/fork` 失败。第二个连接试图打开仍由源连接持有的会话时，原生切换虽返回成功，实际选中的文件
+与请求不符。保留精确身份拒绝。两版也均缺少插入回执、可信会话目录和事件绑定，无法通过
+`contract:v2`。这些结果不更新发布目标。基于 `19.8.14` 源码的本地修改另列，不归入官方版本证据。
+详见 [测试记录](TESTING.md#022-的隔离验证)。
+
 ## Runtime and release policy
 
 Version strings record evidence; they do not prove protocol compatibility.
