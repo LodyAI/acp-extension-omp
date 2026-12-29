@@ -118,7 +118,7 @@ index 0ceebc31ad1a7d0f6c2c24f32fe89208654fbb82..48994a03648fc406d029fb6adf1aa4c1
  
  - `{ id?, type: "prompt", message: string, images?: ImageContent[], streamingBehavior?: "steer" | "followUp" }`
 diff --git a/packages/ai/CHANGELOG.md b/packages/ai/CHANGELOG.md
-index 8fc13ea197c261e7e1ae231d078b8d6c523559dd..179c3d6264620a2ead9053dc5dee47fb5cc4a901 100644
+index 8fc13ea197c261e7e1ae231d078b8d6c523559dd..98e5f29bb6995ba36e21cf9e4cde70f8f5666db6 100644
 --- a/packages/ai/CHANGELOG.md
 +++ b/packages/ai/CHANGELOG.md
 @@ -2,6 +2,10 @@
@@ -127,13 +127,13 @@ index 8fc13ea197c261e7e1ae231d078b8d6c523559dd..179c3d6264620a2ead9053dc5dee47fb
  
 +### Fixed
 +
-+- OpenAI-compatible chat completions now mark missing token counts after visible output, including interrupted streams, while preserving explicit zero usage.
++- OpenAI-compatible chat completions now flag missing token counts after request dispatch, including failures before the first token, and preserve explicitly reported zero usage.
 +
  ## [19.8.13] - 2026-12-24
  
  ### Added
 diff --git a/packages/ai/src/providers/openai-completions.ts b/packages/ai/src/providers/openai-completions.ts
-index df164fcda87001e640ef3f5ba08cd8757f378df8..fd1c61a77e98ca09debb8f168bd5b9c04723c6cf 100644
+index df164fcda87001e640ef3f5ba08cd8757f378df8..8213bececea43efb5bded9f1f8e0f121eb255208 100644
 --- a/packages/ai/src/providers/openai-completions.ts
 +++ b/packages/ai/src/providers/openai-completions.ts
 @@ -483,6 +483,7 @@ type OpenAICompletionsToolMessageParam = ChatCompletionToolMessageParam & {
@@ -144,44 +144,18 @@ index df164fcda87001e640ef3f5ba08cd8757f378df8..fd1c61a77e98ca09debb8f168bd5b9c0
  	completion_tokens?: unknown;
  	prompt_tokens?: unknown;
  	cached_tokens?: unknown;
-@@ -951,6 +952,7 @@ const streamOpenAICompletionsOnce = (
- 		let firstTokenTime: number | undefined;
- 
- 		const output: AssistantMessage = createInitialAssistantMessage(model.api, model.provider, model.id);
-+		let sawUsagePayload = false;
- 		let rawRequestDump: RawHttpRequestDump | undefined;
- 		const abortTracker = createAbortSourceTracker(options?.signal);
- 		const firstEventTimeoutAbortError = new AIError.StreamTimeoutError(
-@@ -1174,6 +1176,9 @@ const streamOpenAICompletionsOnce = (
- 			if (premiumRequestsTotal !== undefined) {
- 				output.usage.premiumRequests = premiumRequestsTotal;
- 			}
-+			// The agent can finalize its last partial before this iterator reaches
-+			// the catch handler. A real usage frame replaces the placeholder row.
-+			output.usage.tokensMissing = true;
- 			stream.push({ type: "start", partial: output });
- 
- 			type ToolCallStreamBlock = ToolCall &
-@@ -1473,7 +1478,6 @@ const streamOpenAICompletionsOnce = (
- 			// cache-read details in a trailing usage-only chunk, so only the
- 			// no-choice terminal path may break while those details are pending.
- 			let streamFinishedAt: number | undefined;
--			let sawUsagePayload = false;
- 			let awaitTrailingUsageDetails = false;
- 			/** Server-declared repetition stop; classified after the finalization sweep. */
- 			let repetitionStop: string | undefined;
-@@ -2131,6 +2135,10 @@ const streamOpenAICompletionsOnce = (
- 			// Applied first so the billing-frame bookkeeping sees the final finish state; `failStream`
- 			// re-applies the same values.
- 			applyFinalizeResult(output, failure);
-+			// A repetition stop clears content even after visible output. Only
-+			// failures before the first token can discard the pending marker.
-+			if (!sawUsagePayload && firstTokenTime === undefined && output.content.length === 0)
-+				delete output.usage.tokensMissing;
- 			markMissingCopilotUsageFrame(model, output);
- 			failStream(stream, output, failure, startTime, firstTokenTime);
- 		}
-@@ -2592,6 +2600,23 @@ export function parseChunkUsage(
+@@ -1066,6 +1067,10 @@ const streamOpenAICompletionsOnce = (
+ 				}
+ 				try {
+ 					const headersWithTimeout = withStainlessTimeout(headers, requestTimeoutMs);
++					// Once handed to the transport, a failure can precede both response
++					// headers and the first delta. Only a usage payload can establish
++					// the counters, including a provider-reported zero.
++					output.usage.tokensMissing = true;
+ 					const { events, response, requestId } = await postOpenAIStream<ChatCompletionChunk>({
+ 						url: completionsUrl,
+ 						headers: headersWithTimeout,
+@@ -2592,6 +2597,23 @@ export function parseChunkUsage(
  	const cachedContentTokenCount = usageLike.cachedContentTokenCount;
  	const completionReasoningTokens = completionTokenDetails?.reasoning_tokens;
  	const cacheWriteTokens = promptTokenDetails?.cache_write_tokens;
@@ -205,7 +179,7 @@ index df164fcda87001e640ef3f5ba08cd8757f378df8..fd1c61a77e98ca09debb8f168bd5b9c0
  	const outputTokens = typeof completionTokens === "number" ? completionTokens : 0;
  	// Fireworks-backed completions routes can report prompt-cache hits only
  	// through the `fireworks-cached-prompt-tokens` response header when the body
-@@ -2621,8 +2646,17 @@ export function parseChunkUsage(
+@@ -2621,8 +2643,17 @@ export function parseChunkUsage(
  		cacheWriteDeepSeek: typeof promptCacheMissTokens === "number" ? promptCacheMissTokens : undefined,
  		hasDeepSeekCacheHitAndMiss: typeof promptCacheHitTokens === "number" && typeof promptCacheMissTokens === "number",
  	});
@@ -224,10 +198,10 @@ index df164fcda87001e640ef3f5ba08cd8757f378df8..fd1c61a77e98ca09debb8f168bd5b9c0
  		...(premiumRequests !== undefined ? { premiumRequests } : {}),
  	};
 diff --git a/packages/ai/test/openai-completions-error-finish-reason.test.ts b/packages/ai/test/openai-completions-error-finish-reason.test.ts
-index d4a8c63b9f46f329c40e9cf2f0cd4a4a6e1e93e7..c2fcfa582162cfb3d7c19a085f612fc9cd62cb5c 100644
+index d4a8c63b9f46f329c40e9cf2f0cd4a4a6e1e93e7..6ea886ce8b9d5176ca867f78d522970604b88674 100644
 --- a/packages/ai/test/openai-completions-error-finish-reason.test.ts
 +++ b/packages/ai/test/openai-completions-error-finish-reason.test.ts
-@@ -45,6 +45,46 @@ async function collect(frames: unknown[], done = true): Promise<{ events: string
+@@ -45,6 +45,76 @@ async function collect(frames: unknown[], done = true): Promise<{ events: string
  	return { events, result: await stream.result() };
  }
  
@@ -249,12 +223,42 @@ index d4a8c63b9f46f329c40e9cf2f0cd4a4a6e1e93e7..c2fcfa582162cfb3d7c19a085f612fc9
 +		expect(message.usage.tokensMissing).toBe(true);
 +	});
 +
-+	it("keeps unknown usage after discarding repeated text but not on an empty pre-output failure", async () => {
++	it("keeps unknown usage after discarding repeated text or failing before the first token", async () => {
 +		const repeated = await run([text("visible"), finish("repetition")]);
 +		expect(repeated.content).toEqual([]);
 +		expect(repeated.usage.tokensMissing).toBe(true);
 +		const refused = await run([finish("error")]);
-+		expect(refused.usage.tokensMissing).toBeUndefined();
++		expect(refused.usage.tokensMissing).toBe(true);
++	});
++	it("does not expose placeholder zeroes as counters on an HTTP error before stream start", async () => {
++		const { result, fetch } = await runStream(gpt4oMini, userContext(), [new Response("{}", { status: 400 })], {
++			maxHttpAttempts: 1,
++		});
++		expect(fetch.urls).toHaveLength(1);
++		expect(result.stopReason).toBe("error");
++		expect(result.usage.tokensMissing).toBe(true);
++	});
++	it("retains a reported zero even when the terminal choice reports an error", async () => {
++		const result = await run([
++			chunk({
++				choices: [{ index: 0, delta: {}, finish_reason: "error" }],
++				usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
++			}),
++		]);
++		expect(result.stopReason).toBe("error");
++		expect(result.usage.tokensMissing).toBeUndefined();
++		expect(result.usage.totalTokens).toBe(0);
++	});
++	it("does not attribute a local request preparation failure to a missing provider report", async () => {
++		const { result, fetch } = await runStream(gpt4oMini, userContext(), [], {
++			onPayload: () => {
++				throw new Error("local configuration");
++			},
++			maxHttpAttempts: 1,
++		});
++		expect(fetch.urls).toHaveLength(0);
++		expect(result.stopReason).toBe("error");
++		expect(result.usage.tokensMissing).toBeUndefined();
 +	});
 +	it("marks a visible answer without a usage frame as unmetered, including failures", async () => {
 +		for (const reason of ["stop", "error"]) {
@@ -274,7 +278,7 @@ index d4a8c63b9f46f329c40e9cf2f0cd4a4a6e1e93e7..c2fcfa582162cfb3d7c19a085f612fc9
  describe("final tool-call arguments", () => {
  	const tool: Tool = {
  		name: "write",
-@@ -357,6 +397,7 @@ describe("finish_reason: repetition", () => {
+@@ -357,6 +427,7 @@ describe("finish_reason: repetition", () => {
  			expect(result.stopReason).toBe("error");
  			expect(AIError.is(result.errorId, AIError.Flag.ThinkingLoop)).toBe(true);
  			expect(result.content).toEqual([]);

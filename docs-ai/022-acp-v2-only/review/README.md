@@ -57,6 +57,8 @@
 
 - 严格 V2 模型 ID 按目录原样传输。Rust 以实际下发值为准，在 new、resume 时核对模型。空白覆盖项不会绕过确认，运行中切换也不会把方括号拆成其他配置。
 
+- OpenAI 兼容请求交给传输层后，收到有效用量帧前维持计数未知。HTTP 请求失败或尚无输出时结束不再误报零，明确的零值仍可计入。
+
 ## 下载、校验和撤回
 
 在 GitHub 打开补丁并下载原始文件。以下命令在本目录执行，`OMP_REPO`、`LODY_REPO` 指向各自基线的独立干净检出。先核对摘要和目标仓库，再选择是否应用。
@@ -64,7 +66,7 @@
 ```sh
 set -eu
 D="$PWD"
-echo '401246bb67c882e8d4ea09a68307ba34b439755e731382b6d61ffccdf5ffe504  02-oh-my-pi.patch' | shasum -a 256 -c -
+echo 'c6e490667af4e8b2498c133009ffc6f7c5ef4c9c18ac06b98d5efd8a444df0d5  02-oh-my-pi.patch' | shasum -a 256 -c -
 echo 'b124aa5eefc2b36d03565725efd98c1b206fbd9834898c2449de1e3d4de177a1  03-lody.patch' | shasum -a 256 -c -
 test "$(git -C "$OMP_REPO" rev-parse HEAD)" = b5d5c0788df0edc83b960a1765eae2158de9b53e
 test "$(git -C "$LODY_REPO" rev-parse HEAD)" = d529a1007de0fb8316498d461b497c9d8c296c66
