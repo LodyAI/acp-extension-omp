@@ -1067,10 +1067,46 @@ index 052bfa0fe09f802bf6626f7ec1580d849f94e314..ff5ef6dbefcc911b7a938a31c8cd2efa
  #[path = "session_tests.rs"]
  mod tests;
 diff --git a/apps/cli-rs/crates/lody-agent/src/session/reader.rs b/apps/cli-rs/crates/lody-agent/src/session/reader.rs
-index 2a4f1c1090a159683670a8ea7f61bae41e5fae7d..b367a1d0fed87baf359f9dd9e6442a3bf7c3affc 100644
+index 2a4f1c1090a159683670a8ea7f61bae41e5fae7d..fa2d530d26687959dd50336427a9587210d536a2 100644
 --- a/apps/cli-rs/crates/lody-agent/src/session/reader.rs
 +++ b/apps/cli-rs/crates/lody-agent/src/session/reader.rs
-@@ -522,7 +522,44 @@ fn handle_rpc_response(rpc: &RpcChannel, msg: &Value) {
+@@ -416,15 +416,16 @@ fn try_apply_steer_notification(rpc: &RpcChannel, normalized_method: &str, param
+     true
+ }
+ 
+-fn handle_rpc_response(rpc: &RpcChannel, msg: &Value) {
++/// Returns true only for a successful reply to a pending session/resume.
++fn handle_rpc_response(rpc: &RpcChannel, msg: &Value) -> bool {
+     let Some(rpc_id) = RpcId::from_value(msg.get("id")) else {
+-        return;
++        return false;
+     };
+     let id_num_opt = rpc_id.as_u64_lossy();
+     if let Some(id_num) = id_num_opt
+         && handle_steer_rpc_response(rpc, id_num, msg)
+     {
+-        return;
++        return false;
+     }
+ 
+     let pending_waiter = rpc.state.lock().pending_rpc.remove_matching(&rpc_id);
+@@ -467,12 +468,13 @@ fn handle_rpc_response(rpc: &RpcChannel, msg: &Value) {
+                 .tx
+                 .send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)))
+                 .log_trace_if_err("acp.rpc_ok_reply_send");
++            return waiter.method == "session/resume";
+         }
+-        return;
++        return false;
+     }
+ 
+     let Some(id_num) = id_num_opt else {
+-        return;
++        return false;
+     };
+ 
+     let effects: Option<Vec<ConnEffect>> = {
+@@ -522,7 +524,44 @@ fn handle_rpc_response(rpc: &RpcChannel, msg: &Value) {
                      ..
                  }
              );
@@ -1116,20 +1152,21 @@ index 2a4f1c1090a159683670a8ea7f61bae41e5fae7d..b367a1d0fed87baf359f9dd9e6442a3b
                  let outcome = match st.antigravity_verification_error.take() {
                      Some(detail) => Err(AcpFailure::AuthRequired {
                          method_hint: None,
-@@ -560,6 +597,12 @@ fn handle_rpc_response(rpc: &RpcChannel, msg: &Value) {
+@@ -558,6 +597,13 @@ fn handle_rpc_response(rpc: &RpcChannel, msg: &Value) {
+     if let Some(effs) = effects {
+         rpc.apply_effects(effs);
      }
- }
- 
++    false
++}
++
 +fn inconsistent_user_echo() -> AcpFailure {
 +    AcpFailure::ProtocolNegotiation {
 +        detail: "ACP user echo does not match the receipt".to_owned(),
 +    }
-+}
-+
+ }
+ 
  fn handle_session_update(rpc: &RpcChannel, params: &Value) {
-     let Some(update) = params.get("update") else {
-         return;
-@@ -568,9 +611,24 @@ fn handle_session_update(rpc: &RpcChannel, params: &Value) {
+@@ -568,9 +614,24 @@ fn handle_session_update(rpc: &RpcChannel, params: &Value) {
  
      let (events, finish_effects) = {
          let mut st = rpc.state.lock();
@@ -1156,7 +1193,7 @@ index 2a4f1c1090a159683670a8ea7f61bae41e5fae7d..b367a1d0fed87baf359f9dd9e6442a3b
              ConnPhase::Ready {
                  version,
                  session_id,
-@@ -598,6 +656,9 @@ fn handle_session_update(rpc: &RpcChannel, params: &Value) {
+@@ -598,6 +659,9 @@ fn handle_session_update(rpc: &RpcChannel, params: &Value) {
              _ => (None, false, false),
          };
  
@@ -1166,7 +1203,7 @@ index 2a4f1c1090a159683670a8ea7f61bae41e5fae7d..b367a1d0fed87baf359f9dd9e6442a3b
          let is_v2_subagent_update =
              is_v2 && update.get("sessionUpdate").and_then(Value::as_str) == Some("subagent_update");
          let is_other_session =
-@@ -659,6 +720,23 @@ fn handle_session_update(rpc: &RpcChannel, params: &Value) {
+@@ -659,6 +723,23 @@ fn handle_session_update(rpc: &RpcChannel, params: &Value) {
                      st.phase,
                      ConnPhase::InTurn { .. } | ConnPhase::Cancelling { .. }
                  );
@@ -1190,7 +1227,7 @@ index 2a4f1c1090a159683670a8ea7f61bae41e5fae7d..b367a1d0fed87baf359f9dd9e6442a3b
              if in_active_turn
                  && st.quirks.provider_id() == crate::quirks::ProviderId::Antigravity
                  && !st.turn_saw_assistant_output
-@@ -715,7 +793,20 @@ fn handle_session_update(rpc: &RpcChannel, params: &Value) {
+@@ -715,7 +796,20 @@ fn handle_session_update(rpc: &RpcChannel, params: &Value) {
              let mut finish_effects = Vec::new();
              if let Some(outcome) = routed.v2_idle_finish {
                  let has_stop_reason = update.get("stopReason").is_some();
@@ -1212,7 +1249,7 @@ index 2a4f1c1090a159683670a8ea7f61bae41e5fae7d..b367a1d0fed87baf359f9dd9e6442a3b
                      && (in_turn_can_finish || has_stop_reason)
                      && let Ok(effs) = st.apply(ConnEvent::FinishTurn {
                          rpc_id: None,
-@@ -755,10 +846,56 @@ fn handle_remote_cancel_request(rpc: &RpcChannel, params: &Value, callbacks: &Re
+@@ -755,10 +849,56 @@ fn handle_remote_cancel_request(rpc: &RpcChannel, params: &Value, callbacks: &Re
      drop(rpc.apply_and_run(ConnEvent::RemoteCancelRequest { request_id: req_id }));
  }
  
@@ -1270,7 +1307,7 @@ index 2a4f1c1090a159683670a8ea7f61bae41e5fae7d..b367a1d0fed87baf359f9dd9e6442a3b
              .get("sessionId")
              .and_then(Value::as_str)
              .map(str::trim)
-@@ -849,7 +986,9 @@ fn handle_permission_request(rpc: &RpcChannel, raw_id: Value, params: &Value) {
+@@ -849,7 +989,9 @@ fn handle_permission_request(rpc: &RpcChannel, raw_id: Value, params: &Value) {
  fn handle_elicitation_request(rpc: &RpcChannel, raw_id: Value, params: Value, raw_line: &str) {
      let rejected_v2_session = {
          let st = rpc.state.lock();
@@ -1281,7 +1318,31 @@ index 2a4f1c1090a159683670a8ea7f61bae41e5fae7d..b367a1d0fed87baf359f9dd9e6442a3b
              .get("sessionId")
              .and_then(Value::as_str)
              .map(str::trim)
-@@ -1285,6 +1424,16 @@ fn run_stdout_reader_with_limit<R: BufRead>(
+@@ -1234,6 +1376,9 @@ fn run_stdout_reader_with_limit<R: BufRead>(
+     pool: &InboundRpcPool,
+     max_line_bytes: usize,
+ ) {
++    let strict_history =
++        callbacks.on_history_update.is_some() && rpc.state.lock().quirks.requires_v2_only();
++    let mut history_sealed = false;
+     loop {
+         if matches!(rpc.state.lock().phase, ConnPhase::Closed { .. }) {
+             break;
+@@ -1272,7 +1417,12 @@ fn run_stdout_reader_with_limit<R: BufRead>(
+         let is_response = msg.get("method").is_none()
+             && (msg.get("result").is_some() || msg.get("error").is_some());
+         if is_response {
+-            handle_rpc_response(rpc, &msg);
++            // Seal in wire order. The caller may not wake until after the
++            // reader has consumed more frames from this same stdout burst.
++            let resumed = handle_rpc_response(rpc, &msg);
++            if resumed && strict_history {
++                history_sealed = true;
++            }
+             continue;
+         }
+ 
+@@ -1285,6 +1435,16 @@ fn run_stdout_reader_with_limit<R: BufRead>(
          }
  
          let normalized_method = normalize_lody_extension_method(method);
@@ -1298,21 +1359,25 @@ index 2a4f1c1090a159683670a8ea7f61bae41e5fae7d..b367a1d0fed87baf359f9dd9e6442a3b
          if try_apply_steer_notification(rpc, normalized_method, &params) {
              continue;
          }
-@@ -1295,6 +1444,13 @@ fn run_stdout_reader_with_limit<R: BufRead>(
-                     on_history_update(params);
-                     continue;
-                 }
+@@ -1292,7 +1452,16 @@ fn run_stdout_reader_with_limit<R: BufRead>(
+         if let Some(on_history_update) = &callbacks.on_history_update {
+             match (normalized_method, msg.get("id").filter(|id| !id.is_null())) {
+                 ("session/update", _) => {
+-                    on_history_update(params);
++                    if !history_sealed {
++                        on_history_update(params);
++                    }
++                    continue;
++                }
 +                ("elicitation/create", Some(raw_id)) => {
 +                    rpc.write_json(
 +                        &json!({"jsonrpc":"2.0","id":raw_id,"result":{"action":"cancel"}}),
 +                    )
 +                    .log_warn_if_err("acp.history_elicitation_reply_write");
-+                    continue;
-+                }
+                     continue;
+                 }
                  ("session/request_permission", Some(raw_id)) => {
-                     rpc.write_json(&json!({
-                         "jsonrpc": "2.0",
-@@ -1311,8 +1467,39 @@ fn run_stdout_reader_with_limit<R: BufRead>(
+@@ -1311,8 +1480,39 @@ fn run_stdout_reader_with_limit<R: BufRead>(
          match normalized_method {
              "session/update" => handle_session_update(rpc, &params),
              "lody/session/usage_update" => {
@@ -1354,10 +1419,89 @@ index 2a4f1c1090a159683670a8ea7f61bae41e5fae7d..b367a1d0fed87baf359f9dd9e6442a3b
              "lody/rate_limits/update" => {
                  let rate_limits = crate::rate_limits::extract_rate_limits_array(&params);
 diff --git a/apps/cli-rs/crates/lody-agent/src/session/reader_tests.rs b/apps/cli-rs/crates/lody-agent/src/session/reader_tests.rs
-index adbfcee726e2219bcfb89a4b45b5ad745cd03825..a158135e92bb537dcf6a2be73085759fa7356f11 100644
+index adbfcee726e2219bcfb89a4b45b5ad745cd03825..72f1804eae1142a78db9a4317631ff41a94700e7 100644
 --- a/apps/cli-rs/crates/lody-agent/src/session/reader_tests.rs
 +++ b/apps/cli-rs/crates/lody-agent/src/session/reader_tests.rs
-@@ -2071,3 +2071,223 @@ send({ jsonrpc: '2.0', id: msg.id, result: {} });
+@@ -169,6 +169,78 @@ fn inbound_rpc_pool_bounds_os_threads_under_concurrent_burst() {
+     assert!(pool.active_worker_count() <= MAX_INBOUND_RPC_WORKERS);
+ }
+ 
++#[test]
++fn strict_history_stops_at_its_resume_reply_before_the_next_frame() {
++    for (adapter, strict) in [("builtin:omp", true), ("builtin:claude", false)] {
++        let (rpc, _sink, _temp) = spawn_idle_rpc(false);
++        let (tx, rx) = mpsc::channel();
++        let (list_tx, list_rx) = mpsc::channel();
++        {
++            let mut state = rpc.state.lock();
++            *state = ConnState::new(adapter);
++            for (id, method, sender) in [(1, "session/list", list_tx), (2, "session/resume", tx)] {
++                state.pending_rpc.waiters.insert(
++                    RpcId::Uint(id),
++                    super::super::rpc::PendingRpcWaiter {
++                        method: method.into(),
++                        tx: sender,
++                    },
++                );
++            }
++        }
++        let updates = Arc::new(Mutex::new(Vec::new()));
++        let observed = Arc::clone(&updates);
++        let callbacks = ReaderCallbacks {
++            on_history_update: Some(Arc::new(move |params| observed.lock().push(params))),
++            ..ReaderCallbacks::default()
++        };
++        let frame = |id: &str, update: Value| json!({"method":"session/update","params":{"sessionId":id,"update":update}});
++        let frames = [
++            json!({"id":1,"result":{}}),
++            frame(
++                "root",
++                json!({"sessionUpdate":"subagent_update","sessionId":"child"}),
++            ),
++            json!({"id":99,"result":{}}),
++            frame("root", json!({"sessionUpdate":"replay_complete"})),
++            frame(
++                "root",
++                json!({"sessionUpdate":"state_update","state":"idle"}),
++            ),
++            json!({"id":"2","result":{"sessionId":"root"}}),
++            frame("child", json!({"sessionUpdate":"replay_complete"})),
++            frame(
++                "root",
++                json!({"sessionUpdate":"subagent_update","sessionId":"live"}),
++            ),
++        ];
++        // No waiting thread runs until the whole burst has been consumed.
++        let input = frames
++            .iter()
++            .map(Value::to_string)
++            .collect::<Vec<_>>()
++            .join("\n");
++        let pool = InboundRpcPool::new();
++        run_stdout_reader_with_limit(
++            input.as_bytes(),
++            &rpc,
++            &callbacks,
++            &pool,
++            MAX_ACP_STDOUT_LINE_BYTES,
++        );
++        assert_eq!(list_rx.try_recv().unwrap().unwrap(), json!({}));
++        assert_eq!(rx.try_recv().unwrap().unwrap(), json!({"sessionId":"root"}));
++        let count = if strict { 3 } else { 5 };
++        let expected = frames
++            .iter()
++            .filter_map(|f| f.get("params").cloned())
++            .take(count)
++            .collect::<Vec<_>>();
++        assert_eq!(*updates.lock(), expected, "{adapter}");
++        rpc.shutdown();
++    }
++}
++
+ #[test]
+ fn acp_invalid_params_and_unavailable_classify_distinctly() {
+     // 1. Outbound JSON-RPC -32602 (InvalidParams) -> ClientInvalid / InvalidInput / Report (not Retry).
+@@ -2071,3 +2143,223 @@ send({ jsonrpc: '2.0', id: msg.id, result: {} });
              .expect("parse closed");
      assert_eq!(closed, json!({ "sessionId": "agy-s1" }));
  }

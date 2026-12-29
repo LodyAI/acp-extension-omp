@@ -61,6 +61,8 @@
 
 - OpenAI、Azure OpenAI 和 Codex 的 Responses 请求发出后，如果没有可信的输入、输出计数，就保留未知标记。重试、断流与 WebSocket 关闭也不能凭初始值记一笔零。
 
+- 严格 V2 独立历史读取在 stdout 读线程收到对应恢复成功回复后停止收录。实时子任务不会污染已经完整的历史，回复后的迟到标记也不能填补不完整的历史。
+
 ## 下载、校验和撤回
 
 在 GitHub 打开补丁并下载原始文件。以下命令在本目录执行，`OMP_REPO`、`LODY_REPO` 指向各自基线的独立干净检出。先核对摘要和目标仓库，再选择是否应用。
@@ -69,7 +71,7 @@
 set -eu
 D="$PWD"
 echo 'bdd45d7b38c964c6399a35a3a8fe3f349830b4aa1f2f9411a30596b38efabe0f  02-oh-my-pi.patch' | shasum -a 256 -c -
-echo 'b124aa5eefc2b36d03565725efd98c1b206fbd9834898c2449de1e3d4de177a1  03-lody.patch' | shasum -a 256 -c -
+echo '2d70b8b4555d4923f199780bb22acfcee3fb09bc4624af76a6241b65dfc1ff83  03-lody.patch' | shasum -a 256 -c -
 test "$(git -C "$OMP_REPO" rev-parse HEAD)" = b5d5c0788df0edc83b960a1765eae2158de9b53e
 test "$(git -C "$LODY_REPO" rev-parse HEAD)" = d529a1007de0fb8316498d461b497c9d8c296c66
 git -C "$OMP_REPO" apply --check "$D/02-oh-my-pi.patch"
