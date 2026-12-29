@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { platform, arch, release } from "node:os";
 import { withStockRuntime } from "./stock-runtime.mjs";
+import { SerialProbe } from "./stock-queue.mjs";
 import { counters, classify, sleepApproval } from "./stock-evidence.mjs";
 
 // A synthetic marker, never added to the text. The ordinary RPC prompt does
@@ -127,6 +128,40 @@ async function repeat({ model, run, open }, withKey) {
   }
 }
 
+async function serial({ model, run, open }) {
+  return run(async (peer) => {
+    const { rpc } = peer;
+    const { sessionFile } = await open(rpc);
+    const start = model.count;
+    let id = 0;
+    const lane = new SerialProbe(sessionFile, (message) => send(peer, "serial-" + ++id, message),
+      () => rpc.request("abort"));
+    try {
+      const stream = model.hold();
+      const first = lane.submit(sessionFile, "hold");
+      // Observe a failure even if it precedes the first streamed byte.
+      await Promise.race([stream.started, first.then(() => { throw new Error("Early terminal"); })]);
+      const submit = () => lane.submit(sessionFile, "identical");
+      const stale = Promise.allSettled([submit(), submit()]);
+      const waiting = (await rpc.request("get_state")).queuedMessages.followUp.length;
+      const stopping = lane.cancel(sessionFile);
+      const fresh = Promise.all([submit(), submit()]);
+      const [cancelled, previous, , delivered] = await Promise.all([first, stale, stopping, fresh]);
+      await stream.closed;
+      const rows = await history(rpc);
+      assert((await rpc.request("get_state")).sessionFile === sessionFile);
+      assert(waiting === 0 && cancelled.status === "aborted" && rows.ids.length === 3 && new Set(rows.ids).size === 3);
+      assert(previous.every((t) => t.status === "rejected" && t.reason.code === -32800));
+      assert(delivered.every((t) => t.status === "completed") && model.count - start === 3);
+      return { waitingInOMP: waiting, cancellation: cancelled.status,
+        withdrawn: previous.length, freshCompletions: delivered.length,
+        users: rows.ids.length, requests: model.count - start };
+    } finally {
+      lane.close();
+    }
+  });
+}
+
 async function approvalAndWake({ model, run, open }) {
   return run(async (peer) => {
     const { rpc, event } = peer;
@@ -193,7 +228,7 @@ try {
     const result = { version: fixture.version, sha256: fixture.sha256, profile: fixture.profile,
       node: process.version, os: [platform(), release(), arch()].join("/") };
     for (const [name, scenario] of Object.entries({
-      nativeQueue, approvalAndWake,
+      nativeQueue, serial, approvalAndWake,
       interruptedInQueue: (f) => interrupt(f, true), interruptedAfterInsert: (f) => interrupt(f, false),
       unkeyed: (f) => repeat(f, false), sameKey: (f) => repeat(f, true), commandAndMeter,
     })) {

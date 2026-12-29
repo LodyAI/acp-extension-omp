@@ -45,11 +45,12 @@ npm run probe:stock -- /absolute/path/to/omp
 
 `scripts/stock-preflight.mjs` 构造临时工作区、HOME 和本机回环模型，复用适配器的 RPC 传输。
 每次只运行一个 OMP。中断试验会强制结束探针自己创建的进程组，再重开同一文件并核验原生 ID。
-排队和重启对照会故意提交同文的合成输入。中断试验恢复后只查询，生产适配器不自动重发。
+排队、串行和重启对照会故意提交同文的合成输入。中断试验恢复后只查询，生产适配器不自动重发。
 工具调用完全由本地夹具产生。一次在审批中停止，另一次只允许与指定调用 ID、标题和单次批准选项
 完全匹配的 `sleep 0.6`。其他审批不放行。
 
-- `nativeQueue` 对比 ACK、原生队列、持久条目数和撤回结果。
+- `nativeQueue` 对比 ACK、原生队列、持久条目数和撤回结果。`serial` 在探针侧暂存同文提交，
+  取消前的两条须撤回，之后的两条须各完成一次。此实验不改变 V1 的忙时拒绝规则。
 - `interruptedInQueue` 和 `interruptedAfterInsert` 比较中断前后的用户条目以及是否自动请求模型。
   `sameKey` 仅测试把额外的 `idempotencyKey` 透传给普通 RPC prompt。它不属于这里对照的官方 RPC 入参，
   结果不能当作一次 ACP v2 端到端同键重试。无键场景另测。
