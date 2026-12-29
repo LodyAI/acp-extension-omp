@@ -41,7 +41,15 @@ export function startingModel(raw: unknown, supported: boolean) {
 const name = (item: z.infer<typeof model>) => item.provider + "/" + item.id;
 // Resolve only workspace spellings (e.g. /tmp and /private/tmp). Never resolve a sessionFile.
 export async function sameWorkspace(actual: string, expected: string) {
-  return isAbsolute(actual) && (actual === expected || (await realpath(actual)) === (await realpath(expected)));
+  if (!isAbsolute(actual) || !isAbsolute(expected)) return false;
+  if (actual === expected) return true;
+  try {
+    const [requested, workspace] = await Promise.all([realpath(actual), realpath(expected)]);
+    return requested === workspace;
+  } catch {
+    // A dangling or inaccessible alias cannot identify this workspace.
+    return false;
+  }
 }
 async function catalog(rpc: NativeRpc, root: Root | undefined, cwd: string) {
   const fields = root ? { sessionFile: root.sessionFile, sessionId: root.sessionId } : {};

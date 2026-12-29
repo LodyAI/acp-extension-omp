@@ -136,7 +136,7 @@ export function createConnection(rpc: NativeRpc, cwd: string) {
       safe(async () => {
         if (params.cursor != null || (params.cwd != null && !isAbsolute(params.cwd)))
           throw acp.RequestError.invalidParams();
-        if (params.cwd != null && params.cwd !== cwd) return { sessions: [] };
+        if (params.cwd != null && !(await sameWorkspace(params.cwd, cwd))) return { sessions: [] };
         return {
           sessions: (await list()).map((item) => ({
             sessionId: item.sessionFile,
@@ -150,7 +150,7 @@ export function createConnection(rpc: NativeRpc, cwd: string) {
       safe(async () => {
         controls("session/options");
         if (params.additionalDirectories?.length || !isAbsolute(params.cwd)) throw acp.RequestError.invalidParams();
-        if (params.cwd !== cwd) {
+        if (!(await sameWorkspace(params.cwd, cwd))) {
           if (params.sessionId != null) throw acp.RequestError.sessionNotFound(params.sessionId);
           throw acp.RequestError.invalidParams();
         }
@@ -179,7 +179,7 @@ export function createConnection(rpc: NativeRpc, cwd: string) {
     .onRequest("session/new", ({ params, client, requestId }) =>
       exclusive(async () => {
         validateSetup(params);
-        if (params.cwd !== cwd) throw acp.RequestError.invalidParams();
+        if (!(await sameWorkspace(params.cwd, cwd))) throw acp.RequestError.invalidParams();
         const selection = startingModel(params.configOptions, !!rpc.supportsWorkspaceControls);
         if (session) throw acp.RequestError.invalidRequest();
         changed.parse(await rpc.request("new_session"));
@@ -200,22 +200,27 @@ export function createConnection(rpc: NativeRpc, cwd: string) {
         const { sessionId, replayFrom } = params;
         const selection = startingModel(params.configOptions, !!rpc.supportsWorkspaceControls);
         if (replayFrom != null && replayFrom.type !== "start") throw acp.RequestError.invalidParams();
-        if (params.cwd !== cwd) throw acp.RequestError.sessionNotFound(sessionId);
         if (session) {
           const bound = session;
           if (bound.id !== sessionId) throw acp.RequestError.sessionNotFound(sessionId);
-          if (replayFrom) activation.onReply(requestId, bound.children.beginReplay());
+          // Reserve the replay before resolving a directory alias. Native
+          // updates can arrive while either filesystem or catalog I/O waits.
           await bound.open(
             true,
             replayFrom != null,
-            async () =>
-              (await list()).some(
+            async () => {
+              if (!(await sameWorkspace(params.cwd, cwd))) return false;
+              const allowed = (await list()).some(
                 (entry) => entry.sessionFile === sessionId && bound.identity.sessionId === entry.sessionId,
-              ),
+              );
+              if (allowed && replayFrom) activation.onReply(requestId, bound.children.beginReplay());
+              return allowed;
+            },
             selection,
           );
           return bound.settings;
         }
+        if (!(await sameWorkspace(params.cwd, cwd))) throw acp.RequestError.sessionNotFound(sessionId);
         const entry = (await list()).find((item) => item.sessionFile === sessionId);
         if (!entry) throw acp.RequestError.sessionNotFound(sessionId);
         changed.parse(
