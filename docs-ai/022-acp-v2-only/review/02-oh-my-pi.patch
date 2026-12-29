@@ -118,15 +118,16 @@ index 0ceebc31ad1a7d0f6c2c24f32fe89208654fbb82..48994a03648fc406d029fb6adf1aa4c1
  
  - `{ id?, type: "prompt", message: string, images?: ImageContent[], streamingBehavior?: "steer" | "followUp" }`
 diff --git a/packages/ai/CHANGELOG.md b/packages/ai/CHANGELOG.md
-index 8fc13ea197c261e7e1ae231d078b8d6c523559dd..453e8474f4ad2ba5b2b1d6cbb4dd7e30a073d350 100644
+index 8fc13ea197c261e7e1ae231d078b8d6c523559dd..f0b72f204c94dd21874fdf49f057938107a48cf3 100644
 --- a/packages/ai/CHANGELOG.md
 +++ b/packages/ai/CHANGELOG.md
-@@ -2,6 +2,11 @@
+@@ -2,6 +2,12 @@
  
  ## [Unreleased]
  
 +### Fixed
 +
++- Responses failures that report complete usage now retain the same token and cost accounting as completed responses.
 +- OpenAI, Azure OpenAI and Codex Responses now flag absent or incomplete token counts after dispatch, including interrupted requests.
 +- OpenAI-compatible chat completions now flag missing token counts after request dispatch, including failures before the first token, and preserve explicitly reported zero usage.
 +
@@ -146,7 +147,7 @@ index 665aad18f0615cfe2f6cf2c917a1513769a1f2ab..078f2760b7e434a9cbf92a6f5f7e01ce
  						url,
  						headers: headersWithTimeout,
 diff --git a/packages/ai/src/providers/openai-codex-responses.ts b/packages/ai/src/providers/openai-codex-responses.ts
-index b7ccbe72dc224dde3293e3b679d28f746e3beda1..35ba8bcd7fa71254b1d470aa4d1ac1b80399cdfb 100644
+index b7ccbe72dc224dde3293e3b679d28f746e3beda1..37f898fe47517bf63da5c9b2abee2b23c4f12c21 100644
 --- a/packages/ai/src/providers/openai-codex-responses.ts
 +++ b/packages/ai/src/providers/openai-codex-responses.ts
 @@ -793,6 +793,7 @@ interface CodexRequestContext {
@@ -201,7 +202,68 @@ index b7ccbe72dc224dde3293e3b679d28f746e3beda1..35ba8bcd7fa71254b1d470aa4d1ac1b8
  		return requestSetup.wrapCodexSseStream(
  			await openCodexSseEventStream(
  				requestContext.url,
-@@ -3368,7 +3376,7 @@ class CodexStreamProcessor {
+@@ -2561,6 +2569,7 @@ class CodexStreamProcessor {
+ 		}
+ 
+ 		if (eventType === "error" || eventType === "response.failed") {
++			if (eventType === "response.failed") this.#recordUsage(asRecord(rawEvent.response));
+ 			throw createCodexProviderStreamError(rawEvent);
+ 		}
+ 
+@@ -2835,22 +2844,34 @@ class CodexStreamProcessor {
+ 		}
+ 	}
+ 
++	#recordUsage(response: object | null | undefined): void {
++		const { runtime, model, output } = this;
++		const usage = response && "usage" in response ? parseCodexResponseUsage(response.usage) : undefined;
++		const serviceTier = response && "service_tier" in response ? parseServiceTier(response.service_tier) : undefined;
++		populateResponsesUsageFromResponse(output, usage);
++		recordCodexTurnUsageDiagnostics(runtime.websocketState, usage, output.usage);
++		calculateCost(model, output.usage, output.timestamp);
++		output.serviceTier = applyCodexServiceTierPricing(
++			model,
++			output.usage,
++			serviceTier,
++			runtime.requestBodyForState.service_tier,
++		);
++	}
++
+ 	#handleResponseCompleted(rawEvent: Record<string, unknown>): void {
+ 		const { runtime, model, output } = this;
+ 		runtime.sawTerminalEvent = true;
+ 		const rawResponse = rawEvent.response;
+ 		const response = rawResponse && typeof rawResponse === "object" ? rawResponse : undefined;
+ 		const responseId = response && "id" in response && typeof response.id === "string" ? response.id : undefined;
+-		const usage = response && "usage" in response ? parseCodexResponseUsage(response.usage) : undefined;
+-		const serviceTier = response && "service_tier" in response ? parseServiceTier(response.service_tier) : undefined;
+ 		const status = response && "status" in response ? parseCodexResponseStatus(response.status) : undefined;
+ 		const endTurn = response && "end_turn" in response ? response.end_turn : undefined;
+ 
+-		populateResponsesUsageFromResponse(output, usage);
++		this.#recordUsage(response);
+ 		if (response && "input_transformations" in response) {
+ 			recordResponsesInputTransformations(output, response.input_transformations);
+ 		}
+-		recordCodexTurnUsageDiagnostics(runtime.websocketState, usage, output.usage);
+ 		if (responseId) {
+ 			output.responseId = responseId;
+ 		}
+@@ -2905,13 +2926,6 @@ class CodexStreamProcessor {
+ 			hasExecutableIncompleteResponsesToolCalls(output);
+ 		finalizePendingResponsesToolCalls(output);
+ 
+-		calculateCost(model, output.usage, output.timestamp);
+-		output.serviceTier = applyCodexServiceTierPricing(
+-			model,
+-			output.usage,
+-			serviceTier,
+-			runtime.requestBodyForState.service_tier,
+-		);
+ 		output.stopReason = mapOpenAIResponsesStopReason(steered ? "completed" : status);
+ 		promoteResponsesToolUseStopReason(
+ 			output,
+@@ -3368,7 +3382,7 @@ class CodexStreamProcessor {
  		resetOutputState(this.output);
  		this.firstTokenTime = undefined;
  		if (this.requestSetup.requestAbortController.signal.aborted) {
@@ -210,7 +272,7 @@ index b7ccbe72dc224dde3293e3b679d28f746e3beda1..35ba8bcd7fa71254b1d470aa4d1ac1b8
  		}
  		await scheduler.wait(CODEX_RETRY_DELAY_MS * this.runtime.providerRetryAttempt, {
  			signal: this.requestSetup.requestSignal,
-@@ -3470,7 +3478,11 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
+@@ -3470,7 +3484,11 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
  			stopReason: "stop",
  			timestamp: Date.now(),
  		};
@@ -296,7 +358,7 @@ index df164fcda87001e640ef3f5ba08cd8757f378df8..2b52bb02ffdbde0eaa2275cebb93afb4
  		...(premiumRequests !== undefined ? { premiumRequests } : {}),
  	};
 diff --git a/packages/ai/src/providers/openai-responses.ts b/packages/ai/src/providers/openai-responses.ts
-index e03de0a2701f376880f349ffe6aab8def8ac8863..14e5b061fca0aaae114b6c0431275555e30f848c 100644
+index e03de0a2701f376880f349ffe6aab8def8ac8863..1958bc6f7744a26f009f1ae56e3a3dbf99bc6158 100644
 --- a/packages/ai/src/providers/openai-responses.ts
 +++ b/packages/ai/src/providers/openai-responses.ts
 @@ -1068,11 +1068,14 @@ const streamOpenAIResponsesOnce = (
@@ -314,6 +376,15 @@ index e03de0a2701f376880f349ffe6aab8def8ac8863..14e5b061fca0aaae114b6c0431275555
  					const { events, response, requestId } = await postOpenAIStream<ResponseStreamEvent>({
  						url: requestUrl,
  						headers: headersWithTimeout,
+@@ -1338,7 +1341,7 @@ const streamOpenAIResponsesOnce = (
+ 					}
+ 				} catch (error) {
+ 					if (error instanceof OpenAIResponsesRequestRejection) {
+-						throwOpenAIResponsesEventError(error.event, output, model.provider);
++						throwOpenAIResponsesEventError(error.event, output, model, options?.serviceTier);
+ 					}
+ 					throw error;
+ 				}
 @@ -1598,7 +1601,7 @@ const streamOpenAIResponsesOnce = (
  					output.errorId = undefined;
  					output.stopDetails = undefined;
@@ -324,7 +395,7 @@ index e03de0a2701f376880f349ffe6aab8def8ac8863..14e5b061fca0aaae114b6c0431275555
  					output.stopReason = "stop";
  					output.duration = undefined;
 diff --git a/packages/ai/src/providers/openai-shared.ts b/packages/ai/src/providers/openai-shared.ts
-index dfbe662d695a706e11302a1b444de0b78f1f6b3c..770000140480a19326f38849520b854bbc63d1c3 100644
+index dfbe662d695a706e11302a1b444de0b78f1f6b3c..1e9e146fbec0de58e6a10cbe360621e797c7541b 100644
 --- a/packages/ai/src/providers/openai-shared.ts
 +++ b/packages/ai/src/providers/openai-shared.ts
 @@ -604,6 +604,10 @@ export interface OpenAIUsageAccounting {
@@ -338,7 +409,34 @@ index dfbe662d695a706e11302a1b444de0b78f1f6b3c..770000140480a19326f38849520b854b
  export function calculateOpenAIUsageAccounting(accounting: OpenAIUsageAccountingInput): OpenAIUsageAccounting {
  	const cacheWriteTokens = accounting.cacheWriteOpenRouter ?? accounting.cacheWriteDeepSeek ?? 0;
  	const isDeepSeekUsage =
-@@ -5199,9 +5203,29 @@ export function populateResponsesUsageFromResponse(
+@@ -4797,16 +4801,7 @@ export async function processResponsesStream<TApi extends Api>(
+ 				applyCopilotUsageFrame(output.usage, terminalEvent);
+ 			}
+ 			recordResponsesInputTransformations(output, response?.input_transformations);
+-			calculateCost(model, output.usage, output.timestamp);
+-			applyProviderReportedCost(model, output.usage, response?.usage);
+-			const echo = (response as { service_tier?: unknown } | undefined)?.service_tier;
+-			output.serviceTier = applyOpenAIResponsesServiceTierCost(
+-				model,
+-				output.usage,
+-				echo,
+-				options?.requestServiceTier,
+-				output.serviceTier,
+-			);
++			priceResponsesUsage(output, model, response, options?.requestServiceTier);
+ 			output.stopReason = mapOpenAIResponsesStopReason(response?.status);
+ 			const nativeError = getNativeFinishReasonError(
+ 				(response as { native_finish_reason?: unknown } | undefined)?.native_finish_reason,
+@@ -4854,7 +4849,7 @@ export async function processResponsesStream<TApi extends Api>(
+ 		} else if (event.type === "error") {
+ 			throwOpenAIResponsesEventError(event, output, model.provider);
+ 		} else if (event.type === "response.failed") {
+-			throwOpenAIResponsesEventError(event, output, model.provider);
++			throwOpenAIResponsesEventError(event, output, model, options?.requestServiceTier);
+ 		}
+ 	}
+ }
+@@ -5199,9 +5194,29 @@ export function populateResponsesUsageFromResponse(
  		| null
  		| undefined,
  ): void {
@@ -369,7 +467,7 @@ index dfbe662d695a706e11302a1b444de0b78f1f6b3c..770000140480a19326f38849520b854b
  	const reportedInputTokens = usage.input_tokens ?? 0;
  	const reportedOutputTokens = usage.output_tokens ?? 0;
  	const reportedCachedTokens = details?.cached_tokens ?? usage.prompt_cache_hit_tokens ?? 0;
-@@ -5224,15 +5248,22 @@ export function populateResponsesUsageFromResponse(
+@@ -5224,15 +5239,22 @@ export function populateResponsesUsageFromResponse(
  		outputTokens: Math.max(0, reportedOutputTokens - (primaryIncludesOrchestration ? orchestrationOutputTokens : 0)),
  		cachedTokens: Math.max(0, reportedCachedTokens - (primaryIncludesOrchestration ? orchestrationInputCached : 0)),
  		reasoningTokens: outputDetails?.reasoning_tokens ?? 0,
@@ -396,7 +494,7 @@ index dfbe662d695a706e11302a1b444de0b78f1f6b3c..770000140480a19326f38849520b854b
  	if (orchestrationTotal > 0) {
  		accounting.orchestration = {
  			...(orchestrationInput > 0 ? { input: orchestrationInput } : {}),
-@@ -5248,6 +5279,7 @@ export function populateResponsesUsageFromResponse(
+@@ -5248,6 +5270,7 @@ export function populateResponsesUsageFromResponse(
  	const premiumRequests = output.usage.premiumRequests;
  	output.usage = {
  		...accounting,
@@ -404,6 +502,55 @@ index dfbe662d695a706e11302a1b444de0b78f1f6b3c..770000140480a19326f38849520b854b
  		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
  	};
  	if (premiumRequests !== undefined) {
+@@ -5391,12 +5414,33 @@ export function isOpenAIResponsesRefusedEncryptedReasoningError(error: unknown):
+ 	);
+ }
+ 
++// A failed terminal event can still carry authoritative token counts. Use
++// the ordinary provider price and tier logic, never the parser's zero-filled cost.
++function priceResponsesUsage(
++	output: AssistantMessage,
++	model: Model,
++	response: { usage?: unknown; service_tier?: unknown } | undefined,
++	requested?: ServiceTier,
++): void {
++	calculateCost(model, output.usage, output.timestamp);
++	applyProviderReportedCost(model, output.usage, response?.usage);
++	output.serviceTier = applyOpenAIResponsesServiceTierCost(
++		model,
++		output.usage,
++		response?.service_tier,
++		requested,
++		output.serviceTier,
++	);
++}
++
+ /** Preserve one error/usage mapping for ordinary processing and pre-generation validation negotiation. */
+ export function throwOpenAIResponsesEventError(
+ 	event: ResponseStreamEvent,
+ 	output: AssistantMessage,
+-	provider: string,
++	source: string | Model,
++	requested?: ServiceTier,
+ ): never {
++	const provider = typeof source === "string" ? source : source.provider;
+ 	const envelope = event as unknown as Record<string, unknown>;
+ 	if (event.type === "error") {
+ 		const error = isRecord(envelope.error) ? envelope.error : envelope;
+@@ -5408,7 +5452,12 @@ export function throwOpenAIResponsesEventError(
+ 		);
+ 	}
+ 	const response = isRecord(envelope.response) ? envelope.response : undefined;
+-	if (event.type === "response.failed") populateResponsesUsageFromResponse(output, event.response?.usage);
++	if (event.type === "response.failed") {
++		populateResponsesUsageFromResponse(output, event.response?.usage);
++		if (typeof source !== "string" && !output.usage.tokensMissing) {
++			priceResponsesUsage(output, source, event.response, requested);
++		}
++	}
+ 	const statusDetails = isRecord(response?.status_details) ? response.status_details : undefined;
+ 	const error = isRecord(response?.error)
+ 		? response.error
 diff --git a/packages/ai/test/openai-completions-error-finish-reason.test.ts b/packages/ai/test/openai-completions-error-finish-reason.test.ts
 index d4a8c63b9f46f329c40e9cf2f0cd4a4a6e1e93e7..6ea886ce8b9d5176ca867f78d522970604b88674 100644
 --- a/packages/ai/test/openai-completions-error-finish-reason.test.ts
@@ -515,10 +662,10 @@ index 680f084fa7412af17a112b95c03573516b25b567..c3dbe237799041a57cabb0f97095935e
  		expect(result.ttft).toBeUndefined();
 diff --git a/packages/ai/test/openai-responses-usage.test.ts b/packages/ai/test/openai-responses-usage.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..05dbf3d2e91a5989f16193252ae3385ef9414746
+index 0000000000000000000000000000000000000000..fa77635d70d7fbc0c0dfcdc749a534a64db23dfc
 --- /dev/null
 +++ b/packages/ai/test/openai-responses-usage.test.ts
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,138 @@
 +import { describe, expect, it } from "bun:test";
 +import { streamAzureOpenAIResponses } from "@oh-my-pi/pi-ai/providers/azure-openai-responses";
 +import { streamOpenAICodexResponses } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
@@ -539,7 +686,7 @@ index 0000000000000000000000000000000000000000..05dbf3d2e91a5989f16193252ae3385e
 +	name: model.name,
 +	input: ["text"],
 +	reasoning: false,
-+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
++	cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
 +	contextWindow: 8192,
 +	maxTokens: 2048,
 +});
@@ -551,7 +698,7 @@ index 0000000000000000000000000000000000000000..05dbf3d2e91a5989f16193252ae3385e
 +			azureBaseUrl: baseUrl,
 +		}).result(),
 +	Codex: opts =>
-+		streamOpenAICodexResponses(createSseTestModel(baseUrl), userContext(), {
++		streamOpenAICodexResponses({ ...createSseTestModel(baseUrl), cost: azure.cost }, userContext(), {
 +			...opts,
 +			apiKey: createCodexTestToken(),
 +			codexSseMaxAttempts: 1,
@@ -603,6 +750,26 @@ index 0000000000000000000000000000000000000000..05dbf3d2e91a5989f16193252ae3385e
 +				expect(result.stopReason).toBe("error");
 +				expect(result.usage.tokensMissing).toBe(true);
 +			}
++		});
++
++		it("prices complete usage on a failed response without turning the failure into a success", async () => {
++			const usage = {
++				input_tokens: 6,
++				output_tokens: 4,
++				total_tokens: 10,
++				output_tokens_details: { reasoning_tokens: 3 },
++			};
++			const { result: success } = await run(frames(usage));
++			const failed = {
++				type: "response.failed",
++				response: { status: "failed", usage, error: { code: "invalid_request_error", message: "invalid" } },
++			};
++			const { result, calls } = await run([...frames().slice(0, -1), failed]);
++			expect(calls).toBe(1);
++			expect(result.stopReason).toBe("error");
++			expect(success.usage.cost.total).toBeGreaterThan(0);
++			expect(result.usage.tokensMissing).toBeUndefined();
++			expect(result.usage).toMatchObject({ input: 6, output: 4, reasoningTokens: 3, cost: success.usage.cost });
 +		});
 +
 +		it("preserves reported zeros, counts with no details, and the reasoning subset", async () => {
