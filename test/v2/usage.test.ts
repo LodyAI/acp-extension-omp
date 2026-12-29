@@ -16,6 +16,51 @@ const terminal = (messageId: string, model: string, time: string, input: number)
 const first = terminal("a", "A", "2026-12-25T23:59:00+08:00", 3);
 const second = terminal("b", "B", "2026-12-26T00:01:00+08:00", 5);
 
+it.each([undefined, 0, 8, 10])("conserves total output with %s reported reasoning tokens", (reasoning) => {
+  const event = terminal("r", "A", "2026-12-25T23:59:00+08:00", 5);
+  const meter = new LiveUsage("/file");
+  const frame = {
+    ...event,
+    message: {
+      ...event.message,
+      usage: { ...event.message.usage, output: 10, reasoningTokens: reasoning, cost: { total: 0.03 } },
+    },
+  };
+  const result = meter.observe(frame)!;
+  for (const row of [
+    result.usage,
+    result.modelUsage!["mock/A"],
+    result.delta!.usage,
+    result.delta!.modelUsage["mock/A"],
+  ]) {
+    expect(row.outputTokens).toBe(10 - (reasoning ?? 0));
+    expect(row.reasoningOutputTokens).toBe(reasoning);
+    expect(row.outputTokens + (row.reasoningOutputTokens ?? 0)).toBe(10);
+    expect(row.costUSD).toBe(0.03);
+  }
+  expect(meter.observe(frame)).toBeUndefined();
+});
+
+it("rejects an impossible breakdown without consuming the message id or inflating the next model delta", () => {
+  const meter = new LiveUsage("/file");
+  const entry = (event: ReturnType<typeof terminal>, out: number, reasoning?: number) => ({
+    ...event,
+    message: { ...event.message, usage: { ...event.message.usage, output: out, reasoningTokens: reasoning } },
+  });
+  expect(meter.observe(entry(first, 3, 4))).toBeUndefined();
+  expect(meter.incomplete).toBe(true);
+  expect(meter.observe(entry(first, 3, 2))?.usage).toMatchObject({ outputTokens: 1, reasoningOutputTokens: 2 });
+  const next = meter.observe(entry(second, 7))!;
+  expect(next.modelUsage?.["mock/A"]).toMatchObject({ outputTokens: 1, reasoningOutputTokens: 2 });
+  expect(next.delta?.usage).not.toHaveProperty("reasoningOutputTokens");
+  expect(next.delta?.usage.outputTokens).toBe(7);
+  const mixed = meter.observe(entry({ ...first, messageId: "c" }, 4))!;
+  expect(mixed.usage).not.toHaveProperty("reasoningOutputTokens");
+  expect(mixed.delta?.modelUsage?.["mock/A"]).not.toHaveProperty("reasoningOutputTokens");
+  expect(mixed.modelUsage?.["mock/A"]).toMatchObject({ outputTokens: 5, reasoningOutputTokens: 2 });
+  expect(mixed.modelUsage?.["mock/B"]).not.toHaveProperty("reasoningOutputTokens");
+});
+
 it("keeps a single cumulative scope with distinct completion instants and disjoint deltas", () => {
   const meter = new LiveUsage("/file");
   const a = meter.observe(first);

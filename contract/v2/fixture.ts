@@ -174,7 +174,15 @@ export class Model {
         ],
       });
       send({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] });
-      send({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } });
+      send({
+        choices: [],
+        usage: {
+          prompt_tokens: 10,
+          completion_tokens: 5,
+          total_tokens: 15,
+          completion_tokens_details: { reasoning_tokens: 2 },
+        },
+      });
       response.end("data: [DONE]\n\n");
       return;
     }
@@ -190,7 +198,15 @@ export class Model {
       if (response.destroyed) return;
     }
     send({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] });
-    send({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } });
+    send({
+      choices: [],
+      usage: {
+        prompt_tokens: 10,
+        completion_tokens: 5,
+        total_tokens: 15,
+        completion_tokens_details: { reasoning_tokens: 2 },
+      },
+    });
     response.end("data: [DONE]\n\n");
   });
 

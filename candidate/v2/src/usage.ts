@@ -30,6 +30,7 @@ export type TimedUsage = SessionUsageUpdate & {
 export class LiveUsage {
   private readonly ledger = new SessionUsageAccumulator();
   private readonly seen = new Set<string>();
+  private readonly hasReasoningDetail = new Set<string>();
   incomplete = false;
 
   constructor(private readonly sessionId: string) {}
@@ -44,21 +45,44 @@ export class LiveUsage {
     const { message, messageId } = result.data;
     const completedAtMs = message.completedAt;
     if (this.seen.has(messageId)) return;
-    this.seen.add(messageId);
     const { usage } = message;
+    const model = message.provider + "/" + message.model;
+    // OMP counts reasoning inside output. Core and both Lody consumers add
+    // the two buckets, so they must be disjoint before accumulation.
+    const reasoning = usage.reasoningTokens;
+    if (reasoning !== undefined && reasoning > usage.output) {
+      this.incomplete = true;
+      return;
+    }
+    this.seen.add(messageId);
     const snapshot = this.ledger.update(this.sessionId, messageId, {
-      [message.provider + "/" + message.model]: {
+      [model]: {
         inputTokens: usage.input,
-        outputTokens: usage.output,
+        outputTokens: usage.output - (reasoning ?? 0),
         cacheReadInputTokens: usage.cacheRead,
         cacheCreationInputTokens: usage.cacheWrite,
-        ...(usage.reasoningTokens === undefined ? {} : { reasoningOutputTokens: usage.reasoningTokens }),
+        ...(reasoning === undefined ? {} : { reasoningOutputTokens: reasoning }),
         ...(usage.cost?.total === undefined ? {} : { costUSD: usage.cost.total }),
       },
     });
     if (!snapshot?.delta || !snapshot._meta?.lody) {
       this.incomplete = true;
       return;
+    }
+    // Core zero-fills absent counters in the returned copy. Preserve absence
+    // on this operation and in models with no reported breakdown so far.
+    if (reasoning === undefined) {
+      delete snapshot.usage.reasoningOutputTokens;
+      delete snapshot.delta.usage.reasoningOutputTokens;
+      delete snapshot.delta.modelUsage[model].reasoningOutputTokens;
+    } else {
+      this.hasReasoningDetail.add(model);
+    }
+    for (const [name, row] of Object.entries(snapshot.modelUsage ?? {})) {
+      if (!this.hasReasoningDetail.has(name)) {
+        delete row.reasoningOutputTokens;
+        delete snapshot.delta.modelUsage[name].reasoningOutputTokens;
+      }
     }
     return {
       ...snapshot,
@@ -67,7 +91,7 @@ export class LiveUsage {
           ...snapshot._meta.lody,
           completedAtMs,
           usageOperationId: messageId,
-          usageModel: message.provider + "/" + message.model,
+          usageModel: model,
         },
       },
     };

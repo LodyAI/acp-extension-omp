@@ -122,3 +122,5 @@ MCP 策略在 Lody。即使 RPC 有 `set_host_tools`，也不证明端到端授�
 - 更新于 2026-12-27：[单独打包 V2 候选](003-v2-candidate.md)，迁移基础体验并独立验证协作能力。 — 见 [004-collaboration.md](004-collaboration.md)
 
 - 更新于 2026-12-29：核对 V2 的工作区目录别名及精确文件身份 — 见 [005-workspace-paths.md](005-workspace-paths.md)
+
+- 更新于 2026-12-29：按 Core 定义拆分总输出与推理用量，避免重复计数 — 见 [006-output-usage.md](006-output-usage.md)

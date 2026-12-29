@@ -15,6 +15,7 @@ const timedUsage = z.object({
       usageOperationId: z.string(),
     }),
   }),
+  usage: z.object({ outputTokens: z.number(), reasoningOutputTokens: z.number().optional() }),
   modelUsage: z.record(z.string(), z.object({ inputTokens: z.number() })),
 });
 
@@ -139,6 +140,7 @@ export async function live(fixture: Fixture, stage: (name: string) => void) {
             assert.equal(samples.length, 1);
             assert.notEqual(samples[0]._meta.lody.usageScopeId, firstScope);
             assert.equal(samples[0].modelUsage["probe/probe-model"].inputTokens, 10);
+            assert.deepEqual(samples[0].usage, { outputTokens: 3, reasoningOutputTokens: 2 });
             stage("concurrent identical text");
             const twins = await Promise.all([
               agent.request("session/prompt", prompt("same")),
