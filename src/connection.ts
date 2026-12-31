@@ -2,13 +2,13 @@ import { stat } from "node:fs/promises";
 import type * as acp from "@agentclientprotocol/sdk";
 import { basename } from "node:path";
 import { z } from "zod";
-import { SessionUsageAccumulator, type SessionUsageUpdate } from "acp-extension-core";
+import { SessionUsageAccumulator, type LodySubagentEvent, type SessionUsageUpdate } from "acp-extension-core";
 
 import {
   goalAction, goalSnapshot, readGoal, verifyGoal,
   type GoalAction, type GoalRequest, type NativeGoal,
 } from "./goals.js";
-import { OmpSubagents } from "./subagents.js";
+import { OmpSubagents, SubagentHistory } from "./subagents.js";
 import { OmpDialogs, type DialogHost } from "./dialogs.js";
 import { OmpActivities } from "./activities.js";
 import { OmpRpcTransport, OmpUnsupportedCommand, type OmpStream } from "./rpc-transport.js";
@@ -16,6 +16,7 @@ import { OmpRpcTransport, OmpUnsupportedCommand, type OmpStream } from "./rpc-tr
 export type OmpHost = DialogHost & {
   update(notification: acp.SessionNotification): Promise<void>;
   usage(usage: SessionUsageUpdate): void | Promise<void>;
+  subagentEvent?(event: LodySubagentEvent): void | Promise<void>;
   failure(error: Error): void;
 };
 
@@ -242,6 +243,7 @@ export class OmpRpcConnection {
   private subagentSubscription?: boolean;
   private subagents?: OmpSubagents;
   private readonly seenTaskCalls = new Set<string>();
+  private readonly childHistory = new SubagentHistory();
   private sessionId = "";
   private nativeSessionId = "";
   private sessionGeneration = 0;
@@ -840,8 +842,9 @@ export class OmpRpcConnection {
   private async subscribeSubagents(): Promise<void> {
     if (!this.ready || this.subagentSubscription !== undefined) return;
     try {
-      const result = await this.rpc.request("set_subagent_subscription", { level: "progress" });
-      this.subagentSubscription = z.object({ level: z.literal("progress") }).safeParse(result).success;
+      const level = this.host.subagentEvent ? "events" : "progress";
+      const result = await this.rpc.request("set_subagent_subscription", { level });
+      this.subagentSubscription = z.object({ level: z.literal(level) }).safeParse(result).success;
     } catch (error) {
       if (!(error instanceof OmpUnsupportedCommand)) throw error;
       this.subagentSubscription = false;
@@ -893,7 +896,11 @@ export class OmpRpcConnection {
           }
           throw new Error("OMP selected a different session");
         }
-      }, (notification) => this.enqueueNotification(() => this.host.update(notification)));
+      }, (notification) => this.enqueueNotification(() => this.host.update(notification)),
+      this.host.subagentEvent ? {
+        history: this.childHistory,
+        send: (event) => this.enqueueNotification(() => this.host.subagentEvent!(event)),
+      } : undefined);
     }
     const restored = readGoal(current.goal);
     if (restored) {
@@ -993,6 +1000,10 @@ export class OmpRpcConnection {
       (typeof frame.sessionId === "string" && !!this.nativeSessionId &&
         frame.sessionId !== this.nativeSessionId && frame.sessionId !== this.sessionId) ||
       (hasOwn(frame, "sessionFile") && frame.sessionFile !== this.sessionId);
+    if (this.host.subagentEvent && (!this.subagents || wrongSession ||
+      (hasOwn(frame, "sessionId") && frame.sessionId !== this.nativeSessionId && frame.sessionId !== this.sessionId))) {
+      this.childHistory.unowned(frame, this.subagents);
+    }
     if (frame.type === "message_start" || frame.type === "message_update" || frame.type === "message_end") {
       if (!this.acceptMessage(frame, wrongSession)) return;
     } else if (wrongSession) return;

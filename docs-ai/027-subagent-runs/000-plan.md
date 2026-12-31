@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| **状态** | 已核对 |
+| **状态** | 已实现 |
 | **锚点日期** | 2026-12-31 |
 | **规格核对** | 2026-12-31，独立 reviewer `omp_review` 两轮核对，允许实现 027 两片。 |
 | **相关** | [017](../017-subagent-status-by-id/000-plan.md)、[012.009](../012-remaining-v1-gates/009-user-scope-decisions.md)、[Core 事件](https://github.com/LodyAI/acp-extension-core/blob/v0.4.0/src/subagent-emitter.ts)、[原生注册表](https://github.com/can1357/oh-my-pi/blob/v19.9.1/packages/coding-agent/src/modes/rpc/rpc-subagents.ts) |
@@ -73,3 +73,4 @@ OMP 19.9.1 的 task 工具能在父工具结束后、根回合尚未结算时启
 ## 修订记录
 
 - 更新于 2026-12-31：实现子代理生命周期、列表、取消和输出 — 见 [002-subagent-controls.md](002-subagent-controls.md)
+- 更新于 2026-12-31：实现协商后的 Core 运行事件 — 见 [003-subagent-events.md](003-subagent-events.md)

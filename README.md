@@ -17,7 +17,7 @@ does not bundle OMP, inspect credentials, or persist user session data.
 发布前，必须通过稳定版本矩阵（Release 1 的平台范围只有 macOS arm64，其他系统未验证、不声称支持）、
 独立维护者审核、可复现的运行时归档、公开校验和回读以及 Lody
 端到端验收。这些门禁记录在 `TESTING.md` 和
-`RELEASE.md` 中；已宣告 Lody usage、compaction、goal、subagents、resume、fork 和图片能力，load 能力宣告仍保持禁用。
+`RELEASE.md` 中；已宣告 Lody usage、compaction、goal、subagents、subagentEvents、resume、fork 和图片能力，load 能力宣告仍保持禁用。
 
 改这个仓库的 agent 先读 `AGENTS.md`。能力与发布边界仍以 `README.md`、
 `COMPATIBILITY.md`、`TESTING.md`、`RELEASE.md`、`MIGRATION.md` 为准；
@@ -115,7 +115,13 @@ HTML 表单、混合审批和无法完整表达的对话框会取消。此路径
 会自行发起续跑，早于客户端下一条控制。暂停不会撤销已经发出的请求。
 旧 OMP 缺少目标或结算字段时，拒绝该操作。
 
-子代理启动及终态通过 `_meta.lody.task` 报告。用 `_lody/subagents/list` 查本次激活中
+未协商运行事件时，子代理启动及终态通过 `_meta.lody.task` 报告。客户端提供
+`_meta.lody.subagentEvents: { version: 1 }` 时改用 `_lody/subagents/event`。
+该模式下每次运行有单独的 `runId`，与列表中的 `taskId` 相同。快照说明支持的取消、进度、
+公开文本流、工具状态和尾部读取。复用原生名字时无法归属的流标为 `outputIncomplete`，
+复用同一记录文件时无法隔离的跨运行读取会被拒绝。
+
+用 `_lody/subagents/list` 查本次激活中
 已观察到的子代理，`activeOnly` 只保留当前原生名单确认的运行项。持返回的 `taskId`
 调用 `_lody/subagents/cancel` 或 `_lody/subagents/output`。取消单个子代理不会主动停止父会话。
 输出只包含公开的助手文字。可选 `tail` 为尾部的 Unicode 码点数量，取值 1 到 65536，
@@ -128,7 +134,7 @@ HTML 表单、混合审批和无法完整表达的对话框会取消。此路径
 活动或目标通知发送失败会关闭连接。
 
 ACP initialize advertises `_meta.lody.usage: { version: 1 }`, `_meta.lody.compaction: { version: 1 }`, `_meta.lody.goal`,
-`_meta.lody.subagents`, `sessionCapabilities.resume`, `sessionCapabilities.fork` and
+`_meta.lody.subagents`, `_meta.lody.subagentEvents`, `sessionCapabilities.resume`, `sessionCapabilities.fork` and
 `promptCapabilities.image: true`. `loadSession` stays unadvertised: the method
 only switches to the exact native session and does not replay history, which
 ACP `session/load` requires. The advertised set has real-OMP evidence only on

@@ -1,3 +1,5 @@
+import { isLodySubagentEvent, type LodySubagentEvent } from "acp-extension-core";
+import type { OmpHost } from "../src/connection.js";
 import type { DialogHost } from "../src/dialogs.js";
 import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -50,7 +52,7 @@ type Peer = {
   exited: Promise<void>;
 };
 
-function peer(dialogs: DialogHost = {}): Peer {
+function peer(dialogs: DialogHost & Pick<OmpHost, "subagentEvent"> = {}): Peer {
   let output!: ReadableStreamDefaultController<Uint8Array>;
   let closed = false;
   const received: Record<string, unknown>[] = [];
@@ -509,8 +511,9 @@ describe("OMP RPC connection", () => {
       type: "subagent_lifecycle", payload: { ...owner, status, ...extra },
     });
 
-    async function setup(subscription: "progress" | "off" | "legacy" | "no bus" = "progress") {
-      const p = peer();
+    async function setup(subscription: "progress" | "off" | "legacy" | "no bus" = "progress",
+      subagentEvent?: OmpHost["subagentEvent"]) {
+      const p = peer({ subagentEvent });
       peers.push(p);
       p.emit({ type: "ready" });
       p.onCommand("set_subagent_subscription", (c) => {
@@ -549,8 +552,8 @@ describe("OMP RPC connection", () => {
       return { p, sessionId, roster, drive };
     }
 
-    async function started() {
-      const fixture = await setup();
+    async function started(subagentEvent?: OmpHost["subagentEvent"]) {
+      const fixture = await setup("progress", subagentEvent);
       const { p, sessionId, drive } = fixture;
       const controls = p.connection.subagentControls(sessionId);
       const run = await drive([tool, { ...tool, type: "tool_execution_end" }, lifecycle("started", { detached: true })]);
@@ -560,6 +563,172 @@ describe("OMP RPC connection", () => {
       expect(taskId).not.toEqual(owner.id);
       return { ...fixture, ...run, controls, key: { sessionId, taskId } };
     }
+
+    const nested = (event: Record<string, unknown>) => ({ type: "subagent_event", payload: { id: owner.id, event } });
+    const text = { type: "message_update", message: { role: "assistant" },
+      assistantMessageEvent: { type: "text_delta", delta: "visible", partial: "private" } };
+    const progress = { type: "subagent_progress", payload: {
+      ...owner, progress: { id: owner.id, agent: owner.agent, index: 0, tokens: 20, toolCount: 3,
+        durationMs: 6, contextTokens: 11, contextWindow: 1024, requests: 10, resolvedModel: "fixture",
+        task: "private", recentOutput: ["private"] },
+    } };
+    const recordEvents = () => {
+      const events: LodySubagentEvent[] = [];
+      return { events, send: (event: LodySubagentEvent) => { events.push(event); } };
+    };
+
+    it("keeps negotiated snapshots, progress and child-only output on one opaque control run", async () => {
+      const { events, send } = recordEvents();
+      const { p, key, finish, controls } = await started(send);
+      expect(p.received.find((x) => x.type === "set_subagent_subscription")).toMatchObject({ level: "events" });
+      const childTool = { toolName: "read", toolCallId: "nested" };
+      p.emitBatch([
+        lifecycle("started"), { ...progress, payload: { ...progress.payload, parentToolCallId: "unknown" } },
+        { ...progress, payload: { ...progress.payload, index: 1 } },
+        { ...progress, payload: { ...progress.payload, progress: { ...progress.payload.progress, tokens: -1 } } },
+        progress, { ...nested(text), sessionId: "wrong" },
+        nested({ ...text, message: { role: "user" } }),
+        nested({ ...text, assistantMessageEvent: { type: "thinking_delta", delta: "private" } }),
+        nested(text), nested({ ...childTool, type: "tool_execution_start", args: "private" }),
+        nested({ ...childTool, type: "tool_execution_end", isError: true, result: "private" }),
+        lifecycle("completed"), nested(text), progress, lifecycle("aborted"),
+      ]);
+      await finish();
+      expect(events.every(isLodySubagentEvent)).toBe(true);
+      expect(events.every((v) => v.sessionId === key.sessionId && v.runId === key.taskId)).toBe(true);
+      expect(events).toMatchObject([
+        { type: "snapshot", snapshot: { state: "running", parentToolCallId: "root", support: {
+          stream: ["text", "tool"], cancel: true, progress: true, outputRead: "live_tail",
+        } } },
+        { type: "snapshot", snapshot: { modelId: "fixture" } },
+        { type: "progress", progress: { durationMs: 6, totalTokens: 20, toolCallCount: 3,
+          contextTokens: 11, contextWindowTokens: 1024 } },
+        { type: "output", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "visible" } } },
+        { type: "output", update: { sessionUpdate: "tool_call", toolCallId: "nested", status: "in_progress" } },
+        { type: "output", update: { sessionUpdate: "tool_call_update", toolCallId: "nested", status: "failed" } },
+        { type: "snapshot", snapshot: { state: "completed", support: { cancel: false, outputRead: "final_tail" } } },
+      ]);
+      expect(JSON.stringify(events)).not.toMatch(/private|child\.jsonl|turnCount/);
+      expect(p.updates).toEqual([]);
+      expect(p.usages).toEqual([]);
+      await expect(controls.output(key)).resolves.toMatchObject({ output: "first\n\npublic reply🌲" });
+    });
+
+    it.each(["wake", "reuse", "reactivate"])("fences old authorizations and ambiguous frames on %s", async (mode) => {
+      const { events, send } = recordEvents();
+      const { p, key, finish, sessionId, drive, roster } = await started(send);
+      p.emit(lifecycle("completed"));
+      await finish();
+      if (mode === "reactivate") await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+      const extra = { parentToolCallId: mode === "wake" ? owner.parentToolCallId : "follow-up" };
+      Object.assign(roster[0], extra);
+      const next = await drive([...(mode === "wake" ? [] : [{ ...tool, toolCallId: extra.parentToolCallId }]),
+        lifecycle("started", extra)]);
+      const controls = p.connection.subagentControls(sessionId);
+      const { tasks } = await controls.list({ sessionId });
+      expect(tasks).toHaveLength(1);
+      const taskId = tasks[0].taskId;
+      expect(taskId).not.toBe(key.taskId);
+      await expect(controls.cancel(key)).rejects.toThrow();
+      await expect(controls.output(key)).rejects.toThrow();
+      await expect(controls.output({ sessionId, taskId })).rejects.toThrow("isolate");
+      await expect(controls.cancel({ sessionId, taskId })).resolves.toEqual({});
+      p.emitBatch([nested(text), lifecycle("aborted", extra)]);
+      await next.finish();
+      expect(events.slice(2)).toMatchObject([
+        { runId: taskId, snapshot: { state: "running", outputIncomplete: true, support: { stream: [], outputRead: "none" } } },
+        { runId: taskId, snapshot: { state: "cancelled", reason: { code: "cancelled" } } },
+      ]);
+    });
+
+    it.each(["conflict", "missed", "change"])("retires unverifiable runs on %s", async (mode) => {
+      const { events, send } = recordEvents();
+      const { p, controls, key, finish } = await started(send);
+      if (mode === "conflict") p.emit(lifecycle("started", { sessionFile: "/tmp/reused.jsonl" }));
+      if (mode === "missed") p.emit({ type: "rpc_frame_error", originalType: "subagent_lifecycle" });
+      await finish();
+      if (mode === "change") await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+      await expect(controls.output(key)).rejects.toThrow();
+      await expect(controls.cancel(key)).rejects.toThrow();
+      expect(events.at(-1)).toMatchObject({ runId: key.taskId, snapshot: { state: "unknown", outputIncomplete: true,
+        reason: { code: mode === "change" ? "disconnected" : "lost" },
+        support: { stream: [], cancel: false, progress: false, outputRead: "none" } } });
+    });
+
+    const gap = { type: "rpc_frame_error", originalType: "subagent_lifecycle" };
+    const unowned = lifecycle("started", { parentToolCallId: undefined });
+    it.each(["missing", "unowned", "foreign", "new name"])("revokes even terminal and in-flight reads on %s ownership", async (mode) => {
+      const { events, send } = recordEvents();
+      const { p, controls, key, finish } = await started(send);
+      p.emit(lifecycle("completed"));
+      await finish();
+      const reading = deferred<Record<string, unknown>>();
+      p.onCommand("get_subagent_messages", (command) => reading.resolve(command));
+      const pending = controls.output(key);
+      const command = await reading.promise;
+      p.emitBatch([
+        mode === "missing" ? gap : mode === "unowned" ? unowned : mode === "foreign" ?
+          { ...lifecycle("started"), sessionId: "elsewhere" } : lifecycle("started", { id: "another", parentToolCallId: "alien" }),
+        { type: "response", id: command.id, command: command.type, success: true,
+          data: { sessionFile: owner.sessionFile, messages: [{ role: "assistant", content: "different run" }] } },
+      ]);
+      await expect(pending).rejects.toThrow();
+      await expect(controls.output(key)).rejects.toThrow("isolate");
+      expect(events).toMatchObject([{ snapshot: { state: "running" } }, { snapshot: { state: "completed" } }]);
+    });
+
+    it.each(["gap", "unknown", "unowned"])("accounts for prior %s starts before first authorized use", async (mode) => {
+      const { events, send } = recordEvents();
+      const { p, sessionId, drive } = await setup("progress", send);
+      const { finish } = await drive([mode === "gap" ? gap : mode === "unknown" ?
+        lifecycle("started", { parentToolCallId: "not-root" }) : unowned,
+        lifecycle("completed"), tool, lifecycle("started"), nested(text), lifecycle("completed")]);
+      await finish();
+      expect(events).toMatchObject([
+        { snapshot: { state: "running", outputIncomplete: true, support: { stream: [], outputRead: "none" } } },
+        { snapshot: { state: "completed", support: { outputRead: "none" } } },
+      ]);
+      await expect(p.connection.subagentControls(sessionId).output({ sessionId, taskId: events[0].runId })).rejects.toThrow("isolate");
+    });
+
+    it.each(["gap", "unowned"])("does not grant a pending wake after an intervening %s frame", async (mode) => {
+      const { events, send } = recordEvents();
+      const { p, controls, sessionId, key, finish, roster } = await started(send);
+      p.emit(lifecycle("completed"));
+      await finish();
+      const recheck = deferred<Record<string, unknown>>();
+      p.onCommand("get_subagents", (c) => recheck.resolve(c));
+      p.emit(lifecycle("started"));
+      const command = await recheck.promise;
+      p.onCommand("get_subagents", (c) => p.reply(c, { subagents: roster }));
+      p.emitBatch([mode === "gap" ? gap : unowned, {
+        type: "response", command: command.type, id: command.id, success: true, data: { subagents: roster },
+      }]);
+      await expect(controls.list({ sessionId, activeOnly: true })).resolves.toEqual({ tasks: [] });
+      await expect(controls.cancel(key)).rejects.toThrow();
+      expect(events).toMatchObject([{ snapshot: { state: "running" } }, { snapshot: { state: "completed" } }]);
+    });
+
+    it.each(["dropped", "tool", "file"])("marks %s output incomplete without revoking confirmed control", async (mode) => {
+      const { events, send } = recordEvents();
+      const { p, key, finish, controls } = await started(send);
+      p.emitBatch([mode === "dropped" ? { type: "rpc_frame_error", originalType: "subagent_event" } :
+        mode === "tool" ? nested({ type: "tool_execution_end", toolCallId: "other", toolName: "print", isError: false }) :
+          nested({ ...text, sessionFile: "/tmp/other" }), nested(text), lifecycle("failed")]);
+      await finish();
+      expect(events.slice(1)).toMatchObject([
+        { snapshot: { state: "running", outputIncomplete: true, support: { stream: [], cancel: true } } },
+        { snapshot: { state: "failed", reason: { code: "error" }, outputIncomplete: true } },
+      ]);
+      await expect(controls.output(key)).resolves.toMatchObject({ output: "first\n\npublic reply🌲" });
+    });
+
+    it("fails the parent on subagent delivery failure without exposing host diagnostics", async () => {
+      const { p, drive } = await setup("progress", async () => { throw new Error("private delivery failure"); });
+      const { prompt } = await drive([tool, lifecycle("started")]);
+      await expect(prompt).rejects.toThrow("connection closed");
+      expect(p.failures.map((error) => error.message)).toEqual(["OMP RPC connection closed"]);
+    });
 
     it("tracks real lifecycle independently of the parent yield, filters output and retains terminal tasks", async () => {
       const { p, sessionId, roster, controls, key, finish } = await started();
