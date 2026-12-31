@@ -30,7 +30,11 @@ export class OmpDialogs {
   private readonly reserved = new Set<string>();
   private readonly pending = new Map<string, Pending>();
 
-  constructor(private readonly host: DialogHost, private readonly send: (frame: Frame) => void) {}
+  constructor(
+    private readonly host: DialogHost,
+    private readonly send: (frame: Frame) => void,
+    private readonly waiting: (pending: boolean) => void,
+  ) {}
 
   begin(sessionId: string): void {
     this.close();
@@ -116,9 +120,11 @@ export class OmpDialogs {
   private wait(id: string, toolCallId: string | undefined, timeout: number | undefined, ask: (signal: AbortSignal) => Promise<Reply>): void {
     const task: Pending = { toolCallId, controller: new AbortController() };
     this.pending.set(id, task);
+    if (this.pending.size === 1) this.waiting(true);
     const deliver = (reply: Reply) => {
       if (this.pending.get(id) !== task) return;
       this.pending.delete(id);
+      if (!this.pending.size) this.waiting(false);
       clearTimeout(task.timer);
       this.reply(id, reply);
     };
@@ -136,6 +142,7 @@ export class OmpDialogs {
     const task = this.pending.get(id);
     if (!task) return;
     this.pending.delete(id);
+    if (!this.pending.size) this.waiting(false);
     clearTimeout(task.timer);
     task.controller.abort();
   }

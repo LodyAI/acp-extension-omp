@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| **状态** | 已核对 |
+| **状态** | 已实现 |
 | **锚点日期** | 2026-12-31 |
 | **规格核对** | 2026-12-31，独立 reviewer `omp_review` 两轮核对，允许实现 029 两片。 |
 | **相关** | [012.007](../012-remaining-v1-gates/007-r-ux-contract.md)、[012.009](../012-remaining-v1-gates/009-user-scope-decisions.md)、[027](../027-subagent-runs/000-plan.md)、[原生工具记录](https://github.com/can1357/oh-my-pi/blob/v19.9.1/packages/coding-agent/src/session/transcript/tool-execution.ts)、[Core 会话合同](https://github.com/LodyAI/acp-extension-core/blob/v0.4.0/src/session.ts) |
@@ -74,3 +74,4 @@ sessionActivity 则由 drivers/extensions/lody-extensions.ts 作为 advisory 快
 ## 修订记录
 
 - 更新于 2026-12-31：根工具的后台任务报告 — 见 [002-tools.md](002-tools.md)
+- 更新于 2026-12-31：会话活动和唤醒计数 — 见 [003-activity.md](003-activity.md)

@@ -18,6 +18,7 @@ type Snapshot = { native: z.infer<typeof job>; summary?: string };
 type Call = {
   tool: z.infer<typeof tool>;
   early?: Map<string, Snapshot>;
+  suppressed?: boolean;
   detached?: { jobId: string; task: LodyTaskMeta };
 };
 
@@ -38,17 +39,26 @@ function snapshot(raw: unknown): Snapshot | undefined {
 /** Only a returning tool can prove that OMP moved its job into the background. */
 export class OmpBackground {
   private readonly calls = new Map<string, Call>();
-  private readonly jobs = new Set<string>();
 
   constructor(
     private readonly sessionId: string,
     private readonly seen: Set<string>,
+    private readonly jobs: Set<string>,
     private readonly send: (notification: SessionNotification) => void,
   ) {}
 
   // Parent settlement retires foreground candidates, never a detached job.
   settle(): void {
-    for (const [key, call] of this.calls) if (!call.detached) this.calls.delete(key);
+    for (const [key, call] of this.calls) {
+      if (!call.detached) this.calls.delete(key);
+      else call.suppressed = true;
+    }
+  }
+
+  get wakeCount(): number {
+    let count = 0;
+    for (const call of this.calls.values()) if (call.detached && !call.suppressed) count++;
+    return count;
   }
 
   observe(frame: Record<string, unknown>, allowStart: boolean): void {

@@ -2,7 +2,7 @@ import { stat } from "node:fs/promises";
 import type * as acp from "@agentclientprotocol/sdk";
 import { basename } from "node:path";
 import { z } from "zod";
-import { SessionUsageAccumulator, type LodySubagentEvent, type SessionUsageUpdate } from "acp-extension-core";
+import { SessionUsageAccumulator, type LodySessionActivityUpdate, type LodySubagentEvent, type SessionUsageUpdate } from "acp-extension-core";
 
 import {
   goalAction, goalSnapshot, readGoal, verifyGoal,
@@ -13,6 +13,7 @@ import { activeHistory, coldHistory, defaultSessionName, historyUpdates, verifyF
 import type { LodySessionHistoryReadRequest, LodySessionHistoryReadResponse } from "acp-extension-core";
 import { OmpSubagents, SubagentHistory } from "./subagents.js";
 import { OmpDialogs, type DialogHost } from "./dialogs.js";
+import { OmpSessionActivity } from "./session-activity.js";
 import { OmpBackground } from "./background.js";
 import { OmpActivities } from "./activities.js";
 import { OmpRpcTransport, OmpUnsupportedCommand, type OmpStream } from "./rpc-transport.js";
@@ -20,6 +21,7 @@ import { OmpRpcTransport, OmpUnsupportedCommand, type OmpStream } from "./rpc-tr
 export type OmpHost = DialogHost & {
   update(notification: acp.SessionNotification): Promise<void>;
   usage(usage: SessionUsageUpdate): void | Promise<void>;
+  activity?(level: LodySessionActivityUpdate): void | Promise<void>;
   subagentEvent?(event: LodySubagentEvent): void | Promise<void>;
   failure(error: Error): void;
 };
@@ -93,6 +95,7 @@ type ActivePrompt = {
   userEvidence?: string;
   assistantEvidence?: string;
   cutChecked?: boolean;
+  activityReleased?: boolean;
 };
 
 type TitleControl = {
@@ -249,6 +252,9 @@ export class OmpRpcConnection {
   private subagentSubscription?: boolean;
   private subagents?: OmpSubagents;
   private background?: OmpBackground;
+  private activity?: OmpSessionActivity;
+  private activationFrames?: Record<string, unknown>[];
+  private readonly seenActivityCalls = new Set<string>();
   private readonly seenBackgroundCalls = new Set<string>();
   private readonly seenTaskCalls = new Set<string>();
   private readonly seenTurnMessages = new Set<string>();
@@ -281,7 +287,7 @@ export class OmpRpcConnection {
     this.rpc = new OmpRpcTransport(stream, (frame) => this.event(frame), (error) => this.fail(error));
     this.dialogs = new OmpDialogs(host, (frame) => {
       void this.rpc.send(frame).catch(() => this.rpc.close());
-    });
+    }, (pending) => this.activity?.dialog(pending));
   }
 
 
@@ -924,6 +930,15 @@ export class OmpRpcConnection {
   }
 
   private async prepareSession(state: OmpState, startupModel?: string, requiredNativeId?: string): Promise<acp.NewSessionResponse> {
+    try { return await this.bindSession(state, startupModel, requiredNativeId); }
+    finally {
+      // Even a rejected activation may have started work with unscoped late frames.
+      for (const frame of this.activationFrames ?? []) this.reserveUnownedTool(frame);
+      this.activationFrames = undefined;
+    }
+  }
+
+  private async bindSession(state: OmpState, startupModel?: string, requiredNativeId?: string): Promise<acp.NewSessionResponse> {
     if (!state.sessionFile) throw new Error("OMP did not provide a persistent native session");
     await this.subscribeSubagents();
     // Native ask always offers a free-text alternative, which needs Core's customAnswerFor.
@@ -937,7 +952,7 @@ export class OmpRpcConnection {
       this.askNegotiated = true;
     }
     const models = await this.readModels();
-    let current = await this.readState();
+    let current = await this.readState(startupModel === undefined);
     if (current.sessionFile !== state.sessionFile || (requiredNativeId && current.sessionId !== requiredNativeId)) {
       throw new Error("OMP selected a different session");
     }
@@ -949,7 +964,7 @@ export class OmpRpcConnection {
         current.isStreaming || current.isCompacting || current.hasPendingAsyncWork ||
         (current.queuedMessageCount ?? 0) > 0 || current.isSettled === false
       ) throw new Error("OMP work is still active");
-      ({ state: current, configuration } = await this.applyModel(state.sessionFile, selected));
+      ({ state: current, configuration } = await this.applyModel(state.sessionFile, selected, true));
       if (requiredNativeId && current.sessionId !== requiredNativeId) throw new Error("OMP selected a different session");
     } else configuration = this.modelConfiguration(current, models);
     if (this.failure) throw this.failure;
@@ -958,7 +973,13 @@ export class OmpRpcConnection {
     this.sessionGeneration += 1;
     this.usage = new SessionUsageAccumulator();
     this.modelChoices = configuration.modelChoices;
-    this.background = new OmpBackground(this.sessionId, this.seenBackgroundCalls,
+    const jobs = new Set<string>();
+    if (this.host.activity) {
+      this.activity = new OmpSessionActivity(this.sessionId, this.seenActivityCalls, jobs,
+        (level) => this.enqueueNotification(() => this.host.activity!(level)));
+      this.activity.begin(current.isStreaming === true, current.isCompacting === true);
+    }
+    this.background = new OmpBackground(this.sessionId, this.seenBackgroundCalls, jobs,
       (notification) => this.enqueueNotification(() => this.host.update(notification)));
     if (this.subagentSubscription) {
       const file = this.sessionId;
@@ -979,16 +1000,19 @@ export class OmpRpcConnection {
         send: (event) => this.enqueueNotification(() => this.host.subagentEvent!(event)),
       } : undefined);
     }
+    const buffered = this.activationFrames;
+    this.activationFrames = undefined;
+    for (const frame of buffered ?? []) this.event(frame);
     const restored = readGoal(current.goal);
-    if (restored) {
-      this.publishGoal(restored);
+    if (restored) this.publishGoal(restored);
+    if (restored || this.activity) {
       await this.notificationTail;
       if (this.failure) throw this.failure;
     }
     return { sessionId: this.sessionId, configOptions: configuration.configOptions };
   }
 
-  private async applyModel(sessionFile: string, selected: OmpModel) {
+  private async applyModel(sessionFile: string, selected: OmpModel, activation = false) {
     const applied = ompModelSchema.parse(await this.rpc.request("set_model", {
       provider: selected.provider, modelId: selected.id,
     }));
@@ -996,7 +1020,7 @@ export class OmpRpcConnection {
       throw new Error("OMP selected a different model");
     }
     const models = await this.readModels();
-    const state = await this.readState();
+    const state = await this.readState(activation);
     if (state.sessionFile !== sessionFile) throw new Error("OMP selected a different session");
     if (!state.model || state.model.provider !== selected.provider || state.model.id !== selected.id) {
       throw new Error("OMP selected a different model");
@@ -1058,6 +1082,8 @@ export class OmpRpcConnection {
     this.subagents?.retire();
     this.subagents = undefined;
     this.background = undefined;
+    this.activity?.retire();
+    this.activity = undefined;
     this.dialogs.close();
     this.clearManualCompaction();
     this.lastGoal = undefined;
@@ -1067,11 +1093,25 @@ export class OmpRpcConnection {
     this.modelChoices.clear();
   }
 
-  private async readState(): Promise<OmpState> {
-    return asState(await this.rpc.request("get_state"));
+  private async readState(activation = false): Promise<OmpState> {
+    const atSnapshot = activation && this.host.activity ? () => { this.activationFrames = []; } : undefined;
+    return asState(await this.rpc.request("get_state", {}, atSnapshot));
+  }
+
+  private reserveUnownedTool(frame: Record<string, unknown>): void {
+    if (frame.type !== "tool_execution_start" || typeof frame.toolCallId !== "string") return;
+    this.seenBackgroundCalls.add(frame.toolCallId);
+    this.seenActivityCalls.add(frame.toolCallId);
+    this.seenTaskCalls.add(frame.toolCallId);
   }
 
   private event(frame: Record<string, unknown>): void {
+    // Only the verified final state may anchor events between its reply and activation.
+    if (this.activationFrames && typeof frame.type === "string" &&
+      /^(?:agent_start|agent_end|session_settled|(?:auto_retry|manual_compaction|auto_compaction)_(?:start|end)|tool_execution_(?:start|end|update))$/.test(frame.type)) {
+      this.activationFrames.push(frame);
+      return;
+    }
     if (frame.type === "ready" && !this.sessionGeneration && !this.sessionId) {
       this.ready = true;
       return;
@@ -1080,11 +1120,10 @@ export class OmpRpcConnection {
       (typeof frame.sessionId === "string" && !!this.nativeSessionId &&
         frame.sessionId !== this.nativeSessionId && frame.sessionId !== this.sessionId) ||
       (hasOwn(frame, "sessionFile") && frame.sessionFile !== this.sessionId);
-    if (frame.type === "tool_execution_start" && (!this.background || wrongSession ||
-      (hasOwn(frame, "sessionId") && frame.sessionId !== this.nativeSessionId && frame.sessionId !== this.sessionId)) &&
-      typeof frame.toolCallId === "string") this.seenBackgroundCalls.add(frame.toolCallId);
-    if (this.host.subagentEvent && (!this.subagents || wrongSession ||
-      (hasOwn(frame, "sessionId") && frame.sessionId !== this.nativeSessionId && frame.sessionId !== this.sessionId))) {
+    const unbound = wrongSession || (hasOwn(frame, "sessionId") &&
+      frame.sessionId !== this.nativeSessionId && frame.sessionId !== this.sessionId);
+    if (!this.background || unbound) this.reserveUnownedTool(frame);
+    if (this.host.subagentEvent && (!this.subagents || unbound)) {
       this.childHistory.unowned(frame, this.subagents);
     }
     if (frame.type === "message_start" || frame.type === "message_update" || frame.type === "message_end") {
@@ -1100,7 +1139,11 @@ export class OmpRpcConnection {
       frame.sessionId === this.nativeSessionId || frame.sessionId === this.sessionId)) {
       const allowTool = !!active && !active.commandFailure && !active.abortState &&
         active.goal?.phase !== "checking" && active.terminal?.sessionSettled !== true && !active.completion;
-      this.background?.observe(frame, allowTool);
+      const observeRoot = allowTool || (this.activity?.running === true &&
+        (!active || active.activityReleased || !!active.commandFailure));
+      this.background?.observe(frame, observeRoot);
+      if (frame.type === "session_settled") this.background?.settle();
+      this.activity?.observe(frame, observeRoot, this.background?.wakeCount ?? 0);
       this.subagents?.observe(frame, allowTool);
       if (active?.goal?.phase !== "checking") this.dialogs.observe(frame);
       if (frame.type === "goal_updated") {
@@ -1348,7 +1391,12 @@ export class OmpRpcConnection {
     if (frame.sessionSettled === true) active.terminal = frame;
     if (active.terminal?.sessionSettled !== false) {
       this.subagents?.settle();
-      this.background?.settle();
+      if (!active.activityReleased && (active.terminal?.sessionSettled === true ||
+        (!active.commandFailure && !active.localHandled && active.legacyTerminal))) {
+        active.activityReleased = true;
+        this.background?.settle();
+        this.activity?.settle();
+      }
       this.dialogs.close();
       active.activities.settle(active.outcome === "aborted");
       if (this.manualCompaction?.owner === active.id && (!active.localHandled || active.outcome !== "completed" || active.commandFailure)) {
@@ -1448,6 +1496,7 @@ export class OmpRpcConnection {
     this.subagents?.retire();
     this.subagents = undefined;
     this.background = undefined;
+    this.activity = undefined;
     this.dialogs.close();
     this.interruptHistory?.();
     this.modelChangeFailure?.reject(safe);

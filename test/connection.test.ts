@@ -1,6 +1,6 @@
 import { basename } from "node:path";
 import { appendFile, link, mkdir, readFile, realpath, symlink, truncate } from "node:fs/promises";
-import { isLodySubagentEvent, type LodySessionMeta, type LodySubagentEvent } from "acp-extension-core";
+import { isLodySubagentEvent, type LodySessionActivityUpdate, type LodySessionMeta, type LodySubagentEvent } from "acp-extension-core";
 import type { OmpHost } from "../src/connection.js";
 import type { DialogHost } from "../src/dialogs.js";
 import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
@@ -54,7 +54,7 @@ type Peer = {
   exited: Promise<void>;
 };
 
-function peer(dialogs: DialogHost & Pick<OmpHost, "subagentEvent"> = {}): Peer {
+function peer(dialogs: DialogHost & Pick<OmpHost, "activity" | "subagentEvent"> = {}): Peer {
   let output!: ReadableStreamDefaultController<Uint8Array>;
   let closed = false;
   const received: Record<string, unknown>[] = [];
@@ -723,6 +723,250 @@ describe("OMP RPC connection", () => {
         await expect(read(path)).rejects.toThrow(mode === "invalidated" ? "identity" : "history is unavailable");
         expect(p.updates).toEqual([]);
       });
+    });
+  });
+
+  describe("Core session activity", () => {
+    type Frame = Record<string, unknown>;
+    const begin = { type: "agent_start" };
+    const yieldTurn = { type: "agent_end", yielded: true, messages: [] };
+    const settled = { type: "session_settled" };
+    const tool = (id: string, toolName = "task") => ({ type: "tool_execution_start", toolCallId: id, toolName });
+    function job(id: string, toolName: string, jobId: string, state: string, end: boolean,
+      rows?: string[], jobIds?: string[]) {
+      return { ...tool(id, toolName), type: end ? "tool_execution_end" : "tool_execution_update",
+        [end ? "result" : "partialResult"]: { details: {
+          async: { type: toolName, jobId, jobIds, state },
+          progress: rows?.map((status, index) => ({ id: "agent-" + index, index, status })),
+        } } };
+    }
+    async function setup(host: DialogHost = {}, changed?: (level: LodySessionActivityUpdate) => void) {
+      const levels: LodySessionActivityUpdate[] = [];
+      const p = peer({ ...host, activity: (level) => { levels.push(level); changed?.(level); } });
+      peers.push(p);
+      const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+      const run = (frames: Frame[]) => {
+        p.setPrompt((command) => {
+          p.reply(command);
+          p.emitBatch([...frames, { type: "prompt_result", id: command.id, status: "completed", sessionSettled: true }]);
+        });
+        return p.connection.prompt({ sessionId: p.state.sessionFile, prompt: [{ type: "text", text: "fixture" }] });
+      };
+      const codes = () => levels.map((entry) => [entry.state, entry.backgroundTaskCount]);
+      return { p, sessionId, levels, run, codes };
+    }
+
+    it("publishes outside ACP prompts, deduplicates unchanged activity and keeps continuations running", async () => {
+      const { p, levels, sessionId, run, codes } = await setup();
+      p.emitBatch([{ ...begin, sessionId: "other" }, { type: "subagent_event", payload: { event: begin } },
+        { ...begin, parentToolCallId: "child" }, begin, begin, { ...yieldTurn, yielded: false },
+        { ...yieldTurn, sessionFile: "other" }, { type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 1, errorMessage: "private" }, yieldTurn,
+        { type: "auto_retry_end", attempt: 1, success: true }, settled, begin, settled]);
+      await run([]);
+      expect(codes()).toEqual([["running", 0], ["idle", 0], ["running", 0], ["idle", 0]]);
+      expect(levels.every((level) => level.version === 1 && level.sessionId === sessionId)).toBe(true);
+    });
+
+    it("ignores malformed activity frames and reports overlapping compactions without idle gaps", async () => {
+      const { run, codes } = await setup();
+      await run([{ type: "auto_retry_start" }, { type: "auto_compaction_start", action: "unknown" },
+        { type: "manual_compaction_start" }, { type: "auto_compaction_start", reason: "idle", action: "shake" },
+        { type: "manual_compaction_end", aborted: true }, { type: "auto_compaction_end", action: "shake" },
+        { type: "auto_compaction_end", action: "shake", aborted: false, willRetry: false }]);
+      expect(codes()).toEqual([["running", 0], ["idle", 0]]);
+    });
+
+    it("discards an already settled batch, foreign results and unverified task calls", async () => {
+      const { run, codes } = await setup();
+      await run([begin, tool("c"), job("c", "task", "other", "completed", false),
+        job("c", "task", "one", "completed", false), job("c", "task", "one", "running", true),
+        { ...tool("child"), parentTaskId: "not-root" }, job("child", "task", "two", "running", true),
+        tool("broken"), job("broken", "task", "a", "running", true, ["pending", "pending"], ["a", "a"]),
+        tool("unknown"), job("unknown", "task", "a", "running", true, undefined, ["a", "b"]),
+        { ...tool("wrong"), sessionId: "other" }, tool("wrong"), job("wrong", "task", "three", "running", true),
+        yieldTurn]);
+      expect(codes()).toEqual([["running", 0], ["idle", 0]]);
+    });
+
+    it("combines simultaneous detached tools with a mixed task group, never lifecycle plus jobs", async () => {
+      const { run, codes } = await setup();
+      const group = (live: string[], state = "running", end = false) =>
+        job("c", "task", "first", state, end, [...live, "completed"], ["first", "second"]);
+      await run([begin, tool("a", "bash"), tool("b", "eval"), tool("c"),
+        job("a", "bash", "job", "running", true), job("b", "eval", "cell", "running", true),
+        group(["pending", "pending"], "running", true), yieldTurn,
+        { type: "subagent_lifecycle", payload: { status: "started", id: "first", detached: true } },
+        group(["running", "completed"]), group(["running", "running"]),
+        job("c", "task", "first", "completed", false, ["completed", "completed", "completed"], ["foreign"]),
+        group(["failed", "completed"], "failed"), group(["running", "running"]),
+        job("b", "eval", "cell", "cancelled", false), job("a", "bash", "job", "completed", false),
+        begin, yieldTurn, settled]);
+      expect(codes()).toEqual([["running", 0], ["running", 1], ["running", 2], ["running", 4], ["idle", 4],
+        ["idle", 3], ["idle", 2], ["idle", 1], ["idle", 0], ["running", 0], ["idle", 0]]);
+    });
+
+    it("recognizes a new job on the same parent only with the original progress identities", async () => {
+      const { run, codes } = await setup();
+      const report = (id: string, state: string, end = false) => job("a", "task", id, state, end, [state]);
+      await run([begin, tool("a"), report("one", "running", true), report("one", "completed"), yieldTurn, settled]);
+      await run([begin, report("one", "running"), job("a", "task", "bad", "running", false, ["running", "running"]),
+        report("wake", "running"), report("one", "completed"), report("wake", "completed"), report("wake", "running"), yieldTurn]);
+      const expected = [["running", 0], ["running", 1], ["running", 0], ["idle", 0]];
+      expect(codes()).toEqual([...expected, ...expected]);
+    });
+
+    it("suppresses wakes at settlement while still forwarding terminal output to the original task", async () => {
+      const { p, run, codes } = await setup();
+      await run([begin, tool("shell", "bash"), job("shell", "bash", "j", "running", true), yieldTurn]);
+      await run([job("shell", "bash", "j", "running", false), job("shell", "bash", "j", "completed", false)]);
+      expect(codes()).toEqual([["running", 0], ["running", 1], ["idle", 1], ["idle", 0]]);
+      expect(p.updates.map(({ update }) => (update._meta?.lody as LodySessionMeta)?.task?.status))
+        .toEqual(["in_progress", "completed"]);
+    });
+
+    it("balances overlapping approvals, ignoring unsupported requests, duplicates and stale replies", async () => {
+      const held = deferred<acp.RequestPermissionResponse>();
+      const { p, codes, run } = await setup({ permission: async () => held.promise });
+      const ask = (id: string) => ({
+        type: "extension_ui_request", method: "select", approval: true, id, title: "Approve fixture?",
+        toolCallId: id, options: ["Approve", "Deny"],
+      });
+      const withdraw = (id: string) => ({ type: "extension_ui_request", method: "cancel", id: "cancel-" + id, targetId: id });
+      p.onCommand("extension_ui_response", () => {});
+      await run([begin, ask("unknown"), tool("a", "bash"), tool("b", "bash"), ask("a"), ask("b"),
+        withdraw("a"), withdraw("a"), withdraw("b"), yieldTurn]);
+      held.resolve({ outcome: { outcome: "selected", optionId: "once" } });
+      await run([]);
+      expect(codes()).toEqual([["running", 0], ["requires_action", 0], ["running", 0], ["idle", 0]]);
+    });
+
+    it("retires activity on a switch and reports initial streaming and compaction from native state", async () => {
+      const received = deferred<void>();
+      const { p, sessionId, levels, run, codes } = await setup({}, (level) => {
+        if (level.backgroundTaskCount === 1) received.resolve();
+      });
+      p.emitBatch([begin, tool("a", "bash"), job("a", "bash", "j", "running", true)]);
+      await received.promise;
+      p.state.sessionFile = "/tmp/another.jsonl";
+      p.state.sessionId = "another";
+      p.setState((c) => p.reply(c, { ...p.state, isStreaming: true, isCompacting: true }));
+      await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+      await run([job("a", "bash", "j", "completed", false), yieldTurn, { type: "manual_compaction_end", aborted: false }]);
+      expect(codes()).toEqual([["running", 0], ["running", 1], ["idle", 0], ["running", 0], ["idle", 0]]);
+      expect(levels.map((l) => l.sessionId)).toEqual([sessionId, sessionId, sessionId, p.state.sessionFile, p.state.sessionFile]);
+    });
+
+    it.each([true, false])("keeps same-batch activity after the final streaming=%s state reply", async (streaming) => {
+      const levels: LodySessionActivityUpdate[] = [];
+      const p = peer({ activity: (level) => { levels.push(level); } });
+      peers.push(p);
+      p.setState((c) => p.emitBatch([{ type: "response", command: c.type, id: c.id, success: true,
+        data: { ...p.state, isStreaming: streaming } },
+        ...(streaming ? [yieldTurn, settled] : [begin]),
+        { ...yieldTurn, sessionFile: "other" }]));
+      await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+      expect(levels.map((entry) => [entry.state, entry.backgroundTaskCount])).toEqual(
+        streaming ? [["running", 0], ["idle", 0]] : [["running", 0]],
+      );
+    });
+
+    it("replays jobs admitted in the final get_state batch without publishing an unverified binding", async () => {
+      const levels: LodySessionActivityUpdate[] = [];
+      const p = peer({ activity: (level) => { levels.push(level); } });
+      peers.push(p);
+      let calls = 0;
+      p.setState((c) => {
+        if (++calls === 1) return p.reply(c, p.state);
+        p.emitBatch([{ type: "response", command: c.type, id: c.id, success: true, data: { ...p.state, sessionFile: "/tmp/foreign.jsonl" } },
+          begin, tool("a", "bash"), job("a", "bash", "one", "running", true),
+          tool("earlier"), job("earlier", "task", "root", "running", true)]);
+      });
+      await expect(p.connection.newSession({ cwd: "/work", mcpServers: [] })).rejects.toThrow("different session");
+      expect(levels).toEqual([]);
+      expect(p.updates).toEqual([]);
+      calls = 0;
+      p.setState((c) => {
+        if (++calls === 1) return p.reply(c, p.state);
+        p.emitBatch([{ type: "response", command: c.type, id: c.id, success: true, data: p.state },
+          begin, tool("a", "bash"), job("a", "bash", "one", "running", true),
+          tool("earlier"), job("earlier", "task", "root", "running", true),
+          job("a", "bash", "one", "completed", false), job("earlier", "task", "root", "completed", false),
+          tool("b", "bash"), job("b", "bash", "two", "running", true)]);
+      });
+      await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+      expect(levels.map((entry) => [entry.state, entry.backgroundTaskCount])).toEqual([["running", 0], ["running", 1]]);
+      expect(p.updates).toHaveLength(1);
+    });
+
+    it("does not settle an autonomous run when a new prompt is refused", async () => {
+      const started = deferred<void>();
+      const { p, sessionId, codes } = await setup({}, (level) => {
+        if (level.backgroundTaskCount === 1) started.resolve();
+      });
+      p.emitBatch([begin, tool("a", "bash"), job("a", "bash", "j", "running", true)]);
+      await started.promise;
+      p.setPrompt((c) => p.emit({ type: "response", command: c.type, id: c.id, success: false }));
+      await expect(p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "busy" }] })).rejects.toThrow();
+      expect(codes()).toEqual([["running", 0], ["running", 1]]);
+    });
+
+    it("observes a new native run during the previous prompt's notification drain", async () => {
+      const { p, sessionId, codes } = await setup();
+      p.setPrompt((c) => {
+        p.reply(c);
+        p.emitBatch([{ type: "prompt_result", id: c.id, status: "completed", sessionSettled: true },
+          begin, tool("a", "bash"), job("a", "bash", "j", "running", true), yieldTurn]);
+      });
+      await p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "old" }] });
+      expect(codes()).toEqual([["running", 0], ["running", 1], ["idle", 1]]);
+      expect(p.updates).toHaveLength(1);
+    });
+
+    it("keeps early reductions and matching terminals even if the detached preview is older", async () => {
+      const { run, codes } = await setup();
+      const group = (rows: string[], end = false) =>
+        job("a", "task", "first", "running", end, rows, ["first", "second"]);
+      await run([begin, tool("a"), group(["running", "completed"]),
+        { ...group(["pending", "pending"], true), isError: true }, yieldTurn,
+        tool("b"), job("b", "task", "third", "completed", false, ["completed", "completed"]),
+        job("b", "task", "third", "completed", false, ["completed"]),
+        job("b", "task", "third", "running", true, ["pending"])]);
+      expect(codes()).toEqual([["running", 0], ["running", 1], ["idle", 1], ["idle", 0]]);
+    });
+
+    it.each([["bash", "task"], ["task", "bash"], ["task", "task"]])("does not count a job twice across %s / %s", async (a, b) => {
+      const { run, codes } = await setup();
+      await run([begin, tool("a", a), job("a", a, "same", "running", true), tool("b", b),
+        job("b", b, "same", "running", true), job("b", b, "same", "completed", false), yieldTurn,
+        job("a", a, "same", "completed", false)]);
+      expect(codes()).toEqual([["running", 0], ["running", 1], ["idle", 1], ["idle", 0]]);
+    });
+
+    it("does not close the newest single-agent wake with a previous job's late result", async () => {
+      const { run, codes } = await setup();
+      const row = (id: string, state: string, end = false) => job("a", "task", id, state, end, [state]);
+      await run([begin, tool("a"), row("one", "running", true), row("wake", "running"), row("one", "completed"),
+        row("wake2", "running"), row("wake", "completed"), yieldTurn, row("wake2", "completed")]);
+      expect(codes()).toEqual([["running", 0], ["running", 1], ["idle", 1], ["idle", 0]]);
+    });
+
+    it("replaces a sole active wake within a previously completed multi-job group", async () => {
+      const { run, codes } = await setup();
+      const row = (key: string, state: string, end = false) =>
+        job("a", "task", key, state, end, [state, "completed"], ["one", "two"]);
+      await run([begin, tool("a"), row("one", "completed", true),
+        row("wake", "running"), row("wake2", "running"), row("wake", "completed"), yieldTurn,
+        row("wake2", "completed")]);
+      expect(codes()).toEqual([["running", 0], ["running", 1], ["idle", 1], ["idle", 0]]);
+    });
+
+    it("fails the parent before ACK if an activity notification rejects", async () => {
+      const p = peer({ activity: async () => { throw new Error("private wire fault"); } });
+      peers.push(p);
+      const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+      p.setPrompt(() => p.emit(begin));
+      await expect(p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "test" }] })).rejects.toThrow("closed");
+      expect(p.failures).toHaveLength(1);
     });
   });
 

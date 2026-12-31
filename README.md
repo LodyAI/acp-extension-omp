@@ -17,7 +17,7 @@ does not bundle OMP, inspect credentials, or persist user session data.
 发布前，必须通过稳定版本矩阵（Release 1 的平台范围只有 macOS arm64，其他系统未验证、不声称支持）、
 独立维护者审核、可复现的运行时归档、公开校验和回读以及 Lody
 端到端验收。这些门禁记录在 `TESTING.md` 和
-`RELEASE.md` 中；已宣告 Lody usage、compaction、goal、subagents、subagentEvents、tasks.background、sessionHistory、forkAtTurn、resume、fork 和图片能力，load 能力宣告仍保持禁用。
+`RELEASE.md` 中；已宣告 Lody usage、compaction、goal、subagents、subagentEvents、tasks.background、sessionActivity、sessionHistory、forkAtTurn、resume、fork 和图片能力，load 能力宣告仍保持禁用。
 
 改这个仓库的 agent 先读 `AGENTS.md`。能力与发布边界仍以 `README.md`、
 `COMPATIBILITY.md`、`TESTING.md`、`RELEASE.md`、`MIGRATION.md` 为准；
@@ -137,6 +137,11 @@ HTML 表单、混合审批和无法完整表达的对话框会取消。此路径
 调用 `_lody/subagents/cancel` 或 `_lody/subagents/output`。取消单个子代理不会主动停止父会话。
 输出只包含公开的助手文字。可选 `tail` 为尾部的 Unicode 码点数量，取值 1 到 65536，
 默认 65536。会话切换后旧 ID 失效，原生丢弃记录引用后读取会失败。
+
+会话活动通过 `_lody/session/activity_update` 发送。每次用完整的 `state` 和
+`backgroundTaskCount` 替换上一条。同一会话无需用户提示也可以从 `idle` 转为 `running`。
+等待用户授权或回答时为 `requires_action`。父回合挂起时可以空闲，同时等待后台任务。
+计数仅包含本次激活中可确认会触发后续处理的后台工作。活动通知不参与提示结算。
 
 根 `bash`、`eval` 工具确认转入后台后，以 `_meta.lody.task.kind: "background"`
 发送任务，后续进度与终态复用同一 `taskId`。公开文本按最新快照替换 `summary`。

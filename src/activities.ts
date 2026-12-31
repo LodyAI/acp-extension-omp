@@ -11,7 +11,7 @@ const compactionEnd = {
   errorMessage: z.string().optional(),
   result: z.object({ tokensBefore: count }).optional(),
 };
-const activityFrame = z.discriminatedUnion("type", [
+export const activityFrame = z.discriminatedUnion("type", [
   z.object({ type: z.literal("auto_compaction_start"), action, reason: z.enum(["threshold", "overflow", "idle", "incomplete"]) }),
   z.object({ type: z.literal("auto_compaction_end"), action, willRetry: z.boolean(), ...compactionEnd }),
   z.object({ type: z.literal("manual_compaction_start"), mode: z.string().optional() }),
