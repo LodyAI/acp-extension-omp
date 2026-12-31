@@ -8,6 +8,8 @@ import {
   goalAction, goalSnapshot, readGoal, verifyGoal,
   type GoalAction, type GoalRequest, type NativeGoal,
 } from "./goals.js";
+import { activeHistory, coldHistory, defaultSessionName, historyUpdates } from "./history.js";
+import type { LodySessionHistoryReadRequest, LodySessionHistoryReadResponse } from "acp-extension-core";
 import { OmpSubagents, SubagentHistory } from "./subagents.js";
 import { OmpDialogs, type DialogHost } from "./dialogs.js";
 import { OmpActivities } from "./activities.js";
@@ -51,8 +53,6 @@ const ompStateSchema = z.object({
   isSettled: z.boolean().optional(),
 });
 
-// Only a hint for a negative lease check. Never use the filename to establish identity.
-const defaultSessionName = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})\.jsonl$/u;
 const leaseReport = z.object({ held: z.array(z.string()), unknown: z.array(z.string()) });
 const sessionIdentitySchema = z.object({ sessionFile: z.string().min(1) });
 const sessionTitleSchema = z.object({ sessionName: z.string().min(1) });
@@ -247,6 +247,8 @@ export class OmpRpcConnection {
   private sessionId = "";
   private nativeSessionId = "";
   private sessionGeneration = 0;
+  private pristine = true;
+  private interruptHistory?: () => void;
   private readonly messageGenerations = new Map<string, MessageOrigin>();
   private active: ActivePrompt | undefined;
   private manualCompaction?: { owner: string; activity: OmpActivities };
@@ -294,6 +296,49 @@ export class OmpRpcConnection {
   async loadSession(request: acp.LoadSessionRequest): Promise<acp.LoadSessionResponse> {
     const result = await this.openExactSession(request.sessionId, this.startupModel(request._meta));
     return { configOptions: result.configOptions };
+  }
+
+  private async historyState(file?: string, nativeId?: string): Promise<OmpState> {
+    const state = await this.readState();
+    if (file && (state.sessionFile !== file || (nativeId && state.sessionId !== nativeId))) {
+      this.invalidateSession();
+      throw new Error("OMP selected a different session");
+    }
+    if (file && !nativeId) throw new Error("OMP session history requires a native ID");
+    if (state.isSettled !== true || state.isStreaming || state.isCompacting ||
+      state.hasPendingAsyncWork || (state.queuedMessageCount ?? 0) > 0) throw new Error("OMP session is not idle");
+    return state;
+  }
+
+  async readHistory({ sessionId }: LodySessionHistoryReadRequest, cwd: string): Promise<LodySessionHistoryReadResponse> {
+    if (this.active || this.sessionChanging || this.goalChanging || this.cancellationInFlight || this.manualCompaction?.activity.manualRunning) {
+      throw new Error("OMP work is still active");
+    }
+    if (!this.pristine) this.assertSession(sessionId);
+    this.sessionChanging = true;
+    try {
+      const before = await this.historyState(this.sessionId, this.nativeSessionId);
+      const entries = this.pristine
+        ? await coldHistory(sessionId, cwd, before.sessionFile, before.sessionId)
+        : activeHistory(await this.rpc.request("get_entries"));
+      await this.historyState(before.sessionFile, before.sessionId);
+      const updates = historyUpdates(entries);
+      if (this.failure) throw this.failure;
+      const failed = deferred<void>();
+      this.interruptHistory = () => failed.resolve();
+      this.enqueueNotification(async () => {
+        for (const update of updates) {
+          if (this.failure) return;
+          await this.host.update({ sessionId, update });
+        }
+      });
+      await Promise.race([this.notificationTail, failed.promise]);
+      if (this.failure || this.notificationFailure) throw new Error("OMP history delivery failed");
+      return {};
+    } finally {
+      this.interruptHistory = undefined;
+      this.sessionChanging = false;
+    }
   }
 
   async forkSession(request: acp.ForkSessionRequest): Promise<acp.ForkSessionResponse> {
@@ -976,6 +1021,8 @@ export class OmpRpcConnection {
   }
 
   private invalidateSession(): void {
+    // A failed switch may still have selected a file. Its directory is never a cold-read anchor.
+    this.pristine = false;
     this.subagents?.retire();
     this.subagents = undefined;
     this.dialogs.close();
@@ -1322,6 +1369,7 @@ export class OmpRpcConnection {
     this.subagents?.retire();
     this.subagents = undefined;
     this.dialogs.close();
+    this.interruptHistory?.();
     this.modelChangeFailure?.reject(safe);
     this.titleControl?.reject(safe);
     const active = this.active;

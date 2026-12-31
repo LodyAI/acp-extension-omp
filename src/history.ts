@@ -1,0 +1,189 @@
+import { constants, type BigIntStats } from "node:fs";
+import { lstat, open, realpath } from "node:fs/promises";
+import { basename, dirname, isAbsolute, resolve } from "node:path";
+import type { SessionNotification } from "@agentclientprotocol/sdk";
+import { z } from "zod";
+
+// A conventional name is necessary for discovery. It never establishes ownership by itself.
+export const defaultSessionName = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})\.jsonl$/u;
+const id = z.string().refine((v) => !!v.trim());
+export const historyRequest = z.strictObject({ sessionId: id });
+const entry = z.object({ id, parentId: id.nullable(), activeLeafId: id.nullable().optional(), type: id, message: z.unknown() });
+const snapshot = z.object({ entries: z.array(entry).max(100_000), leafId: id.nullable() });
+const header = z.object({ type: z.literal("session"), id, cwd: id, version: z.literal(3) });
+const title = z.object({ type: z.literal("title"), v: z.literal(1), title: z.string() });
+const fileLimit = 32 * 1024 * 1024;
+type Entry = z.infer<typeof entry>;
+type Update = SessionNotification["update"];
+
+function invalid(): never {
+  throw new Error("OMP session history is unavailable");
+}
+
+/** As in the previous v2 candidate, validate the cut before projecting a single message. */
+function branch(entries: Entry[], leaf: string | null): Entry[] {
+  const index = new Map(entries.map((row) => [row.id, row]));
+  if (index.size !== entries.length) invalid();
+  const verified = new Set<string>();
+  for (const item of entries) {
+    if (item.type === "session" || item.type === "title") invalid();
+    const path = new Set<string>();
+    let cursor: string | null = item.id;
+    while (cursor !== null && !verified.has(cursor)) {
+      const row = index.get(cursor);
+      if (!row || path.has(cursor)) invalid();
+      path.add(cursor);
+      cursor = row.parentId;
+    }
+    for (const key of path) verified.add(key);
+  }
+  const active: Entry[] = [];
+  while (leaf !== null) {
+    const row = index.get(leaf);
+    if (!row) invalid();
+    active.push(row);
+    leaf = row.parentId;
+  }
+  return active.reverse();
+}
+
+export function activeHistory(value: unknown): Entry[] {
+  const parsed = snapshot.safeParse(value);
+  if (!parsed.success) invalid();
+  return branch(parsed.data.entries, parsed.data.leafId);
+}
+
+function unchanged(a: BigIntStats, b: BigIntStats): boolean {
+  return a.dev === b.dev && a.ino === b.ino && a.uid === b.uid && a.nlink === b.nlink &&
+    a.size === b.size && a.ctimeNs === b.ctimeNs && a.mtimeNs === b.mtimeNs;
+}
+
+async function readJournal(file: string): Promise<string> {
+  const before = await lstat(file, { bigint: true });
+  if (!before.isFile() || before.nlink !== 1n || !process.getuid || before.uid !== BigInt(process.getuid()) ||
+    !before.size || before.size > fileLimit || !constants.O_NOFOLLOW || await realpath(file) !== file) invalid();
+  const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    if (!unchanged(before, await handle.stat({ bigint: true }))) invalid();
+    const bytes = Buffer.alloc(Number(before.size));
+    for (let offset = 0; offset < bytes.byteLength;) {
+      const { bytesRead } = await handle.read(bytes, offset, bytes.byteLength - offset, offset);
+      if (!bytesRead) invalid();
+      offset += bytesRead;
+    }
+    if (!unchanged(before, await handle.stat({ bigint: true })) || await realpath(file) !== file ||
+      !unchanged(before, await lstat(file, { bigint: true }))) invalid();
+    if (bytes.at(-1) !== 10) invalid();
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } finally {
+    await handle.close();
+  }
+}
+
+/** Only a never-activated native process can supply the current profile's project directory. */
+export async function coldHistory(file: string, cwd: string, anchor?: string, nativeId?: string): Promise<Entry[]> {
+  try {
+    if (!anchor || !nativeId || !isAbsolute(anchor) || resolve(anchor) !== anchor ||
+      defaultSessionName.exec(basename(anchor))?.[1] !== nativeId || !isAbsolute(file) ||
+      resolve(file) !== file || dirname(file) !== dirname(anchor)) invalid();
+    const sessionId = defaultSessionName.exec(basename(file))?.[1];
+    if (!sessionId) invalid();
+    const lines = (await readJournal(file)).slice(0, -1).split("\n", 100_003);
+    if (lines.length > 100_002) invalid();
+    const first: unknown = JSON.parse(lines[0]);
+    const slot = title.safeParse(first).success;
+    const session = header.parse(slot ? JSON.parse(lines[1]) : first);
+    if (session.id !== sessionId || !isAbsolute(session.cwd) || await realpath(session.cwd) !== await realpath(cwd)) invalid();
+    const entries = z.array(entry).max(100_000).parse(lines.slice(slot ? 2 : 1).map((line) => JSON.parse(line)));
+    const last = entries.at(-1);
+    return branch(entries, last?.activeLeafId !== undefined ? last.activeLeafId : last?.id ?? null);
+  } catch {
+    // Never forward a filesystem path, validation values, or partial JSON to the ACP peer.
+    invalid();
+  }
+}
+
+const message = z.object({
+  role: id, content: z.unknown(), synthetic: z.boolean().optional(), attribution: z.unknown(),
+});
+const text = z.object({ type: z.literal("text"), text: z.string() });
+const call = z.object({ type: z.literal("toolCall"), id, name: id });
+const result = z.object({ toolCallId: id, toolName: id, isError: z.boolean() });
+
+// Reuse the candidate's inline image boundary. Never resolve an attachment or fetch a URI.
+const maxImageBytes = 4 * 1024 * 1024;
+const image = z
+  .object({
+    type: z.literal("image"),
+    mimeType: z.enum(["image/png", "image/jpeg", "image/gif", "image/webp"]),
+    data: z
+      .string()
+      .min(1)
+      .max(4 * Math.ceil(maxImageBytes / 3)),
+  })
+  .refine(({ data, mimeType }) => {
+    if (data.length > 4 * Math.ceil(maxImageBytes / 3)) return false;
+    const bytes = Buffer.from(data, "base64");
+    if (bytes.length > maxImageBytes || bytes.toString("base64") !== data) return false;
+    switch (mimeType) {
+      case "image/png":
+        return bytes.subarray(0, 8).toString("hex") === "89504e470d0a1a0a";
+      case "image/jpeg":
+        return bytes.subarray(0, 3).toString("hex") === "ffd8ff";
+      case "image/gif":
+        return ["GIF87a", "GIF89a"].includes(bytes.toString("latin1", 0, 6));
+      case "image/webp":
+        return bytes.toString("latin1", 0, 4) === "RIFF" && bytes.toString("latin1", 8, 12) === "WEBP";
+    }
+  });
+
+export function historyUpdates(entries: Entry[]): Update[] {
+  const updates: Update[] = [];
+  const tools = new Map<string, string>();
+  const seen = new Set<string>();
+  for (const row of entries) {
+    if (row.type !== "message") continue;
+    const parsed = message.safeParse(row.message);
+    if (!parsed.success) invalid();
+    const { role, content, synthetic, attribution } = parsed.data;
+    if (synthetic || (role === "user" && attribution !== undefined && attribution !== "user")) continue;
+    if (role !== "user" && role !== "assistant" && role !== "toolResult") continue;
+    const blocks = typeof content === "string" ? [{ type: "text", text: content }] : content;
+    if (!Array.isArray(blocks)) invalid();
+    if (role === "toolResult") {
+      const data = result.safeParse(row.message);
+      if (!data.success) invalid();
+      const { toolCallId, toolName, isError } = data.data;
+      if (!tools.has(toolCallId)) continue;
+      if (toolName !== tools.get(toolCallId)) invalid();
+      tools.delete(toolCallId);
+      const body = isError ? [] : blocks.flatMap((block) => {
+        const value = text.safeParse(block);
+        return value.success ? [{ type: "content" as const, content: value.data }] : [];
+      });
+      updates.push({ sessionUpdate: "tool_call_update", toolCallId,
+        status: isError ? "failed" : "completed", ...(body.length ? { content: body } : {}) });
+      continue;
+    }
+    for (const block of blocks) {
+      const value = text.safeParse(block);
+      if (value.success) {
+        updates.push({ sessionUpdate: role === "user" ? "user_message_chunk" : "agent_message_chunk",
+          content: value.data, messageId: row.id });
+      } else if (role === "user") {
+        const inline = image.safeParse(block);
+        if (inline.success) updates.push({ sessionUpdate: "user_message_chunk", content: inline.data, messageId: row.id });
+      } else {
+        const tool = call.safeParse(block);
+        if (!tool.success) continue;
+        const { id: toolCallId, name } = tool.data;
+        if (seen.has(toolCallId)) invalid();
+        seen.add(toolCallId);
+        tools.set(toolCallId, name);
+        updates.push({ sessionUpdate: "tool_call", title: name, toolCallId, status: "in_progress", kind: "other" });
+      }
+      if (updates.length > 100_000) invalid();
+    }
+  }
+  return updates;
+}

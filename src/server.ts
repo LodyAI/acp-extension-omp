@@ -4,6 +4,7 @@ import { constants } from "node:os";
 import { Readable, Writable } from "node:stream";
 import { AgentSideConnection, RequestError, type Agent, type ClientCapabilities, type Stream } from "@agentclientprotocol/sdk";
 import { LODY_EXTENSION_METHODS, supportsLodySubagentEvents, type LodyExtensionCapabilities } from "acp-extension-core";
+import { historyRequest } from "./history.js";
 import { cancelRequest, listRequest, outputRequest } from "./subagents.js";
 import { formHost } from "./elicitation.js";
 import { goalCapability, goalRequest } from "./goals.js";
@@ -293,13 +294,19 @@ export function serve(stream: Stream, options: ServeOptions) {
             _meta: { lody: {
               usage: { version: 1 }, compaction: { version: 1 }, goal: goalCapability,
               subagents: { version: 1, lifecycle: true, list: true, cancel: true, output: true },
-              subagentEvents: { version: 1 },
+              subagentEvents: { version: 1 }, sessionHistory: { version: 1 },
             } satisfies LodyExtensionCapabilities },
           },
           authMethods: [],
         };
       },
       extMethod: async (method, params) => {
+        if (method === LODY_EXTENSION_METHODS.sessionHistoryRead) {
+          const request = historyRequest.safeParse(params);
+          if (!request.success) throw RequestError.invalidParams();
+          const directory = cwd ?? process.cwd();
+          return (await get(directory)).readHistory(request.data, directory);
+        }
         if (method === LODY_EXTENSION_METHODS.subagentsList) {
           const request = listRequest.safeParse(params);
           if (!request.success) throw RequestError.invalidParams();

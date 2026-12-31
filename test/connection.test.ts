@@ -1,3 +1,5 @@
+import { basename } from "node:path";
+import { appendFile, link, mkdir, readFile, realpath, symlink, truncate } from "node:fs/promises";
 import { isLodySubagentEvent, type LodySubagentEvent } from "acp-extension-core";
 import type { OmpHost } from "../src/connection.js";
 import type { DialogHost } from "../src/dialogs.js";
@@ -502,6 +504,226 @@ describe("OMP RPC connection", () => {
     });
     await expect(p.connection.prompt({ sessionId: session.sessionId, prompt: [{ type: "text", text: "/retry" }] }))
       .resolves.toEqual({ stopReason: "end_turn" });
+  });
+
+  describe("Core session history", () => {
+    const user = { id: "u", parentId: null, type: "message", message: { role: "user", content: "/rename literal" } };
+    const response = { id: "a", parentId: "u", type: "message", message: { role: "assistant",
+      content: [{ type: "text", text: "visible" }, { type: "thinking", thinking: "private" }], usage: { input: 10 } } };
+    const other = { ...response, id: "other", message: { role: "assistant", content: "private branch" } };
+    const valid = { entries: [user, response, other], leafId: "a" };
+    const visible = [
+      { sessionUpdate: "user_message_chunk", messageId: "u", content: { type: "text", text: "/rename literal" } },
+      { sessionUpdate: "agent_message_chunk", messageId: "a", content: { type: "text", text: "visible" } },
+    ];
+    const setup = () => {
+      const p = peer();
+      peers.push(p);
+      p.setState((c) => p.reply(c, { ...p.state, isSettled: true }));
+      p.onCommand("get_entries", (c) => p.reply(c, valid));
+      return p;
+    };
+    async function active() {
+      const p = setup();
+      const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+      const read = () => p.connection.readHistory({ sessionId }, "/work");
+      return { p, sessionId, read };
+    }
+
+    it("reads the selected chain in order, never submits historical commands or repeats accounting", async () => {
+      const { p, read, sessionId } = await active();
+      const from = p.received.length;
+      await expect(read()).resolves.toEqual({});
+      expect(p.updates).toEqual(visible.map((update) => ({ sessionId, update })));
+      expect(p.usages).toEqual([]);
+      expect(p.received.slice(from).map((c) => c.type)).toEqual(["get_state", "get_entries", "get_state"]);
+      await expect(p.connection.readHistory({ sessionId: "/elsewhere" }, "/work")).rejects.toThrow("identity");
+      await expect(p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "next" }] })).resolves.toEqual({ stopReason: "end_turn" });
+    });
+
+    it("only projects verified inline content, public tools and matched results", async () => {
+      const { p, read } = await active();
+      const picture = { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" };
+      const values = [
+        { role: "user", content: [{ ...picture, uri: "private" }, { ...picture, mimeType: "image/jpeg" },
+          { ...picture, data: "blob:private" }, { type: "resource_link", uri: "private" }] },
+        { role: "user", content: "private injected", attribution: "agent" },
+        { role: "assistant", content: "private", synthetic: true },
+        { role: "developer", content: "private" },
+        { role: "custom", content: "private" },
+        { role: "assistant", content: [
+          { type: "toolCall", id: "x", name: "read", arguments: "private" },
+          { type: "toolCall", id: "y", name: "failed", _meta: { lody: { task: "private" } } },
+        ] },
+        { role: "toolResult", toolCallId: "x", toolName: "read", content: [{ type: "text", text: "ok", data: "private" }],
+          details: "private", isError: false },
+        { role: "toolResult", toolCallId: "y", toolName: "failed", content: "private error", isError: true },
+        { role: "toolResult", toolCallId: "unknown", toolName: "read", content: "private", isError: false },
+      ];
+      const entries = values.map((message, i) => ({ type: "message", id: String(i), parentId: i ? String(i - 1) : null, message }));
+      p.onCommand("get_entries", (c) => p.reply(c, { entries, leafId: entries.at(-1)!.id }));
+      await read();
+      expect(p.updates.map((v) => v.update)).toEqual([
+        { sessionUpdate: "user_message_chunk", messageId: "0", content: picture },
+        { sessionUpdate: "tool_call", toolCallId: "x", title: "read", kind: "other", status: "in_progress" },
+        { sessionUpdate: "tool_call", toolCallId: "y", title: "failed", kind: "other", status: "in_progress" },
+        { sessionUpdate: "tool_call_update", toolCallId: "x", status: "completed",
+          content: [{ type: "content", content: { type: "text", text: "ok" } }] },
+        { sessionUpdate: "tool_call_update", toolCallId: "y", status: "failed" },
+      ]);
+    });
+
+    it.each([
+      { entries: [user, user], leafId: "u" },
+      { entries: [user, { ...response, parentId: "absent" }], leafId: "u" },
+      { entries: [user, { ...response, parentId: "a" }], leafId: "a" },
+      { entries: [user], leafId: "absent" },
+      { entries: [user] },
+      { entries: [user, { ...response, message: { role: "assistant", content: 1 } }], leafId: "a" },
+      { entries: [user, { ...response, message: { role: "assistant", content: [
+        { type: "toolCall", id: "x", name: "read" }, { type: "toolCall", id: "x", name: "write" }] } }], leafId: "a" },
+      { entries: [user, { ...response, message: { role: "assistant", content: [{ type: "toolCall", id: "x", name: "read" }] } },
+        { ...other, parentId: "a", message: { role: "toolResult", toolCallId: "x", toolName: "write", content: "x", isError: false } }],
+        leafId: "other" },
+    ])("rejects invalid tree or messages before any replay %#", async (snapshot) => {
+      const { p, read } = await active();
+      p.onCommand("get_entries", (c) => p.reply(c, snapshot));
+      await expect(read()).rejects.toThrow("history is unavailable");
+      expect(p.updates).toEqual([]);
+    });
+
+    it("declines optional history without breaking an older session that never supplied a native ID", async () => {
+      const p = setup();
+      delete p.state.sessionId;
+      const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+      const prompt = () => p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "ordinary message" }] });
+      await expect(prompt()).resolves.toEqual({ stopReason: "end_turn" });
+      await expect(p.connection.readHistory({ sessionId }, "/work")).rejects.toThrow("requires a native ID");
+      expect(p.updates).toHaveLength(1);
+      await expect(prompt()).resolves.toEqual({ stopReason: "end_turn" });
+      expect(p.updates.map((n) => n.sessionId)).toEqual([sessionId, sessionId]);
+      expect(p.received.some((c) => c.type === "get_entries")).toBe(false);
+    });
+
+    it.each(["drift", "lost ID", "file", "busy", "unsettled", "command", "refused"])("fails closed on %s at the snapshot boundary", async (mode) => {
+      const { p, read } = await active();
+      p.onCommand("get_entries", (c) => {
+        if (mode === "drift") p.state.sessionId = "changed";
+        if (mode === "lost ID") delete p.state.sessionId;
+        if (mode === "file") p.state.sessionFile = "/changed";
+        if (mode === "busy") p.setState((command) => p.reply(command, { ...p.state, isSettled: true, isStreaming: true }));
+        if (mode === "unsettled") p.setState((command) => p.reply(command, { ...p.state, isSettled: false }));
+        if (mode === "command" || mode === "refused") p.emit({ type: "response", id: c.id, success: mode !== "refused", data: valid });
+        else p.reply(c, valid);
+      });
+      await expect(read()).rejects.toThrow();
+      expect(p.updates).toEqual([]);
+      if (["drift", "lost ID", "file"].includes(mode)) await expect(read()).rejects.toThrow("identity");
+    });
+
+    it("holds the session through notification drain and does not reorder history", async () => {
+      const { p, sessionId, read } = await active();
+      const entered = deferred<void>();
+      const release = deferred<void>();
+      p.setUpdate(async (notification) => {
+        p.updates.push(notification);
+        entered.resolve();
+        await release.promise;
+      });
+      const pending = read();
+      await entered.promise;
+      await expect(p.connection.newSession({ cwd: "/work", mcpServers: [] })).rejects.toThrow("active");
+      await expect(p.connection.prompt({ sessionId, prompt: [] })).rejects.toThrow("active");
+      await expect(read()).rejects.toThrow("active");
+      expect(p.updates).toHaveLength(1);
+      release.resolve();
+      await expect(pending).resolves.toEqual({});
+      expect(p.updates.map((e) => e.update)).toEqual(visible);
+    });
+
+    it("releases a blocked read on native EOF without resuming the batch", async () => {
+      const { p, read } = await active();
+      const entered = deferred<void>();
+      const release = deferred<void>();
+      p.setUpdate(async (item) => { p.updates.push(item); entered.resolve(); await release.promise; });
+      const pending = read();
+      await entered.promise;
+      p.close();
+      await expect(pending).rejects.toThrow("history delivery failed");
+      release.resolve();
+      expect(p.updates).toHaveLength(1);
+    });
+
+    it("stops delivery on host failure and closes without exposing diagnostics", async () => {
+      const { p, read } = await active();
+      p.setUpdate(async (item) => { p.updates.push(item); throw new Error("private"); });
+      await expect(read()).rejects.toThrow("history delivery failed");
+      expect(p.updates).toHaveLength(1);
+      expect(p.failures.map((e) => e.message)).toEqual(["OMP RPC connection closed"]);
+    });
+
+    describe.skipIf(process.platform === "win32")("read-only native journal", () => {
+      async function fixture() {
+        const p = setup();
+        const cwd = await realpath(await mkdtemp(join(tmpdir(), "omp-read-test-")));
+        directories.push(cwd);
+        const id = "00000000-1111-2222-3333-000000000001";
+        const sessionId = join(cwd, "2026-10-11T00-00-00-123Z_" + id + ".jsonl");
+        p.state.sessionId = id.replace(/1$/, "2");
+        p.state.sessionFile = sessionId.replace(id, p.state.sessionId);
+        const header = { type: "session", version: 3, id, cwd };
+        const save = async (...rows: unknown[]) => {
+          const content = rows.map((row) => JSON.stringify(row)).join("\n") + "\n";
+          await writeFile(sessionId, content);
+          return content;
+        };
+        const read = (path = sessionId) => p.connection.readHistory({ sessionId: path }, cwd);
+        return { p, cwd, sessionId, header, read, save };
+      }
+      it.each(["slot", "header", "null"])("replays the durable active leaf with %s and never activates the file", async (mode) => {
+        const { p, read, save, sessionId, header } = await fixture();
+        const content = await save(...mode === "slot" ? [{ type: "title", v: 1, title: "synthetic" }] : [],
+          header, user, response, { ...other, activeLeafId: mode === "null" ? null : "a" });
+        await expect(read()).resolves.toEqual({});
+        expect(p.updates.map((e) => e.update)).toEqual(mode === "null" ? [] : visible);
+        expect(p.received.map((c) => c.type)).toEqual(["get_state", "get_state"]);
+        expect(await readFile(sessionId, "utf8")).toBe(content);
+        await expect(p.connection.prompt({ sessionId, prompt: [] })).rejects.toThrow("identity");
+      });
+
+      it.each(["header id", "cwd", "version", "slot", "damage", "truncated", "leaf", "hard link", "symbolic link",
+        "relative", "traversal", "other directory", "too large", "invalidated", "anchor"])("rejects %s without partial output", async (mode) => {
+        const { p, cwd, sessionId, read, header, save } = await fixture();
+        let path = sessionId;
+        if (mode === "header id") header.id = p.state.sessionId!;
+        if (mode === "cwd") header.cwd = tmpdir();
+        if (mode === "version") header.version = 4;
+        if (mode === "anchor") p.state.sessionId = header.id;
+        await save(...mode === "slot" ? [{ type: "title", v: 2, title: "unknown" }] : [],
+          header, user, response, ...mode === "leaf" ? [{ ...other, activeLeafId: "absent" }] : []);
+        if (mode === "damage") await appendFile(sessionId, "not JSON\n");
+        if (mode === "truncated") await appendFile(sessionId, "{");
+        if (mode === "too large") await truncate(sessionId, 32 * 1024 * 1024 + 1);
+        if (mode === "hard link") await link(sessionId, join(cwd, "linked"));
+        if (mode === "symbolic link") {
+          await rename(sessionId, join(cwd, "target"));
+          await symlink(join(cwd, "target"), sessionId);
+        }
+        if (mode === "relative") path = basename(sessionId);
+        if (mode === "traversal") path = cwd + "/../" + basename(cwd) + "/" + basename(sessionId);
+        if (mode === "other directory") {
+          path = join(cwd, "foreign", basename(sessionId));
+          await mkdir(join(cwd, "foreign"));
+          await rename(sessionId, path);
+        }
+        if (mode === "invalidated") {
+          p.setSessionChange((c) => p.reply(c, { cancelled: true }));
+          await expect(p.connection.newSession({ cwd, mcpServers: [] })).rejects.toThrow();
+        }
+        await expect(read(path)).rejects.toThrow(mode === "invalidated" ? "identity" : "history is unavailable");
+        expect(p.updates).toEqual([]);
+      });
+    });
   });
 
   describe("Core subagent controls", () => {
