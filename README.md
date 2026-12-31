@@ -57,8 +57,11 @@ native session identity and Core usage accumulation.
 `newSession`、`loadSession`、`resumeSession` 和 `session/fork` 接受宿主给的 MCP
 列表（包括 `lody` stdio），但丢弃配置，不转发给 OMP、不宣告 MCP 能力，也不提供工具桥。
 
-基本 full fork 会验证并精确打开源 `sessionFile`，在空闲状态调用原生 `fork`，
-再读取并验证不同、非空的持久新文件，以该原样身份继续会话。
+完整分叉优先在持有源会话的空闲 ACP 连接上执行。适配器核实当前文件与原生 ID 后直接调用
+`fork`，避免重复激活源会话。分叉后该连接只接收新身份，原会话可以由另一连接精确恢复。
+非当前会话仍要求精确打开。对于标准文件名，先通过 `get_session_lease` 排除占用或所有权未知的源。
+旧版明确不认识该命令时仍逐字核实切换后的文件。不能把 OMP 写入冲突时创建的续接文件当作分叉。
+两条路径都要求不同且非空的新文件。
 不支持历史切点 `forkAtTurn.turnId` 或非空 `additionalDirectories`；
 普通 `_meta.lody.turnId` 不是历史切点。原生准备或变更后失败须重新准备会话。
 

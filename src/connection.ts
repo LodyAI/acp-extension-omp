@@ -1,9 +1,10 @@
 import { stat } from "node:fs/promises";
+import { basename } from "node:path";
 import type * as acp from "@agentclientprotocol/sdk";
 import { z } from "zod";
 import { SessionUsageAccumulator, type SessionUsageUpdate } from "acp-extension-core";
 
-import { OmpRpcTransport, type OmpStream } from "./rpc-transport.js";
+import { OmpRpcTransport, OmpUnsupportedCommand, type OmpStream } from "./rpc-transport.js";
 
 export type OmpHost = {
   update(notification: acp.SessionNotification): Promise<void>;
@@ -41,6 +42,9 @@ const ompStateSchema = z.object({
   isSettled: z.boolean().optional(),
 });
 
+// Only a hint for a negative lease check. Never use the filename to establish identity.
+const defaultSessionName = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})\.jsonl$/u;
+const leaseReport = z.object({ held: z.array(z.string()), unknown: z.array(z.string()) });
 const sessionIdentitySchema = z.object({ sessionFile: z.string().min(1) });
 const sessionTitleSchema = z.object({ sessionName: z.string().min(1) });
 const explicitRenamePrefix = /^\/rename(?=\s)/u;
@@ -274,8 +278,10 @@ export class OmpRpcConnection {
     const startupModel = this.startupModel(request._meta);
     this.sessionChanging = true;
     try {
+      const owned = request.sessionId === this.sessionId;
+      const nativeId = this.nativeSessionId;
       this.invalidateSession();
-      const source = await this.switchSession(request.sessionId);
+      const source = await this.forkSource(request.sessionId, owned, nativeId);
       if (
         source.isStreaming || source.isCompacting || source.hasPendingAsyncWork ||
         (source.queuedMessageCount ?? 0) > 0 || source.isSettled === false
@@ -550,6 +556,31 @@ export class OmpRpcConnection {
   private async requireSessionFile(sessionFile: string): Promise<void> {
     const file = await stat(sessionFile);
     if (!file.isFile() || file.size === 0) throw new Error("OMP native session file is invalid");
+  }
+
+  private async forkSource(sessionFile: string, owned: boolean, nativeId: string): Promise<OmpState> {
+    if (owned) {
+      // Reopening even our own journal records a new activation. Snapshot it in place.
+      await this.requireSessionFile(sessionFile);
+      const state = await this.readState();
+      if (state.sessionFile !== sessionFile || (nativeId && nativeId !== state.sessionId)) {
+        throw new Error("OMP selected a different session");
+      }
+      return state;
+    }
+    const id = defaultSessionName.exec(basename(sessionFile))?.[1];
+    if (id) {
+      try {
+        const report = leaseReport.safeParse(await this.rpc.request("get_session_lease", { sessionIds: [id] }));
+        if (!report.success || report.data.held.length || report.data.unknown.length) {
+          throw new Error("OMP fork source is busy or its ownership is unknown");
+        }
+      } catch (error) {
+        if (!(error instanceof OmpUnsupportedCommand)) throw error;
+      }
+    }
+    // The lease can change after the query. Always verify the file OMP actually selected.
+    return this.switchSession(sessionFile);
   }
 
   private async switchSession(nativeSession: string): Promise<OmpState> {

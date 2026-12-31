@@ -36,6 +36,10 @@ evidence for that version. The current evidence for these advertisements is a si
 toolchain on macOS arm64 (see `TESTING.md`); whether that is enough to release
 is a maintainer decision at the release gate.
 
+OMP 19.9.0、19.9.1 上的分叉有连接限制。持有源文件的连接可以直接分叉，其他连接须等源文件释放。
+原能力探针要求从另一连接对仍占用的源文件分叉，继续判为失败。当前上游 `switch_session`
+在激活时会写入记录，不能用它对正在使用的文件做只读快照。
+
 Current terminal `prompt_result` frames must supply a recognized status and
 boolean `sessionSettled`. A yielded result with `sessionSettled: false` does not
 release request admission: the adapter waits for native `session_settled`, then

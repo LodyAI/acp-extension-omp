@@ -3,7 +3,11 @@ export type OmpStream = {
   readable: ReadableStream<Uint8Array>;
 };
 
+/** A matched unknown-command response, without any native diagnostic text. */
+export class OmpUnsupportedCommand extends Error {}
+
 type Pending = {
+  command: string;
   resolve(value: unknown): void;
   reject(error: Error): void;
   onError?: (error: Error) => void;
@@ -37,7 +41,7 @@ export class OmpRpcTransport {
   ): Promise<unknown> {
     this.assertOpen();
     return new Promise<unknown>((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, onError });
+      this.pending.set(id, { command: type, resolve, reject, onError });
       void this.send({ id, type, ...fields }).catch((error: unknown) => this.fail(error));
     });
   }
@@ -104,9 +108,14 @@ export class OmpRpcTransport {
       const pending = this.pending.get(frame.id);
       if (!pending) return;
       this.pending.delete(frame.id);
-      if (frame.success === true) pending.resolve(frame.data);
+      const matches = frame.command === pending.command ||
+        (frame.command === undefined && pending.command !== "get_session_lease");
+      if (frame.success === true && matches) pending.resolve(frame.data);
       else {
-        const error = new Error("OMP RPC command failed");
+        const unsupported = frame.success === false && frame.command === pending.command &&
+          frame.error === `Unknown command: ${pending.command}`;
+        const error = unsupported ? new OmpUnsupportedCommand("OMP RPC command is not supported")
+          : new Error("OMP RPC command failed");
         pending.onError?.(error);
         pending.reject(error);
       }
