@@ -24,7 +24,7 @@ Status: repository candidate; no production OMP version is declared supported ye
 ## Runtime and release policy
 
 Version strings record evidence; they do not prove protocol compatibility.
-The candidate advertises Lody usage, compaction, goal and subagent control, `sessionCapabilities.resume`,
+The candidate advertises Lody usage, compaction, goal, subagent control and negotiated subagent events, `sessionCapabilities.resume`,
 `sessionCapabilities.fork` and `promptCapabilities.image`. It withholds
 `loadSession` because the adapter does not replay history; explicit
 contract-runner calls still exercise that implementation path.
@@ -43,6 +43,9 @@ OMP 19.9.0、19.9.1 上的分叉有连接限制。持有源文件的连接可以
 子代理管理依赖原生 ready、订阅、实时名单以及子文件归属。旧运行时不具备这些协议时，
 即使初始化列出了适配器接口，控制请求仍会失败。旧任务面板对同名后续执行的终态合并
 仍有限制。不能据此认定旧面板已通过发布验收。
+双端协商 Core 运行事件还需原生 `events` 订阅。19.9.0、19.9.1 的子消息只带原生名字，
+在同一连接中重复使用名字时只接受带完整归属的进度，子消息不再串流。
+生命周期丢帧后无法核实遗漏的运行，本连接不再开放子输出流和记录读取。
 
 Current terminal `prompt_result` frames must supply a recognized status and
 boolean `sessionSettled`. A yielded result with `sessionSettled: false` does not

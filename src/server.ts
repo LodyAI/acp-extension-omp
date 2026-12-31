@@ -3,7 +3,7 @@ import { writeSync } from "node:fs";
 import { constants } from "node:os";
 import { Readable, Writable } from "node:stream";
 import { AgentSideConnection, RequestError, type Agent, type ClientCapabilities, type Stream } from "@agentclientprotocol/sdk";
-import { LODY_EXTENSION_METHODS, type LodyExtensionCapabilities } from "acp-extension-core";
+import { LODY_EXTENSION_METHODS, supportsLodySubagentEvents, type LodyExtensionCapabilities } from "acp-extension-core";
 import { cancelRequest, listRequest, outputRequest } from "./subagents.js";
 import { formHost } from "./elicitation.js";
 import { goalCapability, goalRequest } from "./goals.js";
@@ -273,6 +273,8 @@ export function serve(stream: Stream, options: ServeOptions) {
           permission: (request, cancellationSignal) =>
             client.request("session/request_permission", request, { cancellationSignal }),
           usage: (usage) => client.extNotification(LODY_EXTENSION_METHODS.sessionUsageUpdate, usage),
+          subagentEvent: supportsLodySubagentEvents(capabilities)
+            ? (event) => client.extNotification(LODY_EXTENSION_METHODS.subagentEvent, event) : undefined,
           failure: abortParent,
         }
       );
@@ -291,6 +293,7 @@ export function serve(stream: Stream, options: ServeOptions) {
             _meta: { lody: {
               usage: { version: 1 }, compaction: { version: 1 }, goal: goalCapability,
               subagents: { version: 1, lifecycle: true, list: true, cancel: true, output: true },
+              subagentEvents: { version: 1 },
             } satisfies LodyExtensionCapabilities },
           },
           authMethods: [],
