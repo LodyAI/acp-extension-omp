@@ -509,9 +509,15 @@ describe("OMP RPC connection", () => {
       toolCallId: tool.toolCallId, approval: true, options: ["Approve", "Approve task for this session", "Deny"],
     };
     const selected = (optionId: string): acp.RequestPermissionResponse => ({ outcome: { outcome: "selected", optionId } });
-    async function harness(dialogs: DialogHost = {}, frames = [tool, request] as Record<string, unknown>[]) {
+    async function harness(dialogs: DialogHost = {}, frames = [tool, request] as Record<string, unknown>[],
+      optIn: "yes" | "no" | "legacy" | "malformed" = "yes") {
       const p = peer(dialogs);
       peers.push(p);
+      if (dialogs.forms?.core) p.onCommand("set_ask_dialog", (command) => {
+        if (optIn === "legacy") p.emit({ type: "response", command: command.type, id: command.id, success: false,
+          error: "Unknown command: set_ask_dialog" });
+        else p.reply(command, { enabled: optIn === "malformed" ? 1 : optIn === "yes" && command.enabled });
+      });
       const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
       const replies: Record<string, unknown>[] = [];
       const response = deferred<Record<string, unknown>>();
@@ -590,6 +596,131 @@ describe("OMP RPC connection", () => {
       else if (event === "settled") await expect(prompt).resolves.toEqual({ stopReason: "end_turn" });
       else if (event !== "disconnect") await finish();
       expect(replies).toEqual(event === "duplicate" ? [{ type: "extension_ui_response", id: request.id, cancelled: true }] : []);
+    });
+
+    const ask = {
+      type: "extension_ui_request", method: "ask", id: "ask-1", questions: [
+        { id: "second", header: "Choice", question: "Choose", options: [
+          { label: "A", description: "Alpha", preview: "Sample" }, { label: "B" },
+        ] },
+        { id: "first", question: "Many", options: [{ label: "X" }, { label: "Y" }], multi: true },
+        { id: "text", question: "Details", options: [] },
+      ],
+    };
+    const input = { type: "extension_ui_request", method: "input", title: "Name", id: "input" };
+    const accept = (content: Record<string, string | string[]>): acp.CreateElicitationResponse => ({ action: "accept", content });
+
+    it("preserves ordered question ids, alternatives, free text and option metadata through a Core form", async () => {
+      const sent = deferred<acp.CreateElicitationRequest>();
+      const { response, sessionId, finish } = await harness({ forms: { core: true, request: async (params) => {
+        sent.resolve(params);
+        return accept({ question_1: ["Y", "X"], question_2: "free", custom_0: "alternative" });
+      } } }, [ask]);
+      expect(await sent.promise).toMatchObject({
+        sessionId, mode: "form", _meta: { lody: { elicitation: { version: 1 } } },
+        requestedSchema: { required: ["question_2"], properties: {
+          question_0: { title: "Choice", oneOf: [
+            { const: "A", description: "Alpha", _meta: { lody: { elicitation: { preview: "Sample" } } } }, { const: "B" },
+          ] },
+          custom_0: { type: "string", _meta: { lody: { elicitation: { version: 1, customAnswerFor: "question_0" } } } },
+          question_1: { type: "array", items: { anyOf: [{ const: "X" }, { const: "Y" }] } },
+          question_2: { type: "string", description: "Details" },
+        } },
+      });
+      expect(await response).toEqual({ type: "extension_ui_response", id: ask.id, answers: [
+        { id: "second", selectedOptions: [], customInput: "alternative" },
+        { id: "first", selectedOptions: ["Y", "X"] },
+        { id: "text", selectedOptions: [], customInput: "free" },
+      ] });
+      await finish();
+    });
+
+    it.each([
+      { question_0: "unknown" }, { question_0: ["A", "B"] }, { question_1: ["Y", "Y"] },
+      { question_1: "X" }, { question_1: [] }, { question_2: ["wrong"] }, { question_2: "  " },
+      { custom_0: "also selected" }, { reserved: "ignored?" }, { custom_2: "extra" },
+    ] as Record<string, string | string[]>[])("never partially answers malformed question results %#", async (extra) => {
+      const { response, finish } = await harness({ forms: { core: true, request: async () => accept({
+        question_0: "A", question_1: ["X"], question_2: "text", ...extra,
+      }) } }, [ask]);
+      expect(await response).toEqual({ type: "extension_ui_response", id: ask.id, cancelled: true });
+      await finish();
+    });
+
+    it.each([
+      [{ ...input, method: "select", options: ["red", "blue"] }, "blue", { value: "blue" }],
+      [{ ...input, method: "editor", prefill: "seed" }, "changed", { value: "changed" }],
+      [{ ...input, method: "confirm", message: "Continue?" }, "No", { confirmed: false }],
+      [{ ...input, method: "confirm", message: "Continue?" }, "Yes", { confirmed: true }],
+      [input, "plain", { value: "plain" }],
+    ] as const)("uses standard form-only negotiation for dialog %#", async (frame, value, expected) => {
+      const sent = deferred<acp.CreateElicitationRequest>();
+      const { p, response, finish } = await harness({ forms: { core: false, request: async (params) => {
+        sent.resolve(params);
+        return accept({ answer: value });
+      } } }, [frame]);
+      const params = await sent.promise;
+      expect(params._meta).toBeUndefined();
+      expect(params).toMatchObject({ requestedSchema: { required: ["answer"], properties: { answer: { type: "string" } } } });
+      expect(await response).toEqual({ type: "extension_ui_response", id: frame.id, ...expected });
+      expect(p.received.some((f) => f.type === "set_ask_dialog")).toBe(false);
+      await finish();
+    });
+
+    it("marks secret input only for a negotiated Core client and respects decline", async () => {
+      const sent = deferred<acp.CreateElicitationRequest>();
+      const { response, finish } = await harness({ forms: { core: true, request: async (params) => {
+        sent.resolve(params);
+        return { action: "decline" };
+      } } }, [{ ...input, secret: true }]);
+      expect(await sent.promise).toMatchObject({ requestedSchema: { properties: {
+        answer: { _meta: { lody: { elicitation: { version: 1, secret: true } } } },
+      } } });
+      expect(await response).toEqual({ type: "extension_ui_response", id: input.id, cancelled: true });
+      await finish();
+    });
+
+    it.each([
+      { ...input, secret: true }, { ...input, method: "form", html: "<form></form>" },
+      { ...input, method: "select", options: ["A"], selectionMarker: "checkbox" },
+      { ...input, method: "select", options: ["A", "A"] }, { ...input, approval: true }, ask,
+      { ...input, method: "select", toolCallId: "tool", options: ["Approve", "Deny"] },
+    ])("keeps unsupported or unnegotiated input out of ordinary forms %#", async (frame) => {
+      const sent: unknown[] = [];
+      const { response, finish } = await harness({ forms: { core: false, request: async (params) => {
+        sent.push(params);
+        return accept({ answer: "A" });
+      } } }, [frame]);
+      expect(await response).toEqual({ type: "extension_ui_response", id: frame.id, cancelled: true });
+      expect(sent).toEqual([]);
+      await finish();
+    });
+
+    it.each(["no", "legacy", "malformed"] as const)("requires native opt-in for structured ask on %s", async (mode) => {
+      const { response, finish } = await harness({ forms: { core: true, request: async () => accept({
+        question_0: "B", question_1: ["X"], question_2: "text",
+      }) } }, [ask], mode);
+      expect(await response).toEqual({ type: "extension_ui_response", id: ask.id, cancelled: true });
+      await finish();
+    });
+
+    it("dismisses an unsignalled extension after abort and respects its actual local terminal", async () => {
+      const asked = deferred<AbortSignal>();
+      const answer = deferred<acp.CreateElicitationResponse>();
+      const { p, sessionId, prompt, terminal, replies } = await harness({ forms: { core: true, request: async (_, signal) => {
+        asked.resolve(signal);
+        return answer.promise;
+      } } }, [input]);
+      const signal = await asked.promise;
+      p.setAbort((command) => p.reply(command));
+      p.onCommand("extension_ui_response", (reply) => { replies.push(reply); p.emit({ ...terminal, agentInvoked: false }); });
+      await p.connection.cancel({ sessionId });
+      expect(signal.aborted).toBe(true);
+      answer.resolve(accept({ answer: "stale" }));
+      await expect(prompt).resolves.toEqual({ stopReason: "end_turn" });
+      expect(replies).toEqual([{ type: "extension_ui_response", id: input.id, cancelled: true }]);
+      expect(p.received.filter((c) => c.type === "abort" || c.type === "extension_ui_response").map((c) => c.type))
+        .toEqual(["abort", "extension_ui_response"]);
     });
 
     it("withdraws a timed out request without selecting any recommended answer", async () => {

@@ -2,8 +2,9 @@ import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process"
 import { writeSync } from "node:fs";
 import { constants } from "node:os";
 import { Readable, Writable } from "node:stream";
-import { AgentSideConnection, RequestError, type Agent, type Stream } from "@agentclientprotocol/sdk";
+import { AgentSideConnection, RequestError, type Agent, type ClientCapabilities, type Stream } from "@agentclientprotocol/sdk";
 import { LODY_EXTENSION_METHODS, type LodyExtensionCapabilities } from "acp-extension-core";
+import { formHost } from "./elicitation.js";
 import { goalCapability, goalRequest } from "./goals.js";
 import packageJson from "../package.json" with { type: "json" };
 
@@ -127,6 +128,7 @@ export function serve(stream: Stream, options: ServeOptions) {
   let child: ChildProcess | undefined;
   let runtime: OmpRpcConnection | undefined;
   let cwd: string | undefined;
+  let capabilities: ClientCapabilities | undefined;
   let closing: Promise<void> | undefined;
   let parentFailed = false;
   let closeRequested = false;
@@ -265,6 +267,8 @@ export function serve(stream: Stream, options: ServeOptions) {
         },
         {
           update: (notification) => client.sessionUpdate(notification),
+          forms: formHost(capabilities, (request, cancellationSignal) =>
+            client.request("elicitation/create", request, { cancellationSignal })),
           permission: (request, cancellationSignal) =>
             client.request("session/request_permission", request, { cancellationSignal }),
           usage: (usage) => client.extNotification(LODY_EXTENSION_METHODS.sessionUsageUpdate, usage),
@@ -274,17 +278,20 @@ export function serve(stream: Stream, options: ServeOptions) {
       return runtime;
     };
     return {
-      initialize: async () => ({
-        protocolVersion: 1,
-        agentInfo: { name: "omp-rpc", version: packageJson.version },
-        agentCapabilities: {
-          promptCapabilities: { image: true, embeddedContext: false },
-          // loadSession stays unadvertised: session/load must replay history and this adapter only switches files.
-          sessionCapabilities: { resume: {}, fork: {} },
-          _meta: { lody: { usage: { version: 1 }, compaction: { version: 1 }, goal: goalCapability } satisfies LodyExtensionCapabilities },
-        },
-        authMethods: [],
-      }),
+      initialize: async (request) => {
+        capabilities ??= request.clientCapabilities ?? {};
+        return {
+          protocolVersion: 1,
+          agentInfo: { name: "omp-rpc", version: packageJson.version },
+          agentCapabilities: {
+            promptCapabilities: { image: true, embeddedContext: false },
+            // loadSession stays unadvertised: session/load must replay history and this adapter only switches files.
+            sessionCapabilities: { resume: {}, fork: {} },
+            _meta: { lody: { usage: { version: 1 }, compaction: { version: 1 }, goal: goalCapability } satisfies LodyExtensionCapabilities },
+          },
+          authMethods: [],
+        };
+      },
       extMethod: async (method, params) => {
         if (method === LODY_EXTENSION_METHODS.sessionGoal) {
           const request = goalRequest.safeParse(params);

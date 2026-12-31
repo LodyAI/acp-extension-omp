@@ -378,6 +378,15 @@ macOS arm64、Node 24.22.1、Core 0.4.0、隔离 `fixture` profile 和本机模�
 第三次取消后收到匹配请求 ID 的 `$/cancel_request`，迟到的批准无效，只有原始模型请求。
 随后新 prompt 成功。未测试真实系统命令、第三方扩展和生产权限策略。
 
+### 表单开发验证（2026-12-31）
+
+在 #54 的 `c9a2f9c` 上加入表单。沿用本页两版 19.9.x 官方二进制和隔离环境，
+只在临时 profile 放置本地合成命令，用扩展 UI 发出问题，再核对命令实际收到的答案。
+两版的标准 ACP 表单均通过单选、输入、明确否、编辑、拒答和撤回。
+在 Core 协商下另验证两题的选项预览、顺序和自定义答案。没有模型请求。
+在本次测试中，扩展命令收到取消后正常返回，OMP 给出本地完成，ACP 保留 `end_turn`。
+默认 RPC 模型的工具列表未包含内置 ask；本次证据限于扩展 UI。
+
 ## Remaining gates
 
 The OMP 18.2.8 baseline real contract passed on macOS arm64 / Node 22.22.3
