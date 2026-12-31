@@ -1,0 +1,10 @@
+{
+  "usage": { "version": 1 },
+  "compaction": { "version": 1 },
+  "goal": {
+    "version": 1,
+    "actions": ["set", "pause", "resume", "clear"],
+    "controlActions": ["pause", "clear"],
+    "promptActions": ["set", "resume", "pause", "clear"]
+  }
+}

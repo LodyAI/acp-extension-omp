@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import expectedLody from "./expected-lody-capabilities.json" with { type: "json" };
 import { access, copyFile, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { constants, readFileSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
@@ -416,7 +417,7 @@ try {
     agentCapabilities: {
       promptCapabilities: { image: true, embeddedContext: false },
       sessionCapabilities: { resume: {}, fork: {} },
-      _meta: { lody: { usage: { version: 1 }, compaction: { version: 1 } } },
+      _meta: { lody: expectedLody },
     },
     authMethods: [],
   };

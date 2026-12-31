@@ -2,6 +2,7 @@
 // 真实 OMP + 本地回环模型，隔离 HOME/profile，无用户凭据。每个新的 OMP 目标行都要重跑。
 // 用法：node scripts/capability-probe.mjs /abs/dist/index.js /abs/omp
 import assert from "node:assert/strict";
+import expectedLody from "./expected-lody-capabilities.json" with { type: "json" };
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
@@ -158,7 +159,7 @@ try {
   assert.deepEqual(out.capabilities, {
     promptCapabilities: { image: true, embeddedContext: false },
     sessionCapabilities: { resume: {}, fork: {} },
-    _meta: { lody: { usage: { version: 1 }, compaction: { version: 1 } } },
+    _meta: { lody: expectedLody },
   }, "probe must run against the reviewed capability set");
   const created = await source.request("session/new", session);
   const sourceFile = created.sessionId;

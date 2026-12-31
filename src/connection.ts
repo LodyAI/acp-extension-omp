@@ -1,9 +1,13 @@
 import { stat } from "node:fs/promises";
-import { basename } from "node:path";
 import type * as acp from "@agentclientprotocol/sdk";
+import { basename } from "node:path";
 import { z } from "zod";
 import { SessionUsageAccumulator, type SessionUsageUpdate } from "acp-extension-core";
 
+import {
+  goalAction, goalSnapshot, readGoal, verifyGoal,
+  type GoalAction, type GoalRequest, type NativeGoal,
+} from "./goals.js";
 import { OmpActivities } from "./activities.js";
 import { OmpRpcTransport, OmpUnsupportedCommand, type OmpStream } from "./rpc-transport.js";
 
@@ -35,6 +39,7 @@ const ompStateSchema = z.object({
   sessionId: z.string().optional(),
   model: ompModelSchema.optional(),
   sessionName: z.unknown().optional(),
+  goal: z.unknown().optional(),
   thinkingLevel: z.string().optional(),
   isStreaming: z.boolean().optional(),
   isCompacting: z.boolean().optional(),
@@ -57,6 +62,12 @@ type OmpState = z.infer<typeof ompStateSchema>;
 type ActivePrompt = {
   id: string;
   activities: OmpActivities;
+  goal?: {
+    phase: "checking" | "activating" | "native";
+    started: boolean;
+    yielded: boolean;
+    settled: boolean;
+  };
   resolve(value: acp.PromptResponse): void;
   reject(error: Error): void;
   done: Promise<acp.PromptResponse>;
@@ -232,6 +243,11 @@ export class OmpRpcConnection {
   private cancellationInFlight: ActivePrompt | undefined;
   private titleControl: TitleControl | undefined;
   private sessionChanging = false;
+  private goalChanging = false;
+  private goalPrompt?: { controller: AbortController; done: Promise<acp.PromptResponse> };
+  private lastGoal: string | undefined;
+  private currentGoal?: NativeGoal;
+  private goalRevision = 0;
   private modelChoices = new Map<string, OmpModel>();
   private modelChangeFailure: { reject(error: Error): void } | undefined;
   private failure: Error | undefined;
@@ -245,7 +261,7 @@ export class OmpRpcConnection {
 
 
   async newSession(request: acp.NewSessionRequest): Promise<acp.NewSessionResponse> {
-    if (this.active || this.sessionChanging || this.cancellationInFlight) throw new Error("OMP work is still active");
+    if (this.active || this.sessionChanging || this.goalChanging || this.cancellationInFlight) throw new Error("OMP work is still active");
     const startupModel = this.startupModel(request._meta);
     this.sessionChanging = true;
     try {
@@ -277,7 +293,7 @@ export class OmpRpcConnection {
       }
     }
     if (!request.sessionId) throw new Error("OMP native session id is required");
-    if (this.active || this.sessionChanging || this.cancellationInFlight) throw new Error("OMP work is still active");
+    if (this.active || this.sessionChanging || this.goalChanging || this.cancellationInFlight) throw new Error("OMP work is still active");
     const startupModel = this.startupModel(request._meta);
     this.sessionChanging = true;
     try {
@@ -303,7 +319,7 @@ export class OmpRpcConnection {
   }
 
   async setSessionConfigOption(request: acp.SetSessionConfigOptionRequest): Promise<acp.SetSessionConfigOptionResponse> {
-    if (this.active || this.sessionChanging || this.cancellationInFlight) throw new Error("OMP work is still active");
+    if (this.active || this.sessionChanging || this.goalChanging || this.cancellationInFlight) throw new Error("OMP work is still active");
     this.assertSession(request.sessionId);
     const selected = request.configId === "model" && typeof request.value === "string"
       ? this.modelChoices.get(request.value)
@@ -349,15 +365,173 @@ export class OmpRpcConnection {
     }
   }
 
-  async prompt(request: acp.PromptRequest): Promise<acp.PromptResponse> {
-    if (this.active || this.sessionChanging || this.cancellationInFlight) throw new Error("OMP work is still active");
+  private publishGoal(goal: NativeGoal): void {
+    const sessionId = this.sessionId;
+    this.currentGoal = goal;
+    const snapshot = goalSnapshot(goal);
+    const key = JSON.stringify(snapshot);
+    if (!sessionId || key === this.lastGoal) return;
+    this.lastGoal = key;
+    this.enqueueNotification(() => this.host.update({
+      sessionId, update: { sessionUpdate: "session_info_update", _meta: { lody: { goal: snapshot } } },
+    }));
+  }
+
+  private async goalState(sessionFile: string) {
+    const revision = this.goalRevision;
+    const state = await this.readState();
+    if (state.sessionFile !== sessionFile || this.sessionId !== sessionFile ||
+      (this.nativeSessionId && this.nativeSessionId !== state.sessionId)) {
+      this.invalidateSession();
+      // A live prompt can no longer be cancelled or attributed once its binding is lost.
+      if (this.active) this.rpc.close();
+      throw new Error("OMP selected a different session");
+    }
+    const goal = state.goal === null ? null : verifyGoal(state.goal);
+    return { goal, settled: state.isSettled, revision };
+  }
+
+  async controlGoal(request: GoalRequest) {
+    const result = await this.changeGoal(request);
+    if (!result) throw new Error("OMP goal control was cancelled");
+    return result;
+  }
+
+  private async goalControlPrompt(request: GoalRequest): Promise<acp.PromptResponse> {
+    const controller = new AbortController();
+    const done = this.changeGoal(request, controller.signal).then((result): acp.PromptResponse =>
+      ({ stopReason: result ? "end_turn" : "cancelled" }));
+    this.goalPrompt = { controller, done };
+    try {
+      return await done;
+    } finally {
+      if (this.goalPrompt?.done === done) this.goalPrompt = undefined;
+    }
+  }
+
+  private async changeGoal(request: GoalRequest, signal?: AbortSignal) {
     this.assertSession(request.sessionId);
+    if (this.sessionChanging || this.goalChanging || this.cancellationInFlight) throw new Error("OMP work is still active");
+    this.goalChanging = true;
+    try {
+      const before = await this.goalState(request.sessionId);
+      const pause = request.action === "pause";
+      // A restored OMP goal may already have been paused by the native runtime.
+      const already = pause ? before.goal?.status === "paused" : before.goal === null;
+      if (pause && !already && before.goal?.status !== "active") throw new Error("OMP goal is not active");
+      if (signal?.aborted) return;
+      const changed = already ? before.goal :
+        verifyGoal(await this.rpc.request("goal", { op: pause ? "pause" : "drop" }));
+      const readback = verifyGoal(await this.rpc.request("goal", { op: "get" }));
+      const after = await this.goalState(request.sessionId);
+      for (const goal of [changed, readback, after.goal]) {
+        if (pause ? !goal || goal.status !== "paused" || goal.id !== before.goal?.id ||
+            goal.objective !== before.goal.objective : goal !== null) {
+          throw new Error("OMP did not confirm the goal change");
+        }
+      }
+      if (after.revision === this.goalRevision) this.publishGoal(after.goal);
+      await this.notificationTail;
+      if (this.failure) throw this.failure;
+      return { goal: goalSnapshot(after.goal) };
+    } finally {
+      this.goalChanging = false;
+    }
+  }
+
+  /** Return a fallback binding only when OMP has scheduled no work. */
+  private async activateGoal(active: ActivePrompt, action: Extract<GoalAction, { action: "set" | "resume" }>) {
+    this.goalChanging = true;
+    const turn: NonNullable<ActivePrompt["goal"]> = {
+      phase: "checking", started: false, yielded: false, settled: false,
+    };
+    active.goal = turn;
+    let mutated = false;
+    try {
+      const before = await this.goalState(active.sessionFile);
+      if (before.settled !== true) throw new Error("OMP goal requires an idle session");
+      if (action.action === "resume" && before.goal?.status !== "paused") throw new Error("OMP goal is not paused");
+      if (active.abortState) {
+        void this.finishPrompt(active, { status: "aborted" });
+        return;
+      }
+      turn.phase = "activating";
+      const result = await this.rpc.request("goal", action.action === "set"
+        ? { op: "create", objective: action.objective } : { op: "resume" });
+      mutated = true;
+      const changed = verifyGoal(result);
+      const after = await this.goalState(active.sessionFile);
+      const expected = action.action === "set" ? action.objective : before.goal?.objective;
+      if (active.abortState && after.settled === true && !turn.started) {
+        void this.finishPrompt(active, { status: "aborted" });
+        return;
+      }
+      if (after.settled === undefined || !changed || !after.goal || changed.id !== after.goal.id ||
+        (action.action === "resume" && changed.id !== before.goal?.id) ||
+        changed.objective !== expected || after.goal.objective !== expected) {
+        throw new Error("OMP did not verify goal activation");
+      }
+      if (after.revision === this.goalRevision) this.publishGoal(after.goal);
+      // get_state includes pending RPC continuations, even before their agent_start.
+      // A complete run can also race ahead of the activation response.
+      if (turn.started || turn.settled || !after.settled || active.abortState) {
+        turn.phase = "native";
+        if (turn.settled) this.finishGoalTurn(active);
+        return;
+      }
+      if (after.goal.status !== "active" || changed.status !== "active") throw new Error("OMP did not activate goal");
+      return after.goal;
+    } catch (error) {
+      // No fallback after an uncertain mutation. A live native turn must not outlast its owner.
+      if ((mutated || turn.started) && !turn.settled) this.rpc.close();
+      throw error;
+    } finally {
+      this.goalChanging = false;
+    }
+  }
+
+  private receiveGoalTurn(active: ActivePrompt, frame: Record<string, unknown>): boolean {
+    const turn = active.goal!;
+    if (frame.type === "agent_start") {
+      turn.started = true;
+      turn.yielded = false;
+      turn.settled = false;
+    } else if (frame.type === "agent_end") {
+      if (turn.started && frame.yielded === true) {
+        const assistant = Array.isArray(frame.messages) ? lastAssistantMessage(frame.messages) : undefined;
+        const reason = assistant?.stopReason;
+        turn.yielded = true;
+        absorbPromptOutcome(active, reason === "aborted" ? "aborted" :
+          reason === "stop" || reason === "length" || reason === "toolUse" ? "completed" : "error");
+      }
+    } else if (frame.type === "session_settled") {
+      turn.settled = true;
+      if (turn.phase === "native") this.finishGoalTurn(active);
+    } else return false;
+    return true;
+  }
+
+  private finishGoalTurn(active: ActivePrompt): void {
+    const status = active.abortState ? "aborted" : active.goal?.yielded ? active.outcome : "error";
+    void this.finishPrompt(active, { status, sessionSettled: true });
+  }
+
+  async prompt(request: acp.PromptRequest): Promise<acp.PromptResponse> {
+    if (this.active || this.sessionChanging || this.goalChanging || this.cancellationInFlight) throw new Error("OMP work is still active");
+    this.assertSession(request.sessionId);
+    const action = goalAction(request._meta);
+    if (action?.action === "pause" || action?.action === "clear") {
+      return this.goalControlPrompt({ sessionId: request.sessionId, action: action.action });
+    }
     const block = request.prompt.length === 1 ? request.prompt[0] : undefined;
-    if (block?.type === "text" && explicitRenamePrefix.test(block.text)) {
+    if (!action && block?.type === "text" && explicitRenamePrefix.test(block.text)) {
       const title = block.text.slice("/rename".length).trim();
       if (title) return this.beginTitleControl(request.sessionId, title);
     }
     const content = promptContent(request.prompt);
+    if (action && (!content.message.trim() || content.message.trimStart().startsWith("/"))) {
+      throw new Error("OMP goal fallback requires a non-command prompt");
+    }
     const requestId = `prompt-${Date.now()}-${Math.random().toString(16).slice(2)}`;
     const pending = deferred<acp.PromptResponse>();
     const sessionId = request.sessionId;
@@ -366,7 +540,7 @@ export class OmpRpcConnection {
     };
     // OMP can acknowledge a local /compact before it emits either manual event.
     // Reserve just that pair, without holding the ACP prompt open for optional work.
-    if (block?.type === "text" && /^\/compact(?:\s|$)/u.test(block.text)) {
+    if (!action && block?.type === "text" && /^\/compact(?:\s|$)/u.test(block.text)) {
       this.clearManualCompaction();
       this.manualCompaction = { owner: requestId, activity: new OmpActivities(notify) };
     }
@@ -377,10 +551,29 @@ export class OmpRpcConnection {
       done: pending.promise,
       generation: this.sessionGeneration,
       sessionFile: request.sessionId,
-      legacyTerminal: true,
+      legacyTerminal: !action,
     };
     this.active = active;
     try {
+      if (action) {
+        const fallback = await this.activateGoal(active, action);
+        if (!fallback || this.active !== active) return pending.promise;
+        if (active.goal?.started || active.goal?.settled) {
+          active.goal.phase = "native";
+          if (active.goal.settled) this.finishGoalTurn(active);
+          return pending.promise;
+        }
+        // Delivering the activation snapshot can itself trigger session/cancel.
+        if (active.abortState) {
+          void this.finishPrompt(active, { status: "aborted" });
+          return pending.promise;
+        }
+        // A pause, drop or replacement can immediately follow get_state in the same batch.
+        if (this.goalChanging || this.currentGoal?.id !== fallback.id || this.currentGoal.status !== "active" ||
+          this.currentGoal.objective !== fallback.objective) throw new Error("OMP goal changed before dispatch");
+        active.goal = undefined;
+        active.legacyTerminal = true;
+      }
       const result = await this.rpc.requestWithId(
         requestId,
         "prompt",
@@ -427,6 +620,12 @@ export class OmpRpcConnection {
   async cancel(request: acp.CancelNotification): Promise<void> {
     this.assertSession(request.sessionId);
     if (this.cancellationInFlight) throw new Error("OMP cancellation is still active");
+    const goal = this.goalPrompt;
+    if (goal) {
+      goal.controller.abort();
+      await goal.done;
+      return;
+    }
     const title = this.titleControl;
     if (title) {
       if (!title.committed) title.cancelled = true;
@@ -557,7 +756,7 @@ export class OmpRpcConnection {
 
   private async openExactSession(nativeSession: string, startupModel?: string): Promise<acp.NewSessionResponse> {
     if (!nativeSession) throw new Error("OMP native session id is required");
-    if (this.active || this.sessionChanging || this.cancellationInFlight) throw new Error("OMP work is still active");
+    if (this.active || this.sessionChanging || this.goalChanging || this.cancellationInFlight) throw new Error("OMP work is still active");
     this.sessionChanging = true;
     try {
       this.invalidateSession();
@@ -639,6 +838,12 @@ export class OmpRpcConnection {
     this.sessionGeneration += 1;
     this.usage = new SessionUsageAccumulator();
     this.modelChoices = configuration.modelChoices;
+    const restored = readGoal(current.goal);
+    if (restored) {
+      this.publishGoal(restored);
+      await this.notificationTail;
+      if (this.failure) throw this.failure;
+    }
     return { sessionId: this.sessionId, configOptions: configuration.configOptions };
   }
 
@@ -708,6 +913,8 @@ export class OmpRpcConnection {
 
   private invalidateSession(): void {
     this.clearManualCompaction();
+    this.lastGoal = undefined;
+    this.currentGoal = undefined;
     this.sessionId = "";
     this.nativeSessionId = "";
     this.modelChoices.clear();
@@ -719,16 +926,25 @@ export class OmpRpcConnection {
 
   private event(frame: Record<string, unknown>): void {
     const wrongSession =
-      typeof frame.sessionId === "string" &&
-      !!this.nativeSessionId &&
-      frame.sessionId !== this.nativeSessionId &&
-      frame.sessionId !== this.sessionId;
+      (typeof frame.sessionId === "string" && !!this.nativeSessionId &&
+        frame.sessionId !== this.nativeSessionId && frame.sessionId !== this.sessionId) ||
+      (hasOwn(frame, "sessionFile") && frame.sessionFile !== this.sessionId);
     if (frame.type === "message_start" || frame.type === "message_update" || frame.type === "message_end") {
       if (!this.acceptMessage(frame, wrongSession)) return;
     } else if (wrongSession) return;
     const active = this.active;
-    if (this.sessionId && (!hasOwn(frame, "sessionFile") || frame.sessionFile === this.sessionId) &&
-      (!hasOwn(frame, "sessionId") || frame.sessionId === this.nativeSessionId || frame.sessionId === this.sessionId)) {
+    if (this.sessionId && (!hasOwn(frame, "sessionId") ||
+      frame.sessionId === this.nativeSessionId || frame.sessionId === this.sessionId)) {
+      if (frame.type === "goal_updated") {
+        const goal = readGoal(frame);
+        // An event can follow a read-back in the same JSONL batch, before its await resumes.
+        if (goal !== undefined) {
+          this.goalRevision++;
+          this.publishGoal(goal);
+        }
+        return;
+      }
+      if (active?.goal && active.goal.phase !== "checking" && this.receiveGoalTurn(active, frame)) return;
       const manual = this.manualCompaction?.activity;
       if (manual && (frame.type === "manual_compaction_start" || frame.type === "manual_compaction_end")) {
         const started = manual.manualRunning;
@@ -830,7 +1046,7 @@ export class OmpRpcConnection {
   private acceptMessage(frame: Record<string, unknown>, wrongSession: boolean): boolean {
     const active = this.active;
     const generation =
-      active && this.sessionId && !this.sessionChanging && !wrongSession
+      active && active.goal?.phase !== "checking" && this.sessionId && !this.sessionChanging && !wrongSession
         ? active.generation
         : 0;
     const message = frame.message;
