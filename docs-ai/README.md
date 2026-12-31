@@ -191,4 +191,5 @@
 - [019 — Release 1 能力宣告与 resource_link 翻译](019-capability-advertisement/000-plan.md) — 2026-11-15：宣告 resume、fork 和图片，把 resource_link 翻译成文字；load 因不重放历史继续不宣告
 - [020 — 显式 /rename 成功后的确认文字](020-rename-confirmation/000-plan.md) — 2026-11-16：改名核实成功并发出标题通知后，再发一条固定的确认 agent_message_chunk，宿主不再把这一轮当成无输出
 - [022 — OMP 只接入 ACP v2](022-acp-v2-only/000-plan.md) — 2026-12-26：保留本机 RPC，先验证插入、停止、恢复与每日用量，再切换单一协议入口
+- [023 — 压缩与重试活动](023-core-events/000-plan.md) — 2026-12-31：用 Core 活动元数据关联根 prompt 内的原生压缩和自动重试。
 - [024 — 精确原生所有者分叉](024-native-fork/000-plan.md) — 2026-12-31：从原连接直接分叉，避免对已占用源文件的错误切换。

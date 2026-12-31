@@ -669,7 +669,7 @@ describe("015 model config ACP consumer", () => {
       expect(initialized.agentCapabilities).toEqual({
         promptCapabilities: { image: true, embeddedContext: false },
         sessionCapabilities: { resume: {}, fork: {} },
-        _meta: { lody: { usage: { version: 1 } } },
+        _meta: { lody: { usage: { version: 1 }, compaction: { version: 1 } } },
       });
       const session = await withTimeout(client.request<acp.NewSessionResponse>("session/new", {
         cwd: directory, mcpServers: [],
@@ -938,7 +938,7 @@ describe("OMP ACP server lifecycle", () => {
         agentCapabilities: {
           promptCapabilities: { image: true, embeddedContext: false },
           sessionCapabilities: { resume: {}, fork: {} },
-          _meta: { lody: { usage: { version: 1 } } },
+          _meta: { lody: { usage: { version: 1 }, compaction: { version: 1 } } },
         },
         authMethods: [],
       });
@@ -1855,7 +1855,7 @@ describe("015 explicit title ACP consumer", () => {
       expect(initialized.agentCapabilities).toEqual({
         promptCapabilities: { image: true, embeddedContext: false },
         sessionCapabilities: { resume: {}, fork: {} },
-        _meta: { lody: { usage: { version: 1 } } },
+        _meta: { lody: { usage: { version: 1 }, compaction: { version: 1 } } },
       });
       const session = await fixture.client.request<acp.NewSessionResponse>("session/new", {
         cwd: fixture.directory, mcpServers: [],

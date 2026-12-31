@@ -17,7 +17,7 @@ does not bundle OMP, inspect credentials, or persist user session data.
 发布前，必须通过稳定版本矩阵（Release 1 的平台范围只有 macOS arm64，其他系统未验证、不声称支持）、
 独立维护者审核、可复现的运行时归档、公开校验和回读以及 Lody
 端到端验收。这些门禁记录在 `TESTING.md` 和
-`RELEASE.md` 中；已宣告 Lody usage、resume、fork 和图片能力，load 能力宣告仍保持禁用。
+`RELEASE.md` 中；已宣告 Lody usage、compaction、resume、fork 和图片能力，load 能力宣告仍保持禁用。
 
 改这个仓库的 agent 先读 `AGENTS.md`。能力与发布边界仍以 `README.md`、
 `COMPATIBILITY.md`、`TESTING.md`、`RELEASE.md`、`MIGRATION.md` 为准；
@@ -97,7 +97,12 @@ new／load／resume／fork 等待真实目录及最终同文件 state 后才交�
 含 `audio` 或 `resource` 等未支持内容块时整请求拒绝；原生拒绝不重试纯文字。
 steering 与 interactions 等未实现控制仍不宣告。
 
-ACP initialize advertises `_meta.lody.usage: { version: 1 }`,
+原生自动压缩、手动压缩和自动重试通过一对标准 `tool_call` / `tool_call_update`
+通知呈现，附 `_meta.lody.activity`。同一重试过程只有一个工具 ID。原生 `/compact`
+可能在本地确认后才异步执行，适配器继续接收该次手动事件，不阻塞下一轮。
+活动不会触发新请求或重复计量，也不转发压缩摘要、重试诊断或原始错误。
+
+ACP initialize advertises `_meta.lody.usage: { version: 1 }`, `_meta.lody.compaction: { version: 1 }`,
 `sessionCapabilities.resume`, `sessionCapabilities.fork` and
 `promptCapabilities.image: true`. `loadSession` stays unadvertised: the method
 only switches to the exact native session and does not replay history, which
@@ -110,7 +115,7 @@ The adapter launches only `omp --mode rpc`. OMP diagnostics go to stderr; ACP
 and OMP RPC traffic remain separate. Transport failure and child-process exit
 fail the ACP connection rather than synthesizing a successful prompt result.
 
-ACP 文本、用量、模型配置、显式标题或改名确认通知发送失败时，适配器立即关闭 RPC／ACP 连接并回收 OMP，
+ACP 文本、用量、活动、模型配置、显式标题或改名确认通知发送失败时，适配器立即关闭 RPC／ACP 连接并回收 OMP，
 不等待 prompt ACK 或 native terminal；缓慢但成功的通知仍按顺序排空。
 
 父输入正常 EOF、显式关闭与信号关闭保持原正常／按信号退出规则。未观察到正常关闭
