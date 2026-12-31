@@ -4,6 +4,7 @@ import { constants } from "node:os";
 import { Readable, Writable } from "node:stream";
 import { AgentSideConnection, RequestError, type Agent, type ClientCapabilities, type Stream } from "@agentclientprotocol/sdk";
 import { LODY_EXTENSION_METHODS, type LodyExtensionCapabilities } from "acp-extension-core";
+import { cancelRequest, listRequest, outputRequest } from "./subagents.js";
 import { formHost } from "./elicitation.js";
 import { goalCapability, goalRequest } from "./goals.js";
 import packageJson from "../package.json" with { type: "json" };
@@ -287,12 +288,30 @@ export function serve(stream: Stream, options: ServeOptions) {
             promptCapabilities: { image: true, embeddedContext: false },
             // loadSession stays unadvertised: session/load must replay history and this adapter only switches files.
             sessionCapabilities: { resume: {}, fork: {} },
-            _meta: { lody: { usage: { version: 1 }, compaction: { version: 1 }, goal: goalCapability } satisfies LodyExtensionCapabilities },
+            _meta: { lody: {
+              usage: { version: 1 }, compaction: { version: 1 }, goal: goalCapability,
+              subagents: { version: 1, lifecycle: true, list: true, cancel: true, output: true },
+            } satisfies LodyExtensionCapabilities },
           },
           authMethods: [],
         };
       },
       extMethod: async (method, params) => {
+        if (method === LODY_EXTENSION_METHODS.subagentsList) {
+          const request = listRequest.safeParse(params);
+          if (!request.success) throw RequestError.invalidParams();
+          return (await get()).subagentControls(request.data.sessionId).list(request.data);
+        }
+        if (method === LODY_EXTENSION_METHODS.subagentsCancel) {
+          const request = cancelRequest.safeParse(params);
+          if (!request.success) throw RequestError.invalidParams();
+          return (await get()).subagentControls(request.data.sessionId).cancel(request.data);
+        }
+        if (method === LODY_EXTENSION_METHODS.subagentsOutput) {
+          const request = outputRequest.safeParse(params);
+          if (!request.success) throw RequestError.invalidParams();
+          return (await get()).subagentControls(request.data.sessionId).output(request.data);
+        }
         if (method === LODY_EXTENSION_METHODS.sessionGoal) {
           const request = goalRequest.safeParse(params);
           if (!request.success) throw RequestError.invalidParams();

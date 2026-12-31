@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| **状态** | 计划中 |
+| **状态** | 已被取代 |
 | **锚点日期** | 2026-10-25 |
 | **规格核对** | 未核对 |
 | **相关** | [012](../012-remaining-v1-gates/000-plan.md)、[012.007](../012-remaining-v1-gates/007-r-ux-contract.md)、[012.009](../012-remaining-v1-gates/009-user-scope-decisions.md)、[MIGRATION.md](../../MIGRATION.md) |
@@ -75,3 +75,5 @@ OMP 18.12.6（Homebrew 二进制 SHA-256 `cfbb5e38…bccfe58`，内嵌 `task/exe
 - 「follow-up 总在终态之后」是推断。
 
 ## 修订记录
+
+- 更新于 2026-12-31：原生子代理的当前接入规格由 [027](../027-subagent-runs/000-plan.md) 取代本草案 — 见 [002-core-runs.md](002-core-runs.md)

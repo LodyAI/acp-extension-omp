@@ -1,6 +1,7 @@
 {
   "usage": { "version": 1 },
   "compaction": { "version": 1 },
+  "subagents": { "version": 1, "lifecycle": true, "list": true, "cancel": true, "output": true },
   "goal": {
     "version": 1,
     "actions": ["set", "pause", "resume", "clear"],

@@ -24,7 +24,7 @@ Status: repository candidate; no production OMP version is declared supported ye
 ## Runtime and release policy
 
 Version strings record evidence; they do not prove protocol compatibility.
-The candidate advertises Lody usage, compaction and goal control, `sessionCapabilities.resume`,
+The candidate advertises Lody usage, compaction, goal and subagent control, `sessionCapabilities.resume`,
 `sessionCapabilities.fork` and `promptCapabilities.image`. It withholds
 `loadSession` because the adapter does not replay history; explicit
 contract-runner calls still exercise that implementation path.
@@ -39,6 +39,10 @@ is a maintainer decision at the release gate.
 OMP 19.9.0、19.9.1 上的分叉有连接限制。持有源文件的连接可以直接分叉，其他连接须等源文件释放。
 原能力探针要求从另一连接对仍占用的源文件分叉，继续判为失败。当前上游 `switch_session`
 在激活时会写入记录，不能用它对正在使用的文件做只读快照。
+
+子代理管理依赖原生 ready、订阅、实时名单以及子文件归属。旧运行时不具备这些协议时，
+即使初始化列出了适配器接口，控制请求仍会失败。旧任务面板对同名后续执行的终态合并
+仍有限制。不能据此认定旧面板已通过发布验收。
 
 Current terminal `prompt_result` frames must supply a recognized status and
 boolean `sessionSettled`. A yielded result with `sessionSettled: false` does not

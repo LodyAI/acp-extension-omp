@@ -387,6 +387,14 @@ macOS arm64、Node 24.22.1、Core 0.4.0、隔离 `fixture` profile 和本机模�
 在本次测试中，扩展命令收到取消后正常返回，OMP 给出本地完成，ACP 保留 `end_turn`。
 默认 RPC 模型的工具列表未包含内置 ask；本次证据限于扩展 UI。
 
+### 子代理控制开发验证（2026-12-31）
+
+在 #55 的 `70a8bb4` 上加入子代理控制。沿用本页 19.9.0、19.9.1 两版 macOS arm64
+二进制、临时 profile 和回环模型。每版启动两个独立合成 task，各自仅批准一次。
+首个正常完成，第二个在子模型请求未结束时用其 taskId 单独取消。两版都通过了
+活动列表与终态过滤、拒绝原生名字、输出不含用户输入、指定尾部长度、killed 终态、
+父会话正常完成与下一次提示。两版均未启动 Lody UI 或测试真实外部任务。
+
 ## Remaining gates
 
 The OMP 18.2.8 baseline real contract passed on macOS arm64 / Node 22.22.3

@@ -8,6 +8,7 @@ import {
   goalAction, goalSnapshot, readGoal, verifyGoal,
   type GoalAction, type GoalRequest, type NativeGoal,
 } from "./goals.js";
+import { OmpSubagents } from "./subagents.js";
 import { OmpDialogs, type DialogHost } from "./dialogs.js";
 import { OmpActivities } from "./activities.js";
 import { OmpRpcTransport, OmpUnsupportedCommand, type OmpStream } from "./rpc-transport.js";
@@ -237,6 +238,10 @@ export class OmpRpcConnection {
   private readonly rpc: OmpRpcTransport;
   private readonly dialogs: OmpDialogs;
   private askNegotiated = false;
+  private ready = false;
+  private subagentSubscription?: boolean;
+  private subagents?: OmpSubagents;
+  private readonly seenTaskCalls = new Set<string>();
   private sessionId = "";
   private nativeSessionId = "";
   private sessionGeneration = 0;
@@ -826,8 +831,26 @@ export class OmpRpcConnection {
     return parsed.data.modelId ?? options?.model;
   }
 
+  subagentControls(sessionId: string): OmpSubagents {
+    this.assertSession(sessionId);
+    if (this.sessionChanging || !this.subagents) throw new Error("OMP subagent control is unavailable");
+    return this.subagents;
+  }
+
+  private async subscribeSubagents(): Promise<void> {
+    if (!this.ready || this.subagentSubscription !== undefined) return;
+    try {
+      const result = await this.rpc.request("set_subagent_subscription", { level: "progress" });
+      this.subagentSubscription = z.object({ level: z.literal("progress") }).safeParse(result).success;
+    } catch (error) {
+      if (!(error instanceof OmpUnsupportedCommand)) throw error;
+      this.subagentSubscription = false;
+    }
+  }
+
   private async prepareSession(state: OmpState, startupModel?: string): Promise<acp.NewSessionResponse> {
     if (!state.sessionFile) throw new Error("OMP did not provide a persistent native session");
+    await this.subscribeSubagents();
     // Native ask always offers a free-text alternative, which needs Core's customAnswerFor.
     if (this.host.forms?.core && !this.askNegotiated) {
       try {
@@ -857,6 +880,21 @@ export class OmpRpcConnection {
     this.sessionGeneration += 1;
     this.usage = new SessionUsageAccumulator();
     this.modelChoices = configuration.modelChoices;
+    if (this.subagentSubscription) {
+      const file = this.sessionId;
+      const nativeId = this.nativeSessionId;
+      const generation = this.sessionGeneration;
+      this.subagents = new OmpSubagents(file, this.rpc, this.seenTaskCalls, async () => {
+        const state = await this.readState();
+        if (state.sessionFile !== file || (nativeId && state.sessionId !== nativeId)) {
+          if (this.sessionGeneration === generation && this.sessionId === file && !this.sessionChanging) {
+            this.invalidateSession();
+            if (this.active) this.rpc.close();
+          }
+          throw new Error("OMP selected a different session");
+        }
+      }, (notification) => this.enqueueNotification(() => this.host.update(notification)));
+    }
     const restored = readGoal(current.goal);
     if (restored) {
       this.publishGoal(restored);
@@ -931,6 +969,8 @@ export class OmpRpcConnection {
   }
 
   private invalidateSession(): void {
+    this.subagents?.retire();
+    this.subagents = undefined;
     this.dialogs.close();
     this.clearManualCompaction();
     this.lastGoal = undefined;
@@ -945,6 +985,10 @@ export class OmpRpcConnection {
   }
 
   private event(frame: Record<string, unknown>): void {
+    if (frame.type === "ready" && !this.sessionGeneration && !this.sessionId) {
+      this.ready = true;
+      return;
+    }
     const wrongSession =
       (typeof frame.sessionId === "string" && !!this.nativeSessionId &&
         frame.sessionId !== this.nativeSessionId && frame.sessionId !== this.sessionId) ||
@@ -960,6 +1004,8 @@ export class OmpRpcConnection {
     }
     if (this.sessionId && (!hasOwn(frame, "sessionId") ||
       frame.sessionId === this.nativeSessionId || frame.sessionId === this.sessionId)) {
+      this.subagents?.observe(frame, !!active && !active.commandFailure && !active.abortState &&
+        active.goal?.phase !== "checking" && active.terminal?.sessionSettled !== true && !active.completion);
       if (active?.goal?.phase !== "checking") this.dialogs.observe(frame);
       if (frame.type === "goal_updated") {
         const goal = readGoal(frame);
@@ -1191,6 +1237,7 @@ export class OmpRpcConnection {
     absorbPromptOutcome(active, frame.status);
     if (frame.sessionSettled === true) active.terminal = frame;
     if (active.terminal?.sessionSettled !== false) {
+      this.subagents?.settle();
       this.dialogs.close();
       active.activities.settle(active.outcome === "aborted");
       if (this.manualCompaction?.owner === active.id && (!active.localHandled || active.outcome !== "completed" || active.commandFailure)) {
@@ -1261,6 +1308,8 @@ export class OmpRpcConnection {
   private fail(error: Error): void {
     const safe = this.safeError(error);
     this.failure = safe;
+    this.subagents?.retire();
+    this.subagents = undefined;
     this.dialogs.close();
     this.modelChangeFailure?.reject(safe);
     this.titleControl?.reject(safe);
