@@ -4,6 +4,7 @@ import type * as acp from "@agentclientprotocol/sdk";
 import { z } from "zod";
 import { SessionUsageAccumulator, type SessionUsageUpdate } from "acp-extension-core";
 
+import { OmpActivities } from "./activities.js";
 import { OmpRpcTransport, OmpUnsupportedCommand, type OmpStream } from "./rpc-transport.js";
 
 export type OmpHost = {
@@ -55,6 +56,7 @@ type OmpState = z.infer<typeof ompStateSchema>;
 
 type ActivePrompt = {
   id: string;
+  activities: OmpActivities;
   resolve(value: acp.PromptResponse): void;
   reject(error: Error): void;
   done: Promise<acp.PromptResponse>;
@@ -226,6 +228,7 @@ export class OmpRpcConnection {
   private sessionGeneration = 0;
   private readonly messageGenerations = new Map<string, MessageOrigin>();
   private active: ActivePrompt | undefined;
+  private manualCompaction?: { owner: string; activity: OmpActivities };
   private cancellationInFlight: ActivePrompt | undefined;
   private titleControl: TitleControl | undefined;
   private sessionChanging = false;
@@ -357,8 +360,19 @@ export class OmpRpcConnection {
     const content = promptContent(request.prompt);
     const requestId = `prompt-${Date.now()}-${Math.random().toString(16).slice(2)}`;
     const pending = deferred<acp.PromptResponse>();
+    const sessionId = request.sessionId;
+    const notify = (update: acp.SessionNotification["update"]) => {
+      this.enqueueNotification(() => this.host.update({ sessionId, update }));
+    };
+    // OMP can acknowledge a local /compact before it emits either manual event.
+    // Reserve just that pair, without holding the ACP prompt open for optional work.
+    if (block?.type === "text" && /^\/compact(?:\s|$)/u.test(block.text)) {
+      this.clearManualCompaction();
+      this.manualCompaction = { owner: requestId, activity: new OmpActivities(notify) };
+    }
     const active: ActivePrompt = {
       id: requestId,
+      activities: new OmpActivities(notify),
       ...pending,
       done: pending.promise,
       generation: this.sessionGeneration,
@@ -687,7 +701,13 @@ export class OmpRpcConnection {
     return { configOptions, modelChoices };
   }
 
+  private clearManualCompaction(): void {
+    this.manualCompaction?.activity.settle(false);
+    this.manualCompaction = undefined;
+  }
+
   private invalidateSession(): void {
+    this.clearManualCompaction();
     this.sessionId = "";
     this.nativeSessionId = "";
     this.modelChoices.clear();
@@ -707,6 +727,17 @@ export class OmpRpcConnection {
       if (!this.acceptMessage(frame, wrongSession)) return;
     } else if (wrongSession) return;
     const active = this.active;
+    if (this.sessionId && (!hasOwn(frame, "sessionFile") || frame.sessionFile === this.sessionId) &&
+      (!hasOwn(frame, "sessionId") || frame.sessionId === this.nativeSessionId || frame.sessionId === this.sessionId)) {
+      const manual = this.manualCompaction?.activity;
+      if (manual && (frame.type === "manual_compaction_start" || frame.type === "manual_compaction_end")) {
+        const started = manual.manualRunning;
+        manual.accept(frame);
+        if (started && !manual.manualRunning) this.clearManualCompaction();
+      } else {
+        active?.activities.accept(frame);
+      }
+    }
     if (frame.type === "agent_end" && active) {
       if (active.commandFailure || active.terminal?.sessionSettled === true) return;
       if (hasOwn(frame, "yielded")) {
@@ -917,6 +948,12 @@ export class OmpRpcConnection {
     if (this.active !== active) return Promise.resolve();
     absorbPromptOutcome(active, frame.status);
     if (frame.sessionSettled === true) active.terminal = frame;
+    if (active.terminal?.sessionSettled !== false) {
+      active.activities.settle(active.outcome === "aborted");
+      if (this.manualCompaction?.owner === active.id && (!active.localHandled || active.outcome !== "completed" || active.commandFailure)) {
+        this.clearManualCompaction();
+      }
+    }
     if (active.completion) return active.completion;
     const completion: Promise<void> = this.completePrompt(active, frame).finally(() => {
       if (active.completion !== completion) return;

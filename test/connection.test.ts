@@ -500,6 +500,127 @@ describe("OMP RPC connection", () => {
       .resolves.toEqual({ stopReason: "end_turn" });
   });
 
+  describe("Core activities", () => {
+    const automatic = { type: "auto_compaction_start", action: "shake", reason: "threshold" };
+    const manual = { type: "manual_compaction_start" };
+    const retry = { type: "auto_retry_start", attempt: 1, maxAttempts: 2, delayMs: 415.125, errorMessage: "private" };
+    const terminal = (id: unknown) => ({ type: "prompt_result", id, status: "completed", sessionSettled: true });
+
+    async function setup(frames: (id: unknown) => Record<string, unknown>[]) {
+      const p = peer();
+      peers.push(p);
+      const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+      p.setPrompt((command) => {
+        p.reply(command);
+        p.emitBatch(frames(command.id));
+      });
+      return { p, run: () => p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "work" }] }) };
+    }
+
+    it("pairs overlapping compaction with one retry sequence across attempt resets, in delivery order", async () => {
+      const { p, run } = await setup((id) => [
+        { ...automatic, sessionId: "another" }, { ...manual, sessionFile: "/other" },
+        { type: "subagent_event", event: retry }, { ...retry, attempt: -1 },
+        { type: "manual_compaction_end", aborted: true },
+        manual, automatic, automatic, retry, { ...retry, attempt: 3 }, retry,
+        { type: "auto_compaction_end", action: "remote", aborted: true, willRetry: false },
+        { type: "auto_compaction_end", action: "shake", aborted: false, willRetry: true },
+        { type: "message_update", messageId: "assistant", message: { role: "assistant" }, assistantMessageEvent: { type: "text_delta", delta: "ok" } },
+        { ...terminal(id), sessionSettled: false },
+        { type: "manual_compaction_end", aborted: false, result: { tokensBefore: 42, summary: "private" } },
+        { type: "auto_retry_end", attempt: 1, success: true },
+        { type: "auto_retry_end", attempt: 1, success: false },
+        { type: "session_settled" }, automatic,
+      ]);
+      await expect(run()).resolves.toEqual({ stopReason: "end_turn" });
+      const updates = p.updates.map(({ update }) => update);
+      const ids = updates.map((u) => "toolCallId" in u ? u.toolCallId : undefined);
+      expect(new Set(ids.slice(0, 3)).size).toBe(3);
+      expect(ids).toEqual([ids[0], ids[1], ids[2], ids[1], undefined, ids[0], ids[2]]);
+      expect(updates).toMatchObject([
+        { sessionUpdate: "tool_call", status: "in_progress", _meta: { lody: { activity: { version: 1, kind: "context_compaction", automatic: false } } } },
+        { sessionUpdate: "tool_call", _meta: { lody: { activity: { automatic: true } } } },
+        { sessionUpdate: "tool_call", _meta: { lody: { activity: { kind: "retry", automatic: true } } } },
+        { sessionUpdate: "tool_call_update", status: "completed" },
+        { sessionUpdate: "agent_message_chunk", content: { text: "ok" } },
+        { sessionUpdate: "tool_call_update", status: "completed", _meta: { lody: { activity: { usedTokensBefore: 42 } } } },
+        { sessionUpdate: "tool_call_update", status: "completed" },
+      ]);
+      expect(JSON.stringify(updates)).not.toContain("private");
+      expect(p.usages).toEqual([]);
+    });
+
+    it.each([
+      [manual, { type: "manual_compaction_end", aborted: true }, "cancelled"],
+      [manual, { type: "manual_compaction_end", aborted: false }, "interrupted"],
+      [manual, { type: "manual_compaction_end", aborted: false, skipped: true, errorMessage: "private" }, undefined],
+      [manual, { type: "manual_compaction_end", aborted: false, errorMessage: "private" }, "compaction_failed"],
+      [automatic, { type: "auto_compaction_end", action: "shake", aborted: "false", willRetry: true }, "interrupted"],
+      [retry, { type: "auto_retry_end", attempt: 1, success: false, finalError: "private" }, "retry_failed"],
+    ] as const)("sanitizes %j and %j and closes orphaned activities before a legacy terminal", async (start, end, reason) => {
+      const { p, run } = await setup(() => [start, end, {
+        type: "agent_end", messages: [{ role: "assistant", stopReason: "stop" }],
+      }, automatic]);
+      await run();
+      expect(p.updates).toHaveLength(2);
+      expect(p.updates[1].update).toMatchObject({ sessionUpdate: "tool_call_update", status: reason ? "failed" : "completed" });
+      if (reason) expect(p.updates[1].update).toMatchObject({ _meta: { lody: { activity: { failureReason: reason } } } });
+      expect(JSON.stringify(p.updates)).not.toContain("private");
+    });
+
+    it.each(["before", "after"] as const)("accepts one manual pair starting %s a local /compact ACK", async (timing) => {
+      const p = peer();
+      peers.push(p);
+      const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+      p.setPrompt((command) => {
+        if (timing === "before") p.emit(manual);
+        p.reply(command, { agentInvoked: false });
+      });
+      await p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "/compact" }] });
+      const end = { type: "manual_compaction_end", aborted: false, skipped: true };
+      p.emitBatch([automatic, retry, manual, { ...end, sessionFile: "/other" }, end, manual, end]);
+      // A config round-trip drains prior notifications without opening another prompt.
+      await p.connection.setSessionConfigOption({ sessionId, configId: "model", value: "fixture/model" });
+      expect(p.updates).toMatchObject([
+        { sessionId, update: { sessionUpdate: "tool_call", status: "in_progress" } },
+        { sessionId, update: { sessionUpdate: "tool_call_update", status: "completed" } },
+        { sessionId, update: { sessionUpdate: "config_option_update" } },
+      ]);
+    });
+
+    it("drops the previous local command's reservation on session change", async () => {
+      const p = peer();
+      peers.push(p);
+      const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+      p.setPrompt((command) => p.reply(command, { agentInvoked: false }));
+      await p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "/compact handoff" }] });
+      p.state.sessionFile = "/tmp/new-session.jsonl";
+      const next = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+      await p.connection.prompt({ sessionId: next.sessionId, prompt: [{ type: "text", text: "/compactly" }] });
+      p.emitBatch([manual, { type: "manual_compaction_end", aborted: false, skipped: true }]);
+      await p.connection.setSessionConfigOption({ sessionId: next.sessionId, configId: "model", value: "fixture/model" });
+      expect(p.updates.map(({ update }) => update.sessionUpdate)).toEqual(["config_option_update"]);
+    });
+
+    it("holds admission until terminal cleanup drains and fails the connection on notification failure", async () => {
+      const { p, run } = await setup((id) => [manual, { ...terminal(id), status: "aborted" }]);
+      const cleanup = deferred<acp.SessionNotification>();
+      const delivered = deferred<void>();
+      p.setUpdate(async (notification) => {
+        if (notification.update.sessionUpdate === "tool_call_update") {
+          cleanup.resolve(notification);
+          await delivered.promise;
+        }
+      });
+      const pending = run();
+      expect((await cleanup.promise).update).toMatchObject({ status: "failed", _meta: { lody: { activity: { failureReason: "cancelled" } } } });
+      await expect(run()).rejects.toThrow("still active");
+      delivered.reject(new Error("private"));
+      await expect(pending).rejects.toThrow("OMP RPC connection closed");
+      expect(p.failures).toHaveLength(1);
+    });
+  });
+
   it("keeps a legacy prompt pending across a nonterminal agent_end", async () => {
     const p = peer();
     peers.push(p);

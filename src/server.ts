@@ -278,7 +278,7 @@ export function serve(stream: Stream, options: ServeOptions) {
           promptCapabilities: { image: true, embeddedContext: false },
           // loadSession stays unadvertised: session/load must replay history and this adapter only switches files.
           sessionCapabilities: { resume: {}, fork: {} },
-          _meta: { lody: { usage: { version: 1 } } satisfies LodyExtensionCapabilities },
+          _meta: { lody: { usage: { version: 1 }, compaction: { version: 1 } } satisfies LodyExtensionCapabilities },
         },
         authMethods: [],
       }),

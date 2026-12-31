@@ -158,7 +158,7 @@ try {
   assert.deepEqual(out.capabilities, {
     promptCapabilities: { image: true, embeddedContext: false },
     sessionCapabilities: { resume: {}, fork: {} },
-    _meta: { lody: { usage: { version: 1 } } },
+    _meta: { lody: { usage: { version: 1 }, compaction: { version: 1 } } },
   }, "probe must run against the reviewed capability set");
   const created = await source.request("session/new", session);
   const sourceFile = created.sessionId;

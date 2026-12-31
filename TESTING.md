@@ -343,6 +343,21 @@ Local evidence, not a release declaration.
 并对话，验证分叉文件 SHA-256 不变。释放源文件后再次从新连接分叉，首个请求仍带历史。
 原独立探针对已占用源会话的跨进程分叉要求仍未通过，这组结果不能替代该门禁。
 
+### 压缩与重试开发验证（2026-12-31）
+
+在 #50 的 `21d687d` 上叠加本片代码，macOS arm64、Node 24.22.1、Core 0.4.0、
+隔离 profile `fixture`，只连接本机模拟模型。官方 `omp-darwin-arm64` 的 SHA-256 如下。
+
+| OMP | SHA-256 | 验证结果 |
+| --- | --- | --- |
+| 19.9.0 | `6e0f56d78081aedd269e9fe80fa2e21b8729c9a175b21eba3071db4ff8c451eb` | 通过 |
+| 19.9.1 | `a4653c878286426d75613f17f7892c5012c99b59ff10eed4fb3712443b6a0a7f` | 通过 |
+
+先完成一轮，再发原生 `/compact`，等待良性跳过的完成事件。
+下一轮回环 HTTP 端点连续六次返回 503，随后恢复 SSE。检查两对活动 ID 与状态、
+手动标记、重试类型、最终 `end_turn` 和独立的用量通知。没有触发真实自动压缩。
+这是局部验证，不构成发布矩阵行。#45–#49 与 #50 的联合探针另见 023 行动记录。
+
 ## Remaining gates
 
 The OMP 18.2.8 baseline real contract passed on macOS arm64 / Node 22.22.3

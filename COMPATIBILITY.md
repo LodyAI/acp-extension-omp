@@ -24,7 +24,7 @@ Status: repository candidate; no production OMP version is declared supported ye
 ## Runtime and release policy
 
 Version strings record evidence; they do not prove protocol compatibility.
-The candidate advertises Lody usage, `sessionCapabilities.resume`,
+The candidate advertises Lody usage and compaction, `sessionCapabilities.resume`,
 `sessionCapabilities.fork` and `promptCapabilities.image`. It withholds
 `loadSession` because the adapter does not replay history; explicit
 contract-runner calls still exercise that implementation path.
