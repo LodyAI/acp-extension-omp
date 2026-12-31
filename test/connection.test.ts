@@ -2423,6 +2423,262 @@ describe("OMP RPC connection", () => {
       return { p, source, fork, request: { sessionId: source, cwd, mcpServers: [] } };
     }
 
+    describe("durable forkAtTurn", () => {
+      const user = { role: "user", content: [{ type: "text", text: "first" }], timestamp: 1 };
+      const answer = { role: "assistant", content: [{ type: "text", text: "first reply" }],
+        stopReason: "stop", timestamp: 2, model: "fixture", provider: "local", responseId: "response-1" };
+      const message = (id: string, parentId: string | null, value: unknown) => ({ type: "message", id, parentId, message: value });
+      const first = [message("u1", null, user), message("a1", "u1", answer)];
+      const full = [...first, message("u2", "a1", { ...user, content: "second", timestamp: 3 }),
+        message("a2", "u2", { ...answer, content: "second reply", timestamp: 4, responseId: "response-2" })];
+      const activation = { type: "custom", id: "activated", parentId: "a1" };
+      const second = { entries: full, leafId: "a2" };
+      const copied = { entries: [...first, activation], leafId: activation.id };
+      const initial = { entries: first, leafId: "a1" };
+      const stamps = (p: Peer) => p.updates.flatMap(({ update }) => {
+        const turnId = (update._meta?.lody as { turnId?: string } | undefined)?.turnId;
+        return update.sessionUpdate === "session_info_update" && turnId ? [turnId] : [];
+      });
+      const point = (turnId: unknown) => ({ _meta: { lody: { forkAtTurn: { version: 1, turnId } } } });
+      async function prepared() {
+        const f = await fixture();
+        const { p, request, fork } = f;
+        p.emit({ type: "ready" });
+        p.onCommand("set_subagent_subscription", (c) => p.reply(c, { level: c.level }));
+        p.setState((c) => p.reply(c, { ...p.state, isSettled: true }));
+        p.onCommand("get_entries", (c) => p.reply(c, p.state.sessionFile === fork ? copied : initial));
+        await p.connection.newSession(request);
+        const prompt = async (mode = "normal") => {
+          p.setPrompt((command) => {
+            p.reply(command);
+            p.emitBatch([
+              { type: "message_end", messageId: "msg-1", message: mode === "other prompt" ? { ...user, content: "different" } : user },
+              { type: "message_update", messageId: "msg-2", message: { role: "assistant" },
+                assistantMessageEvent: { type: "text_delta", delta: "first reply" } },
+              { type: "message_end", messageId: "msg-2", message: { ...answer,
+                ...(mode === "tool" ? { stopReason: "toolUse" } : mode === "changed" ? { timestamp: 5 } : {}) } },
+              { type: "prompt_result", id: command.id, status: mode === "abort" ? "aborted" : "completed", sessionSettled: true },
+            ]);
+          });
+          return p.connection.prompt({ sessionId: request.sessionId, prompt: [{ type: "text", text: "first" }] });
+        };
+        return { ...f, prompt };
+      }
+
+      it("uses the same source-scoped cut after a live turn and replay, then verifies the native fork", async () => {
+        const { p, request, fork, prompt } = await prepared();
+        expect((await prompt()).stopReason).toBe("end_turn");
+        const [turnId] = stamps(p);
+        expect(turnId).toBeTruthy();
+        expect(turnId).not.toContain(request.sessionId);
+        expect(p.updates.at(-1)?.update.sessionUpdate).toBe("session_info_update");
+        p.onCommand("get_entries", (c) => p.reply(c, p.state.sessionFile === fork ? copied : second));
+        await p.connection.readHistory(request, request.cwd);
+        expect(stamps(p)).toEqual([turnId, turnId, expect.any(String)]);
+        expect(stamps(p)[2]).not.toBe(turnId);
+        expect((await p.connection.forkSession({ ...request, ...point(turnId) })).sessionId).toBe(fork);
+        expect(p.received.filter((c) => c.type === "fork" || c.type === "switch_session")).toEqual([
+          { id: expect.any(String), type: "fork", entryId: "a1" },
+        ]);
+        await p.connection.readHistory({ sessionId: fork }, request.cwd);
+        expect(stamps(p).at(-1)).not.toBe(turnId);
+        await expect(p.connection.forkSession({ ...request, sessionId: fork, ...point(turnId) })).rejects.toThrow("selected branch");
+        expect(p.state.sessionFile).toBe(fork);
+      });
+
+      it("does not stamp replayed durable entries under fresh wire IDs or block a real repeated prompt", async () => {
+        const { p, request, prompt } = await prepared();
+        await prompt();
+        const [initialTurn] = stamps(p);
+        for (const replay of [true, false]) {
+          const ask = replay ? user : { ...user, timestamp: 9 };
+          const reply = replay ? answer : { ...answer, timestamp: 10, responseId: "new-response" };
+          const next = [message("u3", "a1", ask), message("a3", "u3", reply)];
+          p.onCommand("get_entries", (c) => p.reply(c, replay ? initial : { entries: [...first, ...next], leafId: "a3" }));
+          p.setPrompt((command) => {
+            p.reply(command);
+            p.emitBatch([
+              { type: "message_end", messageId: replay ? "msg-3" : "msg-5", message: ask },
+              { type: "message_end", messageId: replay ? "msg-4" : "msg-6", message: reply },
+              { type: "prompt_result", id: command.id, status: "completed", sessionSettled: true },
+            ]);
+          });
+          await expect(p.connection.prompt({ sessionId: request.sessionId, prompt: [{ type: "text", text: "first" }] }))
+            .resolves.toEqual({ stopReason: "end_turn" });
+          expect(stamps(p)).toHaveLength(replay ? 1 : 2);
+        }
+        expect(stamps(p)[1]).not.toBe(initialTurn);
+      });
+
+      it.each(["equivalent", "changed", "malformed"])("checks %s stored image references without reading attachments", async (mode) => {
+        const { createHash } = await import("node:crypto");
+        const { p, request, fork } = await prepared();
+        const data = "iVBORw0KGgo=";
+        const hash = createHash("sha256").update(Buffer.from(data, "base64")).digest("hex");
+        const payload = (data: string) => [
+          message("u1", null, { ...user, content: [...user.content, { type: "image", mimeType: "image/png", data }] }),
+          ...full.slice(1),
+        ];
+        const ref = "blob:sha256:" + (mode === "changed" ? "0".repeat(64) : mode === "malformed" ? "../../unknown" : hash);
+        p.onCommand("get_entries", (c) => p.reply(c, { entries: payload(ref), leafId: "a2" }));
+        await p.connection.readHistory(request, request.cwd);
+        const stored = stamps(p);
+        expect(stored).toHaveLength(mode === "malformed" ? 1 : 2);
+        expect(JSON.stringify(p.updates)).not.toContain("blob:");
+        p.updates.length = 0;
+        p.onCommand("get_entries", (c) => p.reply(c, { entries: payload(data), leafId: "a2" }));
+        await p.connection.readHistory(request, request.cwd);
+        expect(stamps(p)[0] === stored[0]).toBe(mode === "equivalent");
+        expect(stamps(p).at(-1)).toBe(stored.at(-1));
+        let read = 0;
+        p.onCommand("get_entries", (c) => p.reply(c, { entries: payload(++read === 1 ? ref : data), leafId: "a2" }));
+        const result = p.connection.forkSession({ ...request, ...point(stored.at(-1)) });
+        if (mode === "equivalent") await expect(result).resolves.toMatchObject({ sessionId: fork });
+        else {
+          await expect(result).rejects.toThrow("boundary");
+          expect(p.received.some((c) => c.type === "fork")).toBe(false);
+        }
+      });
+
+      it.each(["catalog drift", "catalog lost", "model drift", "model lost"])("rejects a late native ID change at %s", async (stage) => {
+        const { p, request, fork } = await prepared();
+        await p.connection.readHistory(request, request.cwd);
+        const [turnId] = stamps(p);
+        p.setModels((command) => {
+          if (p.state.sessionFile === fork && (stage.includes("catalog") || p.state.model.id === "family/x")) {
+            p.state.sessionId = stage.includes("lost") ? undefined : "another";
+          }
+          p.reply(command, { models: p.models });
+        });
+        const meta = { forkAtTurn: { version: 1, turnId },
+          sessionConfig: { version: 1, modelId: "other/family/x", configOptionValues: {} } };
+        await expect(p.connection.forkSession({ ...request, _meta: { lody: meta } })).rejects.toThrow("different session");
+        expect(p.received.some((c) => c.type === "set_model")).toBe(stage.includes("model"));
+        await expect(p.connection.prompt({ sessionId: fork, prompt: [] })).rejects.toThrow("identity");
+      });
+
+      it("cannot re-stamp a later prompt with a replay of the same live message IDs", async () => {
+        const { p, prompt } = await prepared();
+        await prompt();
+        await prompt();
+        expect(stamps(p)).toHaveLength(1);
+      });
+
+      it.each(["tool", "changed", "other prompt", "abort", "superseded", "duplicate", "truncated", "refused", "broken"])(
+        "does not invent a cut or retry a %s response", async (mode) => {
+          const { p, prompt } = await prepared();
+          if (mode === "superseded") p.onCommand("get_entries", (c) => p.reply(c, second));
+          if (mode === "duplicate") p.onCommand("get_entries", (c) => p.reply(c, {
+            leafId: "a2", entries: [...first, message("u2", "a1", user), message("a2", "u2", answer)],
+          }));
+          if (mode === "truncated" || mode === "refused") p.onCommand("get_entries", (c) => p.emit({
+            type: "response", id: c.id, command: c.type, success: false,
+            error: mode === "truncated" ? "RPC response exceeded the transport limit" : "Unknown command: get_entries",
+          }));
+          if (mode === "broken") p.onCommand("get_entries", (c) => p.reply(c, { entries: first, leafId: "missing" }));
+          await expect(prompt(mode)).resolves.toEqual({ stopReason: mode === "abort" ? "cancelled" : "end_turn" });
+          expect(stamps(p)).toEqual([]);
+          expect(p.received.filter((c) => c.type === "prompt")).toHaveLength(1);
+        });
+
+      it.each(["get_entries", "get_state"])("bounds optional %s reads and drops late replies", async (command) => {
+        const { p, prompt } = await prepared();
+        const { vi } = await import("vitest");
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        try {
+          const held = deferred<Record<string, unknown>>();
+          p.onCommand(command, (c) => held.resolve(c));
+          const pending = prompt();
+          const delayed = await held.promise;
+          await vi.advanceTimersByTimeAsync(2_000);
+          await expect(pending).resolves.toEqual({ stopReason: "end_turn" });
+          p.reply(delayed, command === "get_entries" ? initial : { ...p.state, isSettled: true });
+          await expect(prompt("tool")).resolves.toEqual({ stopReason: "end_turn" });
+          expect(stamps(p)).toEqual([]);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it.each(["tool", "error", "aborted", "missing stamp", "ambiguous", "inactive branch", "changed response"])(
+        "does not issue or honor a cut on %s", async (mode) => {
+          const { p, request } = await prepared();
+          await p.connection.readHistory(request, request.cwd);
+          const [turnId] = stamps(p);
+          const next = { ...answer, ...(mode === "missing stamp" ? { timestamp: undefined } :
+            mode === "changed response" ? { responseId: "different" } : { stopReason: mode === "tool" ? "toolUse" : mode }) };
+          const value = mode === "inactive branch" ? { entries: first, leafId: "u1" } :
+            mode === "ambiguous" ? { entries: [...first, message("u2", "a1", user), message("a2", "u2", answer)], leafId: "a2" } :
+              { entries: [first[0], message("a1", "u1", next)], leafId: "a1" };
+          p.onCommand("get_entries", (c) => p.reply(c, value));
+          await p.connection.readHistory(request, request.cwd);
+          expect(stamps(p)).toHaveLength(mode === "changed response" ? 2 : 1);
+          await expect(p.connection.forkSession({ ...request, ...point(turnId) })).rejects.toThrow("selected branch");
+          expect(p.received.some((c) => c.type === "fork" || c.type === "switch_session")).toBe(false);
+        });
+
+      it.skipIf(process.platform === "win32")("proves a cold cut before activating, then checks ownership again", async () => {
+        const p = peer();
+        peers.push(p);
+        const cwd = await realpath(await mkdtemp(join(tmpdir(), "omp-durable-cut-")));
+        directories.push(cwd);
+        const file = (id: string) => join(cwd, "2026-12-31T09-01-03-000Z_" + id + ".jsonl");
+        const sessionId = file(id);
+        const request = { sessionId, cwd, mcpServers: [] };
+        const header = { type: "session", version: 3, id, cwd };
+        await writeFile(sessionId, [header, ...full].map((row) => JSON.stringify(row)).join("\n") + "\n");
+        p.state.sessionId = id.replace(/^0/, "1");
+        p.state.sessionFile = file(p.state.sessionId);
+        p.setState((c) => p.reply(c, { ...p.state, isSettled: true }));
+        await p.connection.readHistory(request, cwd);
+        const [turnId] = stamps(p);
+        await expect(p.connection.forkSession({ ...request, ...point("omp-v1-" + "0".repeat(64)) })).rejects.toThrow("branch");
+        expect(p.received.every((c) => c.type === "get_state")).toBe(true);
+        p.onCommand("get_session_lease", (c) => p.reply(c, { held: [], unknown: [] }));
+        p.setSessionChange((c) => {
+          p.state.sessionId = id;
+          p.state.sessionFile = sessionId;
+          p.reply(c, { cancelled: false });
+        });
+        p.onCommand("get_entries", (c) => p.reply(c, { entries: full, leafId: "u1" }));
+        await expect(p.connection.forkSession({ ...request, ...point(turnId) })).rejects.toThrow("branch");
+        expect(p.received.some((c) => c.type === "fork")).toBe(false);
+      });
+
+      it.each(["extra", "short", "replaced", "same native ID", "drift", "lost source"])(
+        "rejects a %s cut instead of advertising an unverified fork", async (mode) => {
+          const { p, source, fork, request } = await prepared();
+          await p.connection.readHistory(request, request.cwd);
+          const [turnId] = stamps(p);
+          let firstRead = true;
+          p.onCommand("get_entries", (c) => {
+            const readingSource = p.state.sessionFile === source;
+            if (readingSource && !firstRead && mode === "drift") p.state.sessionId = "replaced";
+            const records = readingSource ?
+              (mode === "lost source" && !firstRead ? { entries: first, leafId: "u1" } : second) :
+              mode === "extra" ? second : mode === "short" ? { entries: first, leafId: "u1" } :
+              mode === "replaced" ? { entries: [first[0], message("a1", "u1", { ...answer, content: "changed" })], leafId: "a1" } :
+              copied;
+            firstRead = false;
+            p.reply(c, records);
+          });
+          if (mode === "same native ID") p.setFork((c) => {
+            p.state.sessionFile = fork;
+            p.reply(c, { cancelled: false });
+          });
+          await expect(p.connection.forkSession({ ...request, ...point(turnId) })).rejects.toThrow();
+          if (mode === "drift" || mode === "lost source") expect(p.received.some((c) => c.type === "fork")).toBe(false);
+          await expect(p.connection.prompt({ sessionId: fork, prompt: [] })).rejects.toThrow("identity");
+        });
+
+      it.each([null, false, {}, { version: 2 }, { version: 1, turnId: "msg-2" }, { version: 1, turnId: "" },
+        { version: 1, turnId: null }, { version: 1, unknown: true }])("rejects a malformed cut %# without any activation", async (forkAtTurn) => {
+        const { p, request } = await fixture();
+        await expect(p.connection.forkSession({ ...request, _meta: { lody: { forkAtTurn } } })).rejects.toThrow("forkAtTurn");
+        expect(p.received).toEqual([]);
+      });
+    });
+
     it("snapshots the exact idle owner without reopening the source and retires the old identity", async () => {
       const { p, source, fork, request } = await fixture();
       await p.connection.newSession(request);

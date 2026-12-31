@@ -1194,7 +1194,7 @@ describe("OMP ACP server lifecycle", () => {
   });
 
   it.each([
-    { label: "forkAtTurn", extra: { _meta: { lody: { forkAtTurn: { version: 1, turnId: "synthetic-history-turn" } } } } },
+    { label: "invalid forkAtTurn", extra: { _meta: { lody: { forkAtTurn: { version: 1, turnId: "synthetic-history-turn" } } } } },
     { label: "additional roots", extra: { additionalDirectories: ["/synthetic/extra-root"] } },
   ])("rejects unsupported fork $label instead of silently doing a full fork", async ({ extra }) => {
     const directory = await fakeOmp("fork-session");

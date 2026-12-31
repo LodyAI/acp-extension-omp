@@ -275,7 +275,24 @@ function assertPromptOrder(client, prompt) {
     assert.ok(client.events.indexOf(notification) < terminalIndex, "Every text/usage notification must precede its own terminal");
   }
   const nativeText = prompt.native.filter((event) => event.type === "text").map((event) => event.text);
-  const acpText = prompt.notifications.filter((event) => event.method === "session/update").map((event) => event.params.update.content?.text);
+  const acpText = [];
+  let stamped = false;
+  for (const event of prompt.notifications) {
+    if (event.method !== "session/update") continue;
+    const update = event.params.update;
+    if (update.sessionUpdate === "session_info_update") {
+      const turnId = update._meta?.lody?.turnId;
+      assert.equal(stamped, false, "Only one verified turn ID belongs to the prompt");
+      assert.equal(prompt.response.result?.stopReason, "end_turn");
+      assert.match(turnId, /^omp-v1-[a-f0-9]{64}$/u);
+      assert.deepEqual(update, { sessionUpdate: "session_info_update", _meta: { lody: { turnId } } });
+      stamped = true;
+      continue;
+    }
+    assert.equal(stamped, false, "Native text must precede the durable turn marker");
+    assert.equal(update.sessionUpdate, "agent_message_chunk");
+    acpText.push(update.content?.text);
+  }
   assert.deepEqual(acpText, nativeText, "Every native text delta must arrive before its prompt response");
 }
 

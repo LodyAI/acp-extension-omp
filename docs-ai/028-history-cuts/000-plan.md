@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| **状态** | 已核对 |
+| **状态** | 已实现 |
 | **锚点日期** | 2026-12-31 |
 | **规格核对** | 2026-12-31，独立 reviewer `omp_review` 两轮核对，允许实现 028 两片。 |
 | **相关** | [官方公开的会话格式](https://github.com/can1357/oh-my-pi/blob/v19.9.1/site/src/docs/pages/reference/session-format.mdx)、[原生 RPC 合同](https://github.com/can1357/oh-my-pi/blob/v19.9.1/packages/coding-agent/src/modes/rpc/wire/commands.ts)、[旧候选的分支验证](https://github.com/LodyAI/acp-extension-omp/blob/stack/omp-v2-18-review-links/candidate/v2/src/history.ts)、[024](../024-native-fork/000-plan.md) |
@@ -73,3 +73,4 @@ Lody 的历史导入要求只读。通过 switch_session 打开冷文件会记�
 ## 修订记录
 
 - 更新于 2026-12-31：交付 Core 只读历史 — 见 [002-read-history.md](002-read-history.md)
+- 更新于 2026-12-31：交付已核实的历史回合切点和指定轮分叉 — 见 [003-fork-at-turn.md](003-fork-at-turn.md)
