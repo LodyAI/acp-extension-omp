@@ -500,6 +500,262 @@ describe("OMP RPC connection", () => {
       .resolves.toEqual({ stopReason: "end_turn" });
   });
 
+  describe("Core goals", () => {
+    const goal = {
+      id: "native-goal", objective: "fixture", status: "active", tokensUsed: 12, tokenBudget: 80,
+      timeUsedSeconds: 2.9, createdAt: 12345, updatedAt: 23456, privateField: "private",
+    };
+    const start = { type: "agent_start" };
+    const end = { type: "agent_end", yielded: true, messages: [{ role: "assistant", stopReason: "stop" }] };
+    const settled = { type: "session_settled" };
+    const set = { version: 1, action: "set", objective: "fixture" };
+    const resume = { version: 1, action: "resume" };
+
+    async function setup(initial: typeof goal | null = null) {
+      const p = peer();
+      peers.push(p);
+      const state = { current: initial, settled: true };
+      const snapshot = () => ({ ...p.state, isSettled: state.settled, goal: state.current && { goal: state.current } });
+      p.setState((command) => p.reply(command, snapshot()));
+      p.onCommand("goal", (command) => {
+        switch (command.op) {
+          case "create": case "resume": state.current = goal; break;
+          case "pause": state.current = { ...goal, status: "paused" }; break;
+          case "drop": state.current = null; break;
+        }
+        p.emit({ type: "goal_updated", goal: state.current });
+        p.reply(command, { goal: state.current });
+      });
+      const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+      const drive = (goalControl: unknown) => p.connection.prompt({
+        sessionId, prompt: [{ type: "text", text: "fallback" }], _meta: { lody: { goalControl } },
+      });
+      const control = (action: "pause" | "clear") => p.connection.controlGoal({ sessionId, action });
+      return { p, sessionId, drive, state, control, snapshot };
+    }
+
+    it("uses the client's fallback only when idle, then verifies pause, resume and clear", async () => {
+      const { p, drive, control } = await setup();
+      await expect(drive(set)).resolves.toEqual({ stopReason: "end_turn" });
+      const paused = await control("pause");
+      expect(paused.goal).toEqual({
+        objective: "fixture", status: "paused", tokensUsed: 12, tokenBudget: 80,
+        timeUsedSeconds: 2, createdAtEpochSeconds: 12, updatedAtEpochSeconds: 23,
+      });
+      await expect(drive(resume)).resolves.toEqual({ stopReason: "end_turn" });
+      await expect(control("clear")).resolves.toEqual({ goal: null });
+      expect(p.received.filter((r) => r.type === "prompt").map((r) => r.message)).toEqual(["fallback", "fallback"]);
+      expect(p.updates.filter((u) => u.update.sessionUpdate === "session_info_update")).toHaveLength(4);
+      expect(p.updates.at(-1)?.update).toMatchObject({ _meta: { lody: { goal: null } } });
+      expect(JSON.stringify(p.updates)).not.toContain("private");
+    });
+
+    it("keeps an automatic goal turn owned through yield, supports a live pause and waits for settlement", async () => {
+      const { p, state, drive, control } = await setup();
+      const activated = deferred<void>();
+      p.onCommand("goal", (command) => {
+        if (command.op === "create") { state.current = goal; state.settled = false; p.emit(start); }
+        if (command.op === "pause") state.current = { ...goal, status: "paused" };
+        p.reply(command, { goal: state.current });
+      });
+      p.setUpdate(async (u) => { p.updates.push(u); activated.resolve(); });
+      const pending = drive(set);
+      await activated.promise;
+      await expect(control("pause")).resolves.toMatchObject({ goal: { status: "paused" } });
+      p.emitBatch([end, { ...settled, sessionId: "unrelated" }]);
+      await expect(p.connection.newSession({ cwd: "/work", mcpServers: [] })).rejects.toThrow("still active");
+      p.emit(settled);
+      await expect(pending).resolves.toEqual({ stopReason: "end_turn" });
+      expect(p.received.some((r) => r.type === "prompt")).toBe(false);
+    });
+
+    it("holds a native turn starting in the same batch as an earlier idle read-back", async () => {
+      const { p, state, snapshot, drive, control } = await setup();
+      const activated = deferred<void>();
+      p.onCommand("goal", (command) => {
+        if (command.op === "create") state.current = goal;
+        if (command.op === "pause") state.current = { ...goal, status: "paused" };
+        p.reply(command, { goal: state.current });
+      });
+      p.setUpdate(async ({ update }) => {
+        if (update.sessionUpdate === "session_info_update") activated.resolve();
+      });
+      p.setState((command) => {
+        if (!state.current || !state.settled) return p.reply(command, snapshot());
+        const idle = snapshot();
+        state.settled = false;
+        p.emitBatch([{ type: "response", command: command.type, id: command.id, success: true, data: idle }, start,
+          { type: "message_update", messageId: "goal-one", message: { role: "assistant" },
+            assistantMessageEvent: { type: "text_delta", delta: "running" } }]);
+      });
+      const pending = drive(set);
+      await activated.promise;
+      await control("pause");
+      await expect(drive(resume)).rejects.toThrow("still active");
+      p.emitBatch([end, settled]);
+      await expect(pending).resolves.toEqual({ stopReason: "end_turn" });
+      expect(p.received.some((r) => r.type === "prompt")).toBe(false);
+    });
+
+    it.each(["early", "dropped", "error", "mismatch"])("does not resubmit after %s native activation", async (mode) => {
+      const { p, drive, state } = await setup();
+      p.onCommand("goal", (command) => {
+        state.current = mode === "mismatch" ? { ...goal, id: "other" } : goal;
+        if (mode !== "dropped") p.emitBatch([start, mode === "error" ?
+          { ...end, messages: [{ role: "assistant", stopReason: "error" }] } : end]);
+        p.emit(settled);
+        p.reply(command, { goal });
+      });
+      if (mode === "early") await expect(drive(set)).resolves.toEqual({ stopReason: "end_turn" });
+      else await expect(drive(set)).rejects.toThrow();
+      expect(p.received.some((r) => r.type === "prompt")).toBe(false);
+    });
+
+    it("restores budget-limited state, ignores stale or invalid events, and validates a clear read-back", async () => {
+      const limited = { ...goal, status: "budget-limited" };
+      const { p, control } = await setup(limited);
+      expect(p.updates[0].update).toMatchObject({ _meta: { lody: { goal: { status: "limited" } } } });
+      p.emitBatch([{ type: "goal_updated", goal: limited }, { type: "goal_updated", goal: {} },
+        { type: "goal_updated", goal: null, sessionFile: "/other" }, { type: "goal_updated", goal: null, sessionId: "other" }]);
+      p.onCommand("goal", (command) => p.reply(command, { goal: command.op === "drop" ? null : limited }));
+      await expect(control("clear")).rejects.toThrow("confirm");
+      expect(p.updates).toHaveLength(1);
+    });
+
+    it("does not run a fallback for an active goal, unsafe command or invalid metadata", async () => {
+      const { p, drive, sessionId } = await setup(goal);
+      for (const invalid of [null, { ...set, objective: " " }, { ...resume, version: 2 }, { ...resume, action: "unknown" }, resume]) {
+        await expect(drive(invalid)).rejects.toThrow();
+      }
+      await expect(p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "/rename x" }],
+        _meta: { lody: { goalControl: set } } })).rejects.toThrow();
+      await expect(p.connection.controlGoal({ sessionId: "/another", action: "clear" })).rejects.toThrow("identity");
+      expect(p.received.some((r) => ["prompt", "goal", "set_session_name"].includes(String(r.type)))).toBe(false);
+    });
+
+    it.each(["before", "after"])("retires live work when a control loses its session %s mutation", async (timing) => {
+      const { p, state, drive, control, snapshot } = await setup();
+      const activated = deferred<void>();
+      p.setUpdate(async () => { activated.resolve(); });
+      p.onCommand("goal", (command) => {
+        if (command.op === "create") { state.current = goal; state.settled = false; p.emit(start); }
+        if (command.op === "pause") state.current = { ...goal, status: "paused" };
+        p.reply(command, { goal: state.current });
+      });
+      const pending = drive(set);
+      const rejected = expect(pending).rejects.toThrow("connection closed");
+      await activated.promise;
+      p.setState((command) => {
+        const drift = timing === "before" || state.current?.status === "paused";
+        p.reply(command, drift ? { ...snapshot(), sessionId: "other" } : snapshot());
+      });
+      await expect(control("pause")).rejects.toThrow("different session");
+      await rejected;
+      expect(p.failures).toHaveLength(1);
+    });
+
+    it("delivers a newer drop while the pause notification is draining", async () => {
+      const { p, control } = await setup(goal);
+      const paused = deferred<void>();
+      const release = deferred<void>();
+      const clear = deferred<void>();
+      p.setUpdate(async (notification) => {
+        if (notification.update.sessionUpdate !== "session_info_update") return;
+        const lody = notification.update._meta?.lody as { goal: unknown };
+        if (lody.goal === null) clear.resolve();
+        else { paused.resolve(); await release.promise; }
+      });
+      const pending = control("pause");
+      await paused.promise;
+      p.emit({ type: "goal_updated", goal: { ...goal, status: "dropped" } });
+      release.resolve();
+      await pending;
+      await clear.promise;
+    });
+
+    it("does not submit a fallback after cancellation from the activation snapshot", async () => {
+      const { p, state, drive, sessionId } = await setup();
+      let cancel: Promise<void> | undefined;
+      p.onCommand("goal", (command) => {
+        state.current = goal;
+        p.reply(command, { goal });
+      });
+      p.setUpdate(async () => { cancel = p.connection.cancel({ sessionId }); });
+      p.setAbort((command) => p.reply(command));
+      await expect(drive(set)).resolves.toEqual({ stopReason: "cancelled" });
+      await cancel;
+      expect(p.received.some((r) => r.type === "prompt")).toBe(false);
+    });
+
+    it.each(["paused", "dropped", "replaced", "accounting"])("checks a %s goal event in the same batch as the final read", async (change) => {
+      const { p, state, snapshot, drive } = await setup();
+      p.setState((command) => {
+        const response = { type: "response", command: command.type, id: command.id, success: true, data: snapshot() };
+        if (!state.current) return p.emit(response);
+        const next = change === "replaced" ? { ...goal, id: "other" } :
+          change === "accounting" ? { ...goal, tokensUsed: 42 } : { ...goal, status: change };
+        p.emitBatch([response, { type: "goal_updated", goal: next }]);
+      });
+      if (change === "accounting") {
+        await expect(drive(set)).resolves.toEqual({ stopReason: "end_turn" });
+        expect(p.updates).toContainEqual(expect.objectContaining({
+          update: expect.objectContaining({ _meta: { lody: { goal: expect.objectContaining({ tokensUsed: 42 }) } } }),
+        }));
+      } else {
+        await expect(drive(set)).rejects.toThrow();
+        expect(p.received.some((r) => r.type === "prompt")).toBe(false);
+      }
+    });
+
+    it("handles a restored pause and a clear inside prompts without executing their fallback", async () => {
+      const { p, sessionId, drive } = await setup({ ...goal, status: "paused" });
+      await expect(p.connection.prompt({ sessionId, prompt: [],
+        _meta: { lody: { goalControl: { version: 1, action: "pause" } } } })).resolves.toEqual({ stopReason: "end_turn" });
+      await expect(drive({ version: 1, action: "clear" })).resolves.toEqual({ stopReason: "end_turn" });
+      expect(p.updates.at(-1)?.update).toMatchObject({ _meta: { lody: { goal: null } } });
+      expect(p.received.some((r) => r.type === "prompt" || r.op === "pause")).toBe(false);
+    });
+
+    it.each(["before", "after"])("cancels a cold pause %s its native write", async (timing) => {
+      const { p, sessionId, drive, state, snapshot } = await setup(goal);
+      const read = deferred<Record<string, unknown>>();
+      const write = deferred<Record<string, unknown>>();
+      if (timing === "before") p.setState((command) => read.resolve(command));
+      p.onCommand("goal", (command) => {
+        if (command.op === "pause") write.resolve(command);
+        else p.reply(command, { goal: state.current });
+      });
+      const pending = drive({ version: 1, action: "pause" });
+      const command = await (timing === "before" ? read : write).promise;
+      const cancel = p.connection.cancel({ sessionId });
+      if (timing === "before") p.reply(command, snapshot());
+      else {
+        state.current = { ...goal, status: "paused" };
+        p.reply(command, { goal: state.current });
+      }
+      await expect(pending).resolves.toEqual({ stopReason: timing === "before" ? "cancelled" : "end_turn" });
+      await cancel;
+      expect(p.received.some((r) => r.op === "pause")).toBe(timing === "after");
+      expect(p.received.some((r) => r.type === "prompt" || r.type === "abort")).toBe(false);
+    });
+
+    it("cancels during preflight without starting the goal or submitting the fallback", async () => {
+      const { p, drive, sessionId, snapshot } = await setup();
+      const read = deferred<Record<string, unknown>>();
+      const aborted = deferred<void>();
+      p.setState((command) => read.resolve(command));
+      p.setAbort((command) => { p.reply(command); aborted.resolve(); });
+      const pending = drive(set);
+      const stateRequest = await read.promise;
+      const cancel = p.connection.cancel({ sessionId });
+      await aborted.promise;
+      p.reply(stateRequest, snapshot());
+      await expect(pending).resolves.toEqual({ stopReason: "cancelled" });
+      await cancel;
+      expect(p.received.some((r) => r.type === "goal" || r.type === "prompt")).toBe(false);
+    });
+  });
+
   describe("Core activities", () => {
     const automatic = { type: "auto_compaction_start", action: "shake", reason: "threshold" };
     const manual = { type: "manual_compaction_start" };

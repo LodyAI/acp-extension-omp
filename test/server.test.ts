@@ -9,6 +9,7 @@ import { ndJsonStream } from "@agentclientprotocol/sdk";
 import type * as acp from "@agentclientprotocol/sdk";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import packageJson from "../package.json" with { type: "json" };
+import expectedLody from "../scripts/expected-lody-capabilities.json" with { type: "json" };
 import { closeOnSignals, serve } from "../src/server.js";
 
 // node:fs live bindings are not configurable, so vi.spyOn(writeSync) cannot see the diagnostic.
@@ -131,6 +132,7 @@ let currentModel = ${JSON.stringify(modelCatalog[0])};
 let modelMutation = false;
 let modelRecovered = false;
 let currentTitle = "Previous user title";
+let goal = null;
 let holdModelType;
 let heldModelResponse;
 const models = ${JSON.stringify(modelCatalog)};
@@ -231,6 +233,12 @@ input.on("line", (line) => {
         respond(command, !modelRecovered && ${JSON.stringify(modelCase)} === "set-wrong-return" ? models[0] : currentModel);
       }
     });
+  } else if (command.type === "goal") {
+    if (command.op === "create") goal = { id: "fixture", objective: command.objective, status: "active",
+      tokensUsed: 0, timeUsedSeconds: 0, createdAt: 12000, updatedAt: 14000 };
+    if (command.op === "pause") goal.status = "paused";
+    if (command.op === "drop") goal = null;
+    respond(command, { goal });
   } else if (command.type === "set_session_name") {
     modelResponse(command, () => {
       const cleaned = command.name.replace(/\\p{Cc}/gu, " ").replace(/ +/g, " ").trim();
@@ -258,6 +266,7 @@ input.on("line", (line) => {
         : modelMutation && !modelRecovered && ${JSON.stringify(modelCase)} === "state-wrong-file"
           ? require("node:path").join(__dirname, "other-session.jsonl") : currentSession,
       sessionId: forked ? "native-fork-id" : "native-source-id",
+      goal: goal && { goal },
       sessionName: ${JSON.stringify(mode)} === "title-control" ? currentTitle : undefined,
       isStreaming: !fixtureReleased && ((currentSession === ${JSON.stringify(sessionFile)} && ${JSON.stringify(forkCase)} === "streaming") || ${JSON.stringify(modelCase)} === "streaming"),
       isCompacting: !fixtureReleased && ((currentSession === ${JSON.stringify(sessionFile)} && ${JSON.stringify(forkCase)} === "compacting") || ${JSON.stringify(modelCase)} === "compacting"),
@@ -656,6 +665,37 @@ afterEach(async () => {
   for (const directory of tempDirectories.splice(0)) await rm(directory, { recursive: true, force: true });
 });
 
+describe("Core extensions over ACP", () => {
+  it("routes only supported goal actions and publishes verified state on the bound session", async () => {
+    const directory = await fakeOmp("model-config");
+    const previousPath = process.env.PATH;
+    process.env.PATH = [directory, dirname(process.execPath)].join(delimiter);
+    const updates: unknown[] = [];
+    const client = harness(syntheticSpawn(directory), undefined, (frame) => {
+      if (frame.method === "session/update") updates.push(frame.params);
+    });
+    try {
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+      const { sessionId } = await client.request<acp.NewSessionResponse>("session/new", { cwd: directory, mcpServers: [] });
+      const method = "_lody/session/goal";
+      await expect(client.request(method, { sessionId, action: "set", objective: "unexpected" })).rejects.toThrow();
+      await expect(client.request("_lody/unsupported", { sessionId })).rejects.toThrow();
+      await expect(client.request("session/prompt", {
+        sessionId, prompt: [{ type: "text", text: "fallback" }],
+        _meta: { lody: { goalControl: { version: 1, action: "set", objective: "example" } } },
+      })).resolves.toEqual({ stopReason: "end_turn" });
+      await expect(client.request(method, { sessionId, action: "pause" })).resolves.toMatchObject({
+        goal: { objective: "example", status: "paused", createdAtEpochSeconds: 12 },
+      });
+      await expect(client.request(method, { sessionId, action: "clear" })).resolves.toEqual({ goal: null });
+      expect(updates.at(-1)).toMatchObject({ sessionId, update: { sessionUpdate: "session_info_update", _meta: { lody: { goal: null } } } });
+    } finally {
+      restorePath(previousPath);
+      await client.close();
+    }
+  });
+});
+
 describe("015 model config ACP consumer", () => {
   it("lists the exact native catalog across providers and slashes on session/new", async () => {
     const directory = await fakeOmp("model-config");
@@ -669,7 +709,7 @@ describe("015 model config ACP consumer", () => {
       expect(initialized.agentCapabilities).toEqual({
         promptCapabilities: { image: true, embeddedContext: false },
         sessionCapabilities: { resume: {}, fork: {} },
-        _meta: { lody: { usage: { version: 1 }, compaction: { version: 1 } } },
+        _meta: { lody: expectedLody },
       });
       const session = await withTimeout(client.request<acp.NewSessionResponse>("session/new", {
         cwd: directory, mcpServers: [],
@@ -938,7 +978,7 @@ describe("OMP ACP server lifecycle", () => {
         agentCapabilities: {
           promptCapabilities: { image: true, embeddedContext: false },
           sessionCapabilities: { resume: {}, fork: {} },
-          _meta: { lody: { usage: { version: 1 }, compaction: { version: 1 } } },
+          _meta: { lody: expectedLody },
         },
         authMethods: [],
       });
@@ -1855,7 +1895,7 @@ describe("015 explicit title ACP consumer", () => {
       expect(initialized.agentCapabilities).toEqual({
         promptCapabilities: { image: true, embeddedContext: false },
         sessionCapabilities: { resume: {}, fork: {} },
-        _meta: { lody: { usage: { version: 1 }, compaction: { version: 1 } } },
+        _meta: { lody: expectedLody },
       });
       const session = await fixture.client.request<acp.NewSessionResponse>("session/new", {
         cwd: fixture.directory, mcpServers: [],
