@@ -1,3 +1,4 @@
+import type { DialogHost } from "../src/dialogs.js";
 import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -49,7 +50,7 @@ type Peer = {
   exited: Promise<void>;
 };
 
-function peer(): Peer {
+function peer(dialogs: DialogHost = {}): Peer {
   let output!: ReadableStreamDefaultController<Uint8Array>;
   let closed = false;
   const received: Record<string, unknown>[] = [];
@@ -166,6 +167,7 @@ function peer(): Peer {
   };
   const failures: Error[] = [];
   const host = {
+    ...dialogs,
     update: (notification: acp.SessionNotification) => onUpdate(notification),
     usage: (usage: SessionUsageUpdate) => onUsage(usage),
     failure: (error: Error) => { failures.push(error); },
@@ -498,6 +500,179 @@ describe("OMP RPC connection", () => {
     });
     await expect(p.connection.prompt({ sessionId: session.sessionId, prompt: [{ type: "text", text: "/retry" }] }))
       .resolves.toEqual({ stopReason: "end_turn" });
+  });
+
+  describe("native dialog ownership", () => {
+    const tool = { type: "tool_execution_start", toolCallId: "tool-1", toolName: "task", args: { unused: "private" } };
+    const request = {
+      type: "extension_ui_request", method: "select", id: "dialog-1", title: "Run task?",
+      toolCallId: tool.toolCallId, approval: true, options: ["Approve", "Approve task for this session", "Deny"],
+    };
+    const selected = (optionId: string): acp.RequestPermissionResponse => ({ outcome: { outcome: "selected", optionId } });
+    async function harness(dialogs: DialogHost = {}, frames = [tool, request] as Record<string, unknown>[]) {
+      const p = peer(dialogs);
+      peers.push(p);
+      const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+      const replies: Record<string, unknown>[] = [];
+      const response = deferred<Record<string, unknown>>();
+      const admitted = deferred<unknown>();
+      p.onCommand("extension_ui_response", (frame) => { replies.push(frame); response.resolve(frame); });
+      p.setPrompt((command) => {
+        p.reply(command);
+        p.emitBatch(frames);
+        admitted.resolve(command.id);
+      });
+      const prompt = p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "task fixture" }] });
+      const id = await admitted.promise;
+      const terminal = { type: "prompt_result", id, status: "completed", sessionSettled: true };
+      const finish = async () => {
+        p.emit(terminal);
+        await expect(prompt).resolves.toEqual({ stopReason: "end_turn" });
+      };
+      return { p, sessionId, terminal, prompt, response: response.promise, replies, finish };
+    }
+
+    it.each([
+      ["once", "Approve", "Approve"], ["once", "Approve Once", "Approve Once"], ["deny", "Approve", "Deny"],
+      ["always", "Approve", undefined], ["error", "Approve", undefined], ["cancelled", "Approve", undefined],
+    ])("translates %s only for the exact one-shot %s option", async (choice, label, value) => {
+      const seen = deferred<acp.RequestPermissionRequest>();
+      const { response, sessionId, finish } = await harness({ permission: async (params) => {
+        seen.resolve(params);
+        if (choice === "error") throw new Error("private host diagnostic");
+        return choice === "cancelled" ? { outcome: { outcome: "cancelled" } } : selected(choice!);
+      } }, [tool, { ...request, options: ["Deny", "Approve task for this session", label] }]);
+      expect(await seen.promise).toEqual({
+        sessionId, toolCall: { toolCallId: "tool-1", title: "Run task?", status: "pending", kind: "other" },
+        options: [
+          { optionId: "once", name: label, kind: "allow_once" },
+          { optionId: "deny", name: "Deny", kind: "reject_once" },
+        ],
+      });
+      expect(await response).toEqual({ type: "extension_ui_response", id: request.id, ...value ? { value } : { cancelled: true } });
+      await finish();
+    });
+
+    it.each([
+      { approval: false }, { toolCallId: "unknown" }, { parentToolCallId: "outer" }, { planFilePath: "/plan" },
+      { options: ["Approve", "Approve Once", "Deny"] }, { options: ["Approve", "Deny", "Deny"] },
+      { options: ["Approve always", "Deny"] }, { options: ["Approve"] }, { selectionMarker: "radio" }, { timeout: -1 },
+    ])("never grants an ambiguous or unsupported selection %#", async (extra) => {
+      const { response, finish } = await harness({ permission: async () => selected("once") }, [tool, { ...request, ...extra }]);
+      expect(await response).toEqual({ type: "extension_ui_response", id: request.id, cancelled: true });
+      await finish();
+    });
+
+    it.each(["cancel", "end", "settled", "abort", "disconnect", "duplicate"])("revokes ownership on %s before any late answer", async (event) => {
+      const asked = deferred<AbortSignal>();
+      const answer = deferred<acp.RequestPermissionResponse>();
+      const revoked = deferred<void>();
+      const { p, sessionId, prompt, terminal, replies, response, finish } = await harness({ permission: async (_, signal) => {
+        signal.addEventListener("abort", () => revoked.resolve(), { once: true });
+        asked.resolve(signal);
+        return answer.promise;
+      } });
+      const signal = await asked.promise;
+      if (event === "cancel") p.emit({ type: "extension_ui_request", method: "cancel", id: "closing", targetId: request.id });
+      if (event === "end") p.emit({ ...tool, type: "tool_execution_end" });
+      if (event === "settled") p.emit(terminal);
+      if (event === "duplicate") p.emit(request);
+      if (event === "abort") await p.connection.cancel({ sessionId });
+      if (event === "disconnect") {
+        p.close();
+        await expect(prompt).rejects.toThrow("stream closed");
+      }
+      await revoked.promise;
+      expect(signal.aborted).toBe(true);
+      answer.resolve(selected("once"));
+      if (event === "duplicate") expect(await response).toMatchObject({ cancelled: true });
+      if (event === "abort") await expect(prompt).resolves.toEqual({ stopReason: "cancelled" });
+      else if (event === "settled") await expect(prompt).resolves.toEqual({ stopReason: "end_turn" });
+      else if (event !== "disconnect") await finish();
+      expect(replies).toEqual(event === "duplicate" ? [{ type: "extension_ui_response", id: request.id, cancelled: true }] : []);
+    });
+
+    it("withdraws a timed out request without selecting any recommended answer", async () => {
+      const { vi } = await import("vitest");
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const asked = deferred<AbortSignal>();
+        const answer = deferred<acp.RequestPermissionResponse>();
+        const { response, replies, finish } = await harness({ permission: async (_, signal) => {
+          asked.resolve(signal);
+          return answer.promise;
+        } }, [tool, { ...request, timeout: 35 }]);
+        const signal = await asked.promise;
+        await vi.advanceTimersByTimeAsync(35);
+        expect(signal.aborted).toBe(true);
+        expect(await response).toEqual({ type: "extension_ui_response", id: request.id, cancelled: true });
+        answer.resolve(selected("once"));
+        await finish();
+        expect(replies).toHaveLength(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("rejects a repeated id even on a different tool in the next prompt", async () => {
+      const { p, sessionId, finish, response } = await harness({ permission: async () => selected("once") });
+      expect(await response).toMatchObject({ value: "Approve" });
+      await finish();
+      p.setPrompt((command) => {
+        p.reply(command);
+        p.emitBatch([{ ...tool, toolCallId: "second" }, { ...request, toolCallId: "second" }]);
+        p.onCommand("extension_ui_response", (frame) => {
+          p.emit({ type: "prompt_result", id: command.id, sessionSettled: true, status: frame.cancelled ? "completed" : "error" });
+        });
+      });
+      await expect(p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "again" }] }))
+        .resolves.toEqual({ stopReason: "end_turn" });
+      expect(p.received.at(-1)).toEqual({ type: "extension_ui_response", id: request.id, cancelled: true });
+    });
+
+    it.each([
+      [{ ...tool, sessionId: "another" }],
+      [{ ...tool, sessionFile: "/other" }],
+      [{ ...tool, parentToolCallId: "outer" }],
+      [{ type: "subagent_event", payload: { event: tool } }],
+      [tool, tool], [tool, { ...tool, type: "tool_execution_end" }],
+    ] as Record<string, unknown>[][])("requires a single current root tool start %#", async (...frames) => {
+      const { response, finish } = await harness({ permission: async () => selected("once") }, [...frames, request]);
+      expect(await response).toMatchObject({ cancelled: true });
+      await finish();
+    });
+
+    it("fails the active prompt when the response cannot be sent", async () => {
+      const answer = deferred<acp.RequestPermissionResponse>();
+      const { p, prompt } = await harness({ permission: () => answer.promise });
+      p.onCommand("extension_ui_response", () => { throw new Error("synthetic write failure"); });
+      answer.resolve(selected("once"));
+      await expect(prompt).rejects.toThrow("OMP RPC connection closed");
+      expect(p.failures[0].message).not.toContain("synthetic");
+    });
+
+    it("keeps prompts with pending native work and separate dialogs distinct", async () => {
+      const first = deferred<acp.RequestPermissionResponse>();
+      const second = deferred<acp.RequestPermissionResponse>();
+      const ready = deferred<void>();
+      const { p, terminal, response, replies, prompt } = await harness({ permission: async ({ toolCall }) => {
+        if (toolCall.toolCallId === tool.toolCallId) return first.promise;
+        ready.resolve();
+        return second.promise;
+      } });
+      p.emitBatch([{ ...terminal, sessionSettled: false },
+        { ...tool, toolCallId: "tool-2" }, { ...request, id: "dialog-2", toolCallId: "tool-2" }]);
+      await ready.promise;
+      second.resolve(selected("deny"));
+      expect(await response).toMatchObject({ value: "Deny", id: "dialog-2" });
+      const next = deferred<void>();
+      p.onCommand("extension_ui_response", (frame) => { replies.push(frame); next.resolve(); });
+      first.resolve(selected("once"));
+      await next.promise;
+      expect(replies[1]).toMatchObject({ value: "Approve", id: "dialog-1" });
+      p.emit({ type: "session_settled" });
+      await expect(prompt).resolves.toEqual({ stopReason: "end_turn" });
+    });
   });
 
   describe("Core goals", () => {

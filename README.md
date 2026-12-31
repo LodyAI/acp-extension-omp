@@ -97,6 +97,10 @@ new／load／resume／fork 等待真实目录及最终同文件 state 后才交�
 含 `audio` 或 `resource` 等未支持内容块时整请求拒绝；原生拒绝不重试纯文字。
 steering 与 interactions 等未实现控制仍不宣告。
 
+当前根回合的 OMP 工具审批会触发标准 ACP `session/request_permission`，只提供允许一次与拒绝一次。
+工具 ID、原生对话框 ID 和当前会话都必须匹配。取消、超时或宿主拒答不会授权。
+不转交记住选择、嵌套调用或计划文件审批。标准表单提问尚未接入。
+
 目标状态通过 `session_info_update._meta.lody.goal` 发送，包括现有目标的恢复和清除。
 设置和恢复通过 `session/prompt._meta.lody.goalControl` 进入，使用原生 `goal` RPC。
 客户端提供一条非命令的备用提示。若 OMP 已安排目标续跑，适配器会等到原生回合结束并结算；

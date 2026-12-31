@@ -8,10 +8,11 @@ import {
   goalAction, goalSnapshot, readGoal, verifyGoal,
   type GoalAction, type GoalRequest, type NativeGoal,
 } from "./goals.js";
+import { OmpDialogs, type DialogHost } from "./dialogs.js";
 import { OmpActivities } from "./activities.js";
 import { OmpRpcTransport, OmpUnsupportedCommand, type OmpStream } from "./rpc-transport.js";
 
-export type OmpHost = {
+export type OmpHost = DialogHost & {
   update(notification: acp.SessionNotification): Promise<void>;
   usage(usage: SessionUsageUpdate): void | Promise<void>;
   failure(error: Error): void;
@@ -234,6 +235,7 @@ function promptContent(blocks: acp.ContentBlock[]) {
 /** ACP translation for one OMP RPC session process. */
 export class OmpRpcConnection {
   private readonly rpc: OmpRpcTransport;
+  private readonly dialogs: OmpDialogs;
   private sessionId = "";
   private nativeSessionId = "";
   private sessionGeneration = 0;
@@ -257,6 +259,9 @@ export class OmpRpcConnection {
 
   constructor(stream: OmpStream, private readonly host: OmpHost) {
     this.rpc = new OmpRpcTransport(stream, (frame) => this.event(frame), (error) => this.fail(error));
+    this.dialogs = new OmpDialogs(host, (frame) => {
+      void this.rpc.send(frame).catch(() => this.rpc.close());
+    });
   }
 
 
@@ -554,6 +559,7 @@ export class OmpRpcConnection {
       legacyTerminal: !action,
     };
     this.active = active;
+    this.dialogs.begin(sessionId);
     try {
       if (action) {
         const fallback = await this.activateGoal(active, action);
@@ -641,6 +647,7 @@ export class OmpRpcConnection {
         return;
       }
       active.abortState = "requested";
+      this.dialogs.close();
       await this.rpc.request("abort");
       active.abortState = "acknowledged";
       if (active.terminal && active.terminal.sessionSettled !== false) void this.finishPrompt(active, active.terminal);
@@ -912,6 +919,7 @@ export class OmpRpcConnection {
   }
 
   private invalidateSession(): void {
+    this.dialogs.close();
     this.clearManualCompaction();
     this.lastGoal = undefined;
     this.currentGoal = undefined;
@@ -933,8 +941,14 @@ export class OmpRpcConnection {
       if (!this.acceptMessage(frame, wrongSession)) return;
     } else if (wrongSession) return;
     const active = this.active;
+    if (!this.sessionId && frame.type === "extension_ui_request" && !hasOwn(frame, "sessionId")) {
+      // A native dialog may block session preparation. No prompt owns it yet.
+      this.dialogs.observe(frame);
+      return;
+    }
     if (this.sessionId && (!hasOwn(frame, "sessionId") ||
       frame.sessionId === this.nativeSessionId || frame.sessionId === this.sessionId)) {
+      if (active?.goal?.phase !== "checking") this.dialogs.observe(frame);
       if (frame.type === "goal_updated") {
         const goal = readGoal(frame);
         // An event can follow a read-back in the same JSONL batch, before its await resumes.
@@ -1165,6 +1179,7 @@ export class OmpRpcConnection {
     absorbPromptOutcome(active, frame.status);
     if (frame.sessionSettled === true) active.terminal = frame;
     if (active.terminal?.sessionSettled !== false) {
+      this.dialogs.close();
       active.activities.settle(active.outcome === "aborted");
       if (this.manualCompaction?.owner === active.id && (!active.localHandled || active.outcome !== "completed" || active.commandFailure)) {
         this.clearManualCompaction();
@@ -1234,6 +1249,7 @@ export class OmpRpcConnection {
   private fail(error: Error): void {
     const safe = this.safeError(error);
     this.failure = safe;
+    this.dialogs.close();
     this.modelChangeFailure?.reject(safe);
     this.titleControl?.reject(safe);
     const active = this.active;

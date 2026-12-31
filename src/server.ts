@@ -265,6 +265,8 @@ export function serve(stream: Stream, options: ServeOptions) {
         },
         {
           update: (notification) => client.sessionUpdate(notification),
+          permission: (request, cancellationSignal) =>
+            client.request("session/request_permission", request, { cancellationSignal }),
           usage: (usage) => client.extNotification(LODY_EXTENSION_METHODS.sessionUsageUpdate, usage),
           failure: abortParent,
         }
