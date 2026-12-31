@@ -17,7 +17,7 @@ does not bundle OMP, inspect credentials, or persist user session data.
 发布前，必须通过稳定版本矩阵（Release 1 的平台范围只有 macOS arm64，其他系统未验证、不声称支持）、
 独立维护者审核、可复现的运行时归档、公开校验和回读以及 Lody
 端到端验收。这些门禁记录在 `TESTING.md` 和
-`RELEASE.md` 中；已宣告 Lody usage、compaction、goal、subagents、subagentEvents、sessionHistory、forkAtTurn、resume、fork 和图片能力，load 能力宣告仍保持禁用。
+`RELEASE.md` 中；已宣告 Lody usage、compaction、goal、subagents、subagentEvents、tasks.background、sessionHistory、forkAtTurn、resume、fork 和图片能力，load 能力宣告仍保持禁用。
 
 改这个仓库的 agent 先读 `AGENTS.md`。能力与发布边界仍以 `README.md`、
 `COMPATIBILITY.md`、`TESTING.md`、`RELEASE.md`、`MIGRATION.md` 为准；
@@ -138,6 +138,11 @@ HTML 表单、混合审批和无法完整表达的对话框会取消。此路径
 输出只包含公开的助手文字。可选 `tail` 为尾部的 Unicode 码点数量，取值 1 到 65536，
 默认 65536。会话切换后旧 ID 失效，原生丢弃记录引用后读取会失败。
 
+根 `bash`、`eval` 工具确认转入后台后，以 `_meta.lody.task.kind: "background"`
+发送任务，后续进度与终态复用同一 `taskId`。公开文本按最新快照替换 `summary`。
+父会话停止或结算后任务仍可能执行，本次会话激活期间继续报告原生结果。
+命令自身取消映射为 `failed` 并注明 `Cancelled`。不提供单独终端、命令控制或定时任务。
+
 原生自动压缩、手动压缩和自动重试通过一对标准 `tool_call` / `tool_call_update`
 通知呈现，附 `_meta.lody.activity`。同一重试过程只有一个工具 ID。原生 `/compact`
 可能在本地确认后才异步执行，适配器继续接收该次手动事件，不阻塞下一轮。
@@ -173,8 +178,8 @@ ACP prompt，并吸收后续顶层真实 root `agent_end.yielded: true` 的最�
 终态，优先级为 `error > aborted > completed`：error 拒绝，真实 aborted 在无 error
 时返回 `cancelled`，后续 completed 不洗掉已知错误／中止。交付仍等待真实 settlement、
 通知排空与适用的原 abort ACK；非 yielded 重试错误、child 包装或独立任务失败不参与。
-这一路径目前有 synthetic 回归证据，不代表真实 OMP 后续 yield 已实跑，也不解决
-idle Stop 无 aborted、R2 来源或完整后台任务合同。
+后续错误优先级有合成回归证据。父会话已 yield 时执行 Stop，原生未报告 aborted
+即可能仍以 `end_turn` 结算。此时后台任务保持独立。
 
 Closing the ACP connection sends SIGTERM to the OMP process group on POSIX, or
 ends OMP stdin on Windows. After a one-second grace period the adapter
