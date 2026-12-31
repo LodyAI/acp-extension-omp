@@ -1,6 +1,6 @@
 import { basename } from "node:path";
 import { appendFile, link, mkdir, readFile, realpath, symlink, truncate } from "node:fs/promises";
-import { isLodySubagentEvent, type LodySubagentEvent } from "acp-extension-core";
+import { isLodySubagentEvent, type LodySessionMeta, type LodySubagentEvent } from "acp-extension-core";
 import type { OmpHost } from "../src/connection.js";
 import type { DialogHost } from "../src/dialogs.js";
 import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
@@ -723,6 +723,176 @@ describe("OMP RPC connection", () => {
         await expect(read(path)).rejects.toThrow(mode === "invalidated" ? "identity" : "history is unavailable");
         expect(p.updates).toEqual([]);
       });
+    });
+  });
+
+  describe("Core background tasks", () => {
+    const start = (toolCallId = "call", toolName = "bash") => ({
+      type: "tool_execution_start", toolName, toolCallId, args: { command: "private arguments" },
+    });
+    function frame(kind: "end" | "update", state: string, block?: string | string[], jobId = "private-job",
+      toolCallId = "call", toolName = "bash") {
+      return { type: "tool_execution_" + kind, toolCallId, toolName,
+        [kind === "end" ? "result" : "partialResult"]: {
+          details: { async: { type: toolName, jobId, state }, trace: "private trace" },
+          ...(block === undefined ? {} : { content: [
+            ...[block].flat().map((text) => ({ type: "text", text })),
+            { type: "thinking", thinking: "private thought" },
+          ] }),
+        },
+      };
+    }
+    const detached = frame("end", "running", ["Background bash", "ready"]);
+    const done = frame("update", "completed", "done");
+    const task = (update: acp.SessionNotification["update"]) =>
+      (update._meta?.lody as LodySessionMeta | undefined)?.task;
+    const tasks = (p: Peer) => p.updates.map(({ update }) => task(update)).filter((value) => !!value);
+
+    async function setup() {
+      const p = peer();
+      peers.push(p);
+      const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+      const turn = (frames: Record<string, unknown>[]) => {
+        p.setPrompt((command) => {
+          p.reply(command);
+          p.emitBatch([...frames, { type: "prompt_result", id: command.id, status: "completed", sessionSettled: true }]);
+        });
+        return p.connection.prompt({ sessionId: p.state.sessionFile, prompt: [{ type: "text", text: "fixture" }] });
+      };
+      return { p, sessionId, turn };
+    }
+
+    it("replaces public snapshots, preserves explicit empty output, and never reopens a finished job", async () => {
+      const { p, sessionId, turn } = await setup();
+      const progress = frame("update", "running", ["line 1", "line 2"]);
+      await turn([start(), detached, progress, progress, frame("update", "running"), frame("update", "running", ""),
+        frame("update", "running", "final"), frame("update", "completed"), done, detached, progress]);
+      const rows = tasks(p);
+      const { taskId, startedAtEpochSeconds } = rows[0];
+      expect(taskId).toBeTruthy();
+      expect(rows.map((row) => [row.status, row.summary])).toEqual([
+        ["in_progress", "Background bash\nready"], ["in_progress", "line 1\nline 2"], ["in_progress", ""],
+        ["in_progress", "final"], ["completed", "final"],
+      ]);
+      expect(rows.at(-1)?.endedAtEpochSeconds).toBeGreaterThanOrEqual(startedAtEpochSeconds!);
+      for (const [i, item] of p.updates.entries()) {
+        expect(item).toMatchObject({ sessionId, update: {
+          sessionUpdate: i ? "tool_call_update" : "tool_call", toolCallId: taskId, status: rows[i].status,
+          _meta: { lody: { task: { version: 1, kind: "background", actor: "bash", taskId, startedAtEpochSeconds } } },
+        } });
+      }
+      expect(JSON.stringify(p.updates)).not.toContain("private");
+    });
+
+    it.each(["completed", "cancelled", "failed"])("preserves a %s update racing a delayed detached result", async (status) => {
+      const { p, turn } = await setup();
+      const success = status === "completed";
+      await turn([start(), frame("update", status, success ? "done" : "private exception"), detached, done]);
+      expect(tasks(p)).toMatchObject([
+        { status: "in_progress" },
+        { status: success ? "completed" : "failed", summary: success ? "done" : "Background bash\nready",
+          ...(success ? {} : { error: status === "cancelled" ? "Cancelled" : "Background task failed" }) },
+      ]);
+      expect(JSON.stringify(p.updates)).not.toContain("private");
+    });
+
+    it.each([
+      [detached], [start(), frame("update", "running"), done], [start(), done, frame("end", "completed")],
+      [start(), { ...detached, isError: true }], [start(), frame("end", "running", "", " ")],
+      [start(), { ...detached, toolName: "eval" }], [start(), { ...detached, result: { details: {
+        async: { state: "running", jobId: "job", type: "eval" } } } }],
+      [start("call", "task"), frame("end", "running", "", "id", "call", "task")],
+      [start("call", "monitor"), frame("end", "running", "", "id", "call", "monitor")],
+      [{ ...start(), parentToolCallId: "child" }, detached], [start(), { ...detached, subagentId: "child" }],
+      [{ type: "subagent_event", payload: { event: start() } }, detached],
+      [{ ...start(), sessionId: "other" }, detached], [start(), { ...detached, sessionFile: "other" }],
+      [start(), start(), detached],
+    ].map((frames) => ({ frames })))("ignores foreground, child and unowned reports %#", async ({ frames }) => {
+      const { p, turn } = await setup();
+      await turn(frames);
+      expect(p.updates).toEqual([]);
+    });
+
+    it.each(["bash", "eval"])("keeps a proven live job after a repeated call starts %s", async (name) => {
+      const { p, turn } = await setup();
+      await turn([start(), detached, start("call", name), frame("end", "running", "wrong", "other", "call", name),
+        frame("update", "completed", "wrong", "other", "call", name), done]);
+      expect(tasks(p)).toMatchObject([{ status: "in_progress" }, { status: "completed", summary: "done" }]);
+      expect(tasks(p)[0].taskId).toBe(tasks(p)[1].taskId);
+    });
+
+    it("matches early progress by job and preserves the last public output on failure", async () => {
+      const { p, turn } = await setup();
+      await turn([start(), frame("update", "completed", "private foreign", "other"),
+        frame("update", "running", "latest"), frame("update", "running"),
+        frame("update", "failed", "private exception"), done, detached]);
+      expect(tasks(p)).toMatchObject([{ status: "in_progress" }, {
+        status: "failed", summary: "latest", error: "Background task failed",
+      }]);
+      expect(JSON.stringify(p.updates)).not.toContain("private");
+    });
+
+    it("keeps simultaneous bash and eval jobs apart, including when updates arrive in the next turn", async () => {
+      const { p, turn } = await setup();
+      await turn([start(), detached, start("cell", "eval"), frame("end", "running", "cell", "b", "cell", "eval"),
+        start("alias"), frame("end", "running", "wrong", "private-job", "alias")]);
+      expect(tasks(p).map((value) => value.status)).toEqual(["in_progress", "in_progress"]);
+      await turn([{ ...done, sessionId: "other" }, { ...done, parentToolCallId: "child" },
+        frame("update", "completed", "wrong", "b"), frame("update", "completed", "wrong", "b", "cell", "bash"),
+        frame("update", "completed", "cell done", "b", "cell", "eval"), done]);
+      const rows = tasks(p);
+      expect(rows[0].taskId).not.toBe(rows[1].taskId);
+      expect(rows.slice(2)).toMatchObject([
+        { taskId: rows[1].taskId, actor: "eval", status: "completed", summary: "cell done" },
+        { taskId: rows[0].taskId, actor: "bash", status: "completed", summary: "done" },
+      ]);
+    });
+
+    it("does not carry candidates, jobs or reused calls over a new activation of the same file", async () => {
+      const { p, turn } = await setup();
+      await turn([start(), detached, start("partial")]);
+      await turn([frame("end", "running", "", "other", "partial")]);
+      await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+      await turn([done, start(), detached, done, start("new"), frame("end", "running", "new", "private-job", "new")]);
+      expect(tasks(p)).toMatchObject([{ status: "in_progress" }, { status: "in_progress", summary: "new" }]);
+      expect(tasks(p)[0].taskId).not.toBe(tasks(p)[1].taskId);
+    });
+
+    it("waits for a late job terminal after parent abort and settlement, without inventing cancellation", async () => {
+      const { p, sessionId } = await setup();
+      const visible = deferred<void>();
+      const terminal = deferred<void>();
+      p.setUpdate(async (item) => {
+        p.updates.push(item);
+        if (task(item.update)?.status === "completed") terminal.resolve();
+        else visible.resolve();
+      });
+      p.setPrompt((command) => {
+        p.reply(command);
+        p.emitBatch([start(), detached, { type: "prompt_result", id: command.id, status: "completed", sessionSettled: false }]);
+      });
+      p.setAbort((command) => {
+        p.reply(command);
+        p.emitBatch([{ type: "agent_end", yielded: true, messages: [{ role: "assistant", stopReason: "aborted" }] },
+          { type: "session_settled" }]);
+      });
+      const parent = p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "start" }] });
+      await visible.promise;
+      await p.connection.cancel({ sessionId });
+      await expect(parent).resolves.toEqual({ stopReason: "cancelled" });
+      expect(tasks(p)).toMatchObject([{ status: "in_progress" }]);
+      p.emit(done);
+      await terminal.promise;
+      expect(tasks(p)).toMatchObject([{ status: "in_progress" }, { status: "completed", summary: "done" }]);
+    });
+
+    it("closes on a failed task notification before native ACK", async () => {
+      const { p, sessionId } = await setup();
+      p.setUpdate(async () => { throw new Error("private write error"); });
+      p.setPrompt(() => p.emitBatch([start(), detached]));
+      await expect(p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "run" }] })).rejects.toThrow("closed");
+      expect(p.failures).toHaveLength(1);
+      expect(JSON.stringify(p.failures)).not.toContain("private");
     });
   });
 

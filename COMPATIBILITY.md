@@ -24,7 +24,7 @@ Status: repository candidate; no production OMP version is declared supported ye
 ## Runtime and release policy
 
 Version strings record evidence; they do not prove protocol compatibility.
-The candidate advertises Lody usage, compaction, goal, subagent control, negotiated subagent events, read-only history and forkAtTurn, `sessionCapabilities.resume`,
+The candidate advertises Lody usage, compaction, goal, subagent control, negotiated subagent events, background tasks, read-only history and forkAtTurn, `sessionCapabilities.resume`,
 `sessionCapabilities.fork` and `promptCapabilities.image`. It withholds
 `loadSession` because that standard entry point does not replay history; explicit
 contract-runner calls still exercise that implementation path.
@@ -48,6 +48,11 @@ OMP 19.9.0、19.9.1 上的分叉有连接限制。持有源文件的连接可以
 Windows 不提供该文件路径。只接受当前 profile 和项目下、标准命名的单链接 v3 文件。
 上限为 32 MiB、十万条记录。遇到未完整落盘、读取中变动、目录别名或分支损坏时拒绝。
 热连接依赖空闲状态、精确原生 ID 和完整 `get_entries`，受原生 RPC 帧大小限制。
+
+后台任务要求根工具开始、返回时的 `details.async` 和可关联的原生进度。首次见到的
+调用 ID 只授予一次归属。重用或冲突时不把输出归给新调用。会话切换和进程退出后
+不恢复任务，不猜测终态。父 Stop 不保证终止命令。旧面板可能折叠含有任务描述的实际输出。
+本次只宣告 Core 后台报告，未验证 Release 1 的桌面任务面板或完整终端体验。
 
 子代理管理依赖原生 ready、订阅、实时名单以及子文件归属。旧运行时不具备这些协议时，
 即使初始化列出了适配器接口，控制请求仍会失败。旧任务面板对同名后续执行的终态合并

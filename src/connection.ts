@@ -13,6 +13,7 @@ import { activeHistory, coldHistory, defaultSessionName, historyUpdates, verifyF
 import type { LodySessionHistoryReadRequest, LodySessionHistoryReadResponse } from "acp-extension-core";
 import { OmpSubagents, SubagentHistory } from "./subagents.js";
 import { OmpDialogs, type DialogHost } from "./dialogs.js";
+import { OmpBackground } from "./background.js";
 import { OmpActivities } from "./activities.js";
 import { OmpRpcTransport, OmpUnsupportedCommand, type OmpStream } from "./rpc-transport.js";
 
@@ -247,6 +248,8 @@ export class OmpRpcConnection {
   private ready = false;
   private subagentSubscription?: boolean;
   private subagents?: OmpSubagents;
+  private background?: OmpBackground;
+  private readonly seenBackgroundCalls = new Set<string>();
   private readonly seenTaskCalls = new Set<string>();
   private readonly seenTurnMessages = new Set<string>();
   private readonly issuedTurns = new Set<string>();
@@ -955,6 +958,8 @@ export class OmpRpcConnection {
     this.sessionGeneration += 1;
     this.usage = new SessionUsageAccumulator();
     this.modelChoices = configuration.modelChoices;
+    this.background = new OmpBackground(this.sessionId, this.seenBackgroundCalls,
+      (notification) => this.enqueueNotification(() => this.host.update(notification)));
     if (this.subagentSubscription) {
       const file = this.sessionId;
       const nativeId = this.nativeSessionId;
@@ -1052,6 +1057,7 @@ export class OmpRpcConnection {
     this.pristine = false;
     this.subagents?.retire();
     this.subagents = undefined;
+    this.background = undefined;
     this.dialogs.close();
     this.clearManualCompaction();
     this.lastGoal = undefined;
@@ -1074,6 +1080,9 @@ export class OmpRpcConnection {
       (typeof frame.sessionId === "string" && !!this.nativeSessionId &&
         frame.sessionId !== this.nativeSessionId && frame.sessionId !== this.sessionId) ||
       (hasOwn(frame, "sessionFile") && frame.sessionFile !== this.sessionId);
+    if (frame.type === "tool_execution_start" && (!this.background || wrongSession ||
+      (hasOwn(frame, "sessionId") && frame.sessionId !== this.nativeSessionId && frame.sessionId !== this.sessionId)) &&
+      typeof frame.toolCallId === "string") this.seenBackgroundCalls.add(frame.toolCallId);
     if (this.host.subagentEvent && (!this.subagents || wrongSession ||
       (hasOwn(frame, "sessionId") && frame.sessionId !== this.nativeSessionId && frame.sessionId !== this.sessionId))) {
       this.childHistory.unowned(frame, this.subagents);
@@ -1089,8 +1098,10 @@ export class OmpRpcConnection {
     }
     if (this.sessionId && (!hasOwn(frame, "sessionId") ||
       frame.sessionId === this.nativeSessionId || frame.sessionId === this.sessionId)) {
-      this.subagents?.observe(frame, !!active && !active.commandFailure && !active.abortState &&
-        active.goal?.phase !== "checking" && active.terminal?.sessionSettled !== true && !active.completion);
+      const allowTool = !!active && !active.commandFailure && !active.abortState &&
+        active.goal?.phase !== "checking" && active.terminal?.sessionSettled !== true && !active.completion;
+      this.background?.observe(frame, allowTool);
+      this.subagents?.observe(frame, allowTool);
       if (active?.goal?.phase !== "checking") this.dialogs.observe(frame);
       if (frame.type === "goal_updated") {
         const goal = readGoal(frame);
@@ -1337,6 +1348,7 @@ export class OmpRpcConnection {
     if (frame.sessionSettled === true) active.terminal = frame;
     if (active.terminal?.sessionSettled !== false) {
       this.subagents?.settle();
+      this.background?.settle();
       this.dialogs.close();
       active.activities.settle(active.outcome === "aborted");
       if (this.manualCompaction?.owner === active.id && (!active.localHandled || active.outcome !== "completed" || active.commandFailure)) {
@@ -1435,6 +1447,7 @@ export class OmpRpcConnection {
     this.failure = safe;
     this.subagents?.retire();
     this.subagents = undefined;
+    this.background = undefined;
     this.dialogs.close();
     this.interruptHistory?.();
     this.modelChangeFailure?.reject(safe);
