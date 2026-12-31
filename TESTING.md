@@ -370,6 +370,14 @@ macOS arm64、Node 24.22.1、Core 0.4.0、隔离 `fixture` profile 和本机模�
 `switch_session` 和 ACP 恢复，均在下一条目标控制前收到第二次请求。阻塞该请求再暂停和清除，
 到控制返回为止没有发出第三次请求，也没有提交备用文本。没有验证生产模型、长时目标或全平台发布矩阵。
 
+### 工具审批开发验证（2026-12-31）
+
+在 #53 的 `95a5466` 上加入工具审批。沿用压缩与重试验证的两份官方二进制和回环环境，
+设置 `tools.approvalMode: always-ask`，仅请求合成的 task。OMP 19.9.0、19.9.1
+均按以下顺序通过。先拒绝一次，未启动子任务。再允许一次，子任务完成且父回合结算。
+第三次取消后收到匹配请求 ID 的 `$/cancel_request`，迟到的批准无效，只有原始模型请求。
+随后新 prompt 成功。未测试真实系统命令、第三方扩展和生产权限策略。
+
 ## Remaining gates
 
 The OMP 18.2.8 baseline real contract passed on macOS arm64 / Node 22.22.3
