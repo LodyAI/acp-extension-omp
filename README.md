@@ -99,7 +99,12 @@ steering 与 interactions 等未实现控制仍不宣告。
 
 当前根回合的 OMP 工具审批会触发标准 ACP `session/request_permission`，只提供允许一次与拒绝一次。
 工具 ID、原生对话框 ID 和当前会话都必须匹配。取消、超时或宿主拒答不会授权。
-不转交记住选择、嵌套调用或计划文件审批。标准表单提问尚未接入。
+不转交记住选择、嵌套调用或计划文件审批。
+
+协商标准 ACP 表单后，普通单选、确认、输入与编辑通过 `elicitation/create` 返回。
+客户端同时声明 `_meta.lody.elicitation.version: 1`，且 OMP 确认 `set_ask_dialog` 后，
+可在一个表单中处理多个问题。自定义答案替换本题选项。秘密输入要求 Core 支持。
+HTML 表单、混合审批和无法完整表达的对话框会取消。此路径不为 RPC 模式安装内置问答工具。
 
 目标状态通过 `session_info_update._meta.lody.goal` 发送，包括现有目标的恢复和清除。
 设置和恢复通过 `session/prompt._meta.lody.goalControl` 进入，使用原生 `goal` RPC。

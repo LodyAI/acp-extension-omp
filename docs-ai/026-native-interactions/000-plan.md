@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| **状态** | 已核对 |
+| **状态** | 已实现 |
 | **锚点日期** | 2026-12-31 |
 | **规格核对** | 2026-12-31，独立 reviewer `omp_review` 两轮核对，允许实现 026 两片。 |
 | **相关** | [协议分层](../022-acp-v2-only/000-plan.md)、[旧候选交互](https://github.com/LodyAI/acp-extension-omp/blob/stack/omp-v2-18-review-links/candidate/v2/src/permissions.ts)、[原生对话框](https://github.com/can1357/oh-my-pi/blob/v19.9.1/packages/coding-agent/src/modes/rpc/wire/frames.ts#L168-L311) |
@@ -67,3 +67,4 @@
 ## 修订记录
 
 - 更新于 2026-12-31：接入根工具的一次性审批和撤回 — 见 [002-tool-approval.md](002-tool-approval.md)
+- 更新于 2026-12-31：接入表单并验证扩展取消 — 见 [003-form-elicitation.md](003-form-elicitation.md)

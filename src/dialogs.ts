@@ -1,11 +1,13 @@
 import type { RequestPermissionRequest, RequestPermissionResponse } from "@agentclientprotocol/sdk";
 import { z } from "zod";
+import { prepareForm, type FormHost, type FormReply } from "./elicitation.js";
 
 type Frame = Record<string, unknown>;
-type Reply = { value: string } | { cancelled: true };
-type Pending = { toolCallId: string; controller: AbortController; timer?: NodeJS.Timeout };
+type Reply = FormReply;
+type Pending = { toolCallId: string | undefined; controller: AbortController; timer?: NodeJS.Timeout };
 
 export type DialogHost = {
+  forms?: FormHost;
   permission?(request: RequestPermissionRequest, signal: AbortSignal): Promise<RequestPermissionResponse>;
 };
 
@@ -22,6 +24,7 @@ const blocking = new Set(["select", "confirm", "input", "editor", "form", "ask"]
 /** One connection. A UI id cannot authorize two requests, even across prompts. */
 export class OmpDialogs {
   private sessionId?: string;
+  askEnabled = false;
   private readonly tools = new Set<string>();
   private readonly usedTools = new Set<string>();
   private readonly reserved = new Set<string>();
@@ -34,11 +37,15 @@ export class OmpDialogs {
     this.sessionId = sessionId;
   }
 
-  close(): void {
+  close(options?: { dismissForms: boolean }): void {
     this.sessionId = undefined;
     this.tools.clear();
     this.usedTools.clear();
-    for (const key of this.pending.keys()) this.revoke(key);
+    for (const [key, task] of this.pending) {
+      this.revoke(key);
+      // OMP abort does not dismiss extension dialogs that lack a native cancellation signal.
+      if (options?.dismissForms && task.toolCallId === undefined) this.reply(key, { cancelled: true });
+    }
   }
 
   observe(frame: Frame): void {
@@ -74,6 +81,10 @@ export class OmpDialogs {
     }
     this.reserved.add(requestId);
     const sessionId = this.sessionId;
+    if (sessionId && this.host.forms && frame.approval !== true) {
+      const form = prepareForm(frame, sessionId, this.host.forms, this.askEnabled);
+      if (form) return this.wait(requestId, undefined, form.timeout, form.ask);
+    }
     const parsed = approval.safeParse(frame);
     const ask = this.host.permission;
     if (!sessionId || !ask || !parsed.success || !this.tools.has(parsed.data.toolCallId)) {
@@ -102,7 +113,7 @@ export class OmpDialogs {
     });
   }
 
-  private wait(id: string, toolCallId: string, timeout: number | undefined, ask: (signal: AbortSignal) => Promise<Reply>): void {
+  private wait(id: string, toolCallId: string | undefined, timeout: number | undefined, ask: (signal: AbortSignal) => Promise<Reply>): void {
     const task: Pending = { toolCallId, controller: new AbortController() };
     this.pending.set(id, task);
     const deliver = (reply: Reply) => {

@@ -236,6 +236,7 @@ function promptContent(blocks: acp.ContentBlock[]) {
 export class OmpRpcConnection {
   private readonly rpc: OmpRpcTransport;
   private readonly dialogs: OmpDialogs;
+  private askNegotiated = false;
   private sessionId = "";
   private nativeSessionId = "";
   private sessionGeneration = 0;
@@ -647,8 +648,9 @@ export class OmpRpcConnection {
         return;
       }
       active.abortState = "requested";
-      this.dialogs.close();
-      await this.rpc.request("abort");
+      const abort = this.rpc.request("abort");
+      this.dialogs.close({ dismissForms: true });
+      await abort;
       active.abortState = "acknowledged";
       if (active.terminal && active.terminal.sessionSettled !== false) void this.finishPrompt(active, active.terminal);
       else if (active.pendingLegacyCancel) void this.finishPrompt(active, { status: "aborted" });
@@ -826,6 +828,16 @@ export class OmpRpcConnection {
 
   private async prepareSession(state: OmpState, startupModel?: string): Promise<acp.NewSessionResponse> {
     if (!state.sessionFile) throw new Error("OMP did not provide a persistent native session");
+    // Native ask always offers a free-text alternative, which needs Core's customAnswerFor.
+    if (this.host.forms?.core && !this.askNegotiated) {
+      try {
+        const result = await this.rpc.request("set_ask_dialog", { enabled: true });
+        this.dialogs.askEnabled = z.object({ enabled: z.literal(true) }).safeParse(result).success;
+      } catch (error) {
+        if (!(error instanceof OmpUnsupportedCommand)) throw error;
+      }
+      this.askNegotiated = true;
+    }
     const models = await this.readModels();
     let current = await this.readState();
     if (current.sessionFile !== state.sessionFile) throw new Error("OMP selected a different session");
