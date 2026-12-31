@@ -36,6 +36,7 @@ type Peer = {
   setState(handler: (command: Record<string, unknown>) => void): void;
   setModels(handler: (command: Record<string, unknown>) => void): void;
   setModel(handler: (command: Record<string, unknown>) => void): void;
+  onCommand(type: string, handler: (command: Record<string, unknown>) => void): void;
   setFork(handler: (command: Record<string, unknown>) => void): void;
   setName(handler: (command: Record<string, unknown>) => void): void;
   setPrompt(handler: (command: Record<string, unknown>) => void): void;
@@ -108,6 +109,7 @@ function peer(): Peer {
     state.model = selected;
     reply(command, selected);
   };
+  const handlers = new Map<string, (command: Record<string, unknown>) => void>();
   let onFork = (command: Record<string, unknown>) => { reply(command, { cancelled: false }); };
   let onName = (command: Record<string, unknown>) => {
     const name = String(command.name).replace(/\p{Cc}/gu, " ").replace(/ +/g, " ").trim();
@@ -122,6 +124,8 @@ function peer(): Peer {
     write(bytes) {
       const command = JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>;
       received.push(command);
+      const custom = handlers.get(String(command.type));
+      if (custom) return custom(command);
       switch (command.type) {
         case "get_state":
           onState(command);
@@ -176,6 +180,7 @@ function peer(): Peer {
     setState(handler: (command: Record<string, unknown>) => void) { onState = handler; },
     setModels(handler: (command: Record<string, unknown>) => void) { onModels = handler; },
     setModel(handler: (command: Record<string, unknown>) => void) { onModel = handler; },
+    onCommand(type, handler) { handlers.set(type, handler); },
     setFork(handler: (command: Record<string, unknown>) => void) { onFork = handler; },
     setName(handler: (command: Record<string, unknown>) => void) { onName = handler; },
     received,
@@ -1110,6 +1115,78 @@ describe("OMP RPC connection", () => {
         ]);
       });
       await expect(p.connection.prompt(request)).resolves.toEqual({ stopReason: "end_turn" });
+    });
+  });
+
+  describe("native fork ownership", () => {
+    const id = "01a99db9-79b8-71f9-8458-9ec11f6d6ecf";
+    async function fixture() {
+      const p = peer();
+      peers.push(p);
+      const cwd = await mkdtemp(join(tmpdir(), "omp-owner-"));
+      directories.push(cwd);
+      const source = join(cwd, `2026-12-31T09-01-03-000Z_${id}.jsonl`);
+      const fork = join(cwd, "native-fork.jsonl");
+      await writeFile(source, "source\n");
+      p.state.sessionFile = source;
+      p.state.sessionId = id;
+      p.setFork((command) => {
+        p.state.sessionFile = fork;
+        p.state.sessionId = "fork";
+        p.reply(command, { cancelled: false });
+      });
+      await writeFile(fork, "fork\n");
+      return { p, source, fork, request: { sessionId: source, cwd, mcpServers: [] } };
+    }
+
+    it("snapshots the exact idle owner without reopening the source and retires the old identity", async () => {
+      const { p, source, fork, request } = await fixture();
+      await p.connection.newSession(request);
+      p.setSessionChange(() => { throw new Error("unexpected activation"); });
+      expect((await p.connection.forkSession(request)).sessionId).toBe(fork);
+      const prompt = [{ type: "text" as const, text: "continue" }];
+      await expect(p.connection.prompt({ sessionId: source, prompt })).rejects.toThrow("identity");
+      await expect(p.connection.prompt({ sessionId: fork, prompt })).resolves.toEqual({ stopReason: "end_turn" });
+    });
+
+    it("rejects native identity drift before a same-path fork", async () => {
+      const { p, request } = await fixture();
+      await p.connection.newSession(request);
+      p.state.sessionId = "different";
+      await expect(p.connection.forkSession(request)).rejects.toThrow("different session");
+      expect(p.received.some((frame) => frame.type === "fork")).toBe(false);
+    });
+
+    it.each(["held", "unknown", "invalid", "refused", "wrong command", "wrong success", "missing command"])("does not activate a source with a %s lease response", async (mode) => {
+      const { p, request, source } = await fixture();
+      p.onCommand("get_session_lease", (command) => {
+        if (mode === "wrong success" || mode === "missing command") {
+          p.emit({ type: "response", id: command.id, success: true,
+            command: mode === "wrong success" ? "other" : undefined, data: { held: [], unknown: [] } });
+        } else if (mode === "refused" || mode === "wrong command") {
+          p.emit({ type: "response", id: command.id, success: false,
+            command: mode === "refused" ? command.type : "other",
+            error: mode === "refused" ? "private" : "Unknown command: get_session_lease" });
+        } else p.reply(command, mode === "invalid" ? {} : { held: [], unknown: [], [mode]: [id] });
+      });
+      await expect(p.connection.forkSession(request)).rejects.toThrow(/ownership|command failed/);
+      expect(p.received).toEqual([{ id: expect.any(String), type: "get_session_lease", sessionIds: [id] }]);
+      expect(p.state.sessionFile).toBe(source);
+    });
+
+    it.each(["free", "unsupported", "raced"])("still requires an exact switch after a %s probe", async (mode) => {
+      const { p, request, fork } = await fixture();
+      p.onCommand("get_session_lease", (command) => {
+        if (mode === "unsupported") p.emit({ type: "response", id: command.id, command: command.type,
+          success: false, error: "Unknown command: get_session_lease" });
+        else p.reply(command, { held: [], unknown: [] });
+      });
+      p.setSessionChange((command) => {
+        if (mode === "raced") p.state.sessionFile = "/different";
+        p.reply(command, { cancelled: false });
+      });
+      if (mode === "raced") await expect(p.connection.forkSession(request)).rejects.toThrow("different session");
+      else expect((await p.connection.forkSession(request)).sessionId).toBe(fork);
     });
   });
 
