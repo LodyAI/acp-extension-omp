@@ -294,7 +294,7 @@ export function serve(stream: Stream, options: ServeOptions) {
             _meta: { lody: {
               usage: { version: 1 }, compaction: { version: 1 }, goal: goalCapability,
               subagents: { version: 1, lifecycle: true, list: true, cancel: true, output: true },
-              subagentEvents: { version: 1 }, sessionHistory: { version: 1 },
+              subagentEvents: { version: 1 }, sessionHistory: { version: 1 }, forkAtTurn: { version: 1 },
             } satisfies LodyExtensionCapabilities },
           },
           authMethods: [],

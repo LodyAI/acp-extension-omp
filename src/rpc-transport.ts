@@ -38,6 +38,20 @@ export class OmpRpcTransport {
     return this.requestWithId(id, type, fields);
   }
 
+  // Optional turn correlation must not hold an already settled prompt on an older runtime.
+  async optionalSnapshot(command: "get_entries" | "get_state"): Promise<unknown> {
+    const id = `omp-${++this.sequence}`;
+    const pending = this.requestWithId(id, command);
+    const timer = setTimeout(() => {
+      const record = this.pending.get(id);
+      if (!record) return;
+      this.pending.delete(id);
+      record.reject(new Error("OMP optional snapshot timed out"));
+    }, 2_000);
+    try { return await pending; }
+    finally { clearTimeout(timer); }
+  }
+
   requestWithId(
     id: string,
     type: string,

@@ -3,6 +3,8 @@ import { lstat, open, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, resolve } from "node:path";
 import type { SessionNotification } from "@agentclientprotocol/sdk";
 import { z } from "zod";
+import { turns, verifyCut } from "./cuts.js";
+import { isDeepStrictEqual } from "node:util";
 
 // A conventional name is necessary for discovery. It never establishes ownership by itself.
 export const defaultSessionName = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})\.jsonl$/u;
@@ -13,7 +15,7 @@ const snapshot = z.object({ entries: z.array(entry).max(100_000), leafId: id.nul
 const header = z.object({ type: z.literal("session"), id, cwd: id, version: z.literal(3) });
 const title = z.object({ type: z.literal("title"), v: z.literal(1), title: z.string() });
 const fileLimit = 32 * 1024 * 1024;
-type Entry = z.infer<typeof entry>;
+export type Entry = z.infer<typeof entry>;
 type Update = SessionNotification["update"];
 
 function invalid(): never {
@@ -137,7 +139,18 @@ const image = z
     }
   });
 
-export function historyUpdates(entries: Entry[]): Update[] {
+export function verifyForkHistory(file: string, source: Entry[], selected: Entry[]): void {
+  verifyCut(source, selected);
+  // Compare the projected transcript as well as the entry chain, including intermediate tool results.
+  // verifyCut has already compared image identities, including externalized representations.
+  const publicTranscript = (rows: Entry[]) => historyUpdates(file, rows).filter(
+    (update) => update.sessionUpdate !== "user_message_chunk" || update.content.type !== "image",
+  );
+  if (!isDeepStrictEqual(publicTranscript(source), publicTranscript(selected))) invalid();
+}
+
+export function historyUpdates(file: string, entries: Entry[]): Update[] {
+  const cuts = new Map(turns(file, entries).map((turn) => [entries[turn.index].id, turn.turnId]));
   const updates: Update[] = [];
   const tools = new Map<string, string>();
   const seen = new Set<string>();
@@ -184,6 +197,8 @@ export function historyUpdates(entries: Entry[]): Update[] {
       }
       if (updates.length > 100_000) invalid();
     }
+    const turnId = cuts.get(row.id);
+    if (turnId) updates.push({ sessionUpdate: "session_info_update", _meta: { lody: { turnId } } });
   }
   return updates;
 }

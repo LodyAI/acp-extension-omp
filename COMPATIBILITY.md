@@ -24,7 +24,7 @@ Status: repository candidate; no production OMP version is declared supported ye
 ## Runtime and release policy
 
 Version strings record evidence; they do not prove protocol compatibility.
-The candidate advertises Lody usage, compaction, goal, subagent control, negotiated subagent events and read-only history, `sessionCapabilities.resume`,
+The candidate advertises Lody usage, compaction, goal, subagent control, negotiated subagent events, read-only history and forkAtTurn, `sessionCapabilities.resume`,
 `sessionCapabilities.fork` and `promptCapabilities.image`. It withholds
 `loadSession` because that standard entry point does not replay history; explicit
 contract-runner calls still exercise that implementation path.
@@ -39,6 +39,10 @@ is a maintainer decision at the release gate.
 OMP 19.9.0、19.9.1 上的分叉有连接限制。持有源文件的连接可以直接分叉，其他连接须等源文件释放。
 原能力探针要求从另一连接对仍占用的源文件分叉，继续判为失败。当前上游 `switch_session`
 在激活时会写入记录，不能用它对正在使用的文件做只读快照。
+
+按轮分叉还要求持久条目和活动分支可完整读回。实时关联限于 ready 后可核实的原生
+用户及助手消息。不提供足够证据、记录过大、超时或存在歧义时，普通对话可以完成，
+该轮不附切点。启动前的旧会话历史可在只读导入时单独取得可核实的切点。
 
 独立历史读取要求进程可核对文件所有者，并支持拒绝跟随符号链接。当前只验证 macOS arm64，
 Windows 不提供该文件路径。只接受当前 profile 和项目下、标准命名的单链接 v3 文件。

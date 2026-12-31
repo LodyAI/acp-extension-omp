@@ -8,7 +8,8 @@ import {
   goalAction, goalSnapshot, readGoal, verifyGoal,
   type GoalAction, type GoalRequest, type NativeGoal,
 } from "./goals.js";
-import { activeHistory, coldHistory, defaultSessionName, historyUpdates } from "./history.js";
+import { completedTurn, messageEvidence, requestedCut, throughTurn } from "./cuts.js";
+import { activeHistory, coldHistory, defaultSessionName, historyUpdates, verifyForkHistory, type Entry } from "./history.js";
 import type { LodySessionHistoryReadRequest, LodySessionHistoryReadResponse } from "acp-extension-core";
 import { OmpSubagents, SubagentHistory } from "./subagents.js";
 import { OmpDialogs, type DialogHost } from "./dialogs.js";
@@ -87,6 +88,10 @@ type ActivePrompt = {
   commandFailure?: Error;
   outcome?: "completed" | "aborted" | "error";
   textMessageKey?: string;
+  submittedText?: string;
+  userEvidence?: string;
+  assistantEvidence?: string;
+  cutChecked?: boolean;
 };
 
 type TitleControl = {
@@ -243,6 +248,8 @@ export class OmpRpcConnection {
   private subagentSubscription?: boolean;
   private subagents?: OmpSubagents;
   private readonly seenTaskCalls = new Set<string>();
+  private readonly seenTurnMessages = new Set<string>();
+  private readonly issuedTurns = new Set<string>();
   private readonly childHistory = new SubagentHistory();
   private sessionId = "";
   private nativeSessionId = "";
@@ -298,8 +305,8 @@ export class OmpRpcConnection {
     return { configOptions: result.configOptions };
   }
 
-  private async historyState(file?: string, nativeId?: string): Promise<OmpState> {
-    const state = await this.readState();
+  private async historyState(file?: string, nativeId?: string, optional = false): Promise<OmpState> {
+    const state = optional ? asState(await this.rpc.optionalSnapshot("get_state")) : await this.readState();
     if (file && (state.sessionFile !== file || (nativeId && state.sessionId !== nativeId))) {
       this.invalidateSession();
       throw new Error("OMP selected a different session");
@@ -310,19 +317,23 @@ export class OmpRpcConnection {
     return state;
   }
 
+  private async snapshotHistory(file: string, cwd: string): Promise<Entry[]> {
+    if (!this.pristine) this.assertSession(file);
+    const before = await this.historyState(this.sessionId, this.nativeSessionId);
+    const entries = this.pristine
+      ? await coldHistory(file, cwd, before.sessionFile, before.sessionId)
+      : activeHistory(await this.rpc.request("get_entries"));
+    await this.historyState(before.sessionFile, before.sessionId);
+    return entries;
+  }
+
   async readHistory({ sessionId }: LodySessionHistoryReadRequest, cwd: string): Promise<LodySessionHistoryReadResponse> {
     if (this.active || this.sessionChanging || this.goalChanging || this.cancellationInFlight || this.manualCompaction?.activity.manualRunning) {
       throw new Error("OMP work is still active");
     }
-    if (!this.pristine) this.assertSession(sessionId);
     this.sessionChanging = true;
     try {
-      const before = await this.historyState(this.sessionId, this.nativeSessionId);
-      const entries = this.pristine
-        ? await coldHistory(sessionId, cwd, before.sessionFile, before.sessionId)
-        : activeHistory(await this.rpc.request("get_entries"));
-      await this.historyState(before.sessionFile, before.sessionId);
-      const updates = historyUpdates(entries);
+      const updates = historyUpdates(sessionId, await this.snapshotHistory(sessionId, cwd));
       if (this.failure) throw this.failure;
       const failed = deferred<void>();
       this.interruptHistory = () => failed.resolve();
@@ -343,13 +354,7 @@ export class OmpRpcConnection {
 
   async forkSession(request: acp.ForkSessionRequest): Promise<acp.ForkSessionResponse> {
     if (request.additionalDirectories?.length) throw new Error("OMP additional workspace roots are not supported");
-    const lody = request._meta?.lody;
-    if (lody && typeof lody === "object" && "forkAtTurn" in lody) {
-      const cut = lody.forkAtTurn;
-      if (cut && typeof cut === "object" && "turnId" in cut && cut.turnId != null && cut.turnId !== "") {
-        throw new Error("OMP historical forkAtTurn is not supported");
-      }
-    }
+    const turnId = requestedCut(request._meta?.lody);
     if (!request.sessionId) throw new Error("OMP native session id is required");
     if (this.active || this.sessionChanging || this.goalChanging || this.cancellationInFlight) throw new Error("OMP work is still active");
     const startupModel = this.startupModel(request._meta);
@@ -357,20 +362,38 @@ export class OmpRpcConnection {
     try {
       const owned = request.sessionId === this.sessionId;
       const nativeId = this.nativeSessionId;
+      // A cold switch can write to the source. Verify the durable cut before changing any binding.
+      const expected = turnId ? throughTurn(request.sessionId, await this.snapshotHistory(request.sessionId, request.cwd), turnId) : undefined;
       this.invalidateSession();
-      const source = await this.forkSource(request.sessionId, owned, nativeId);
+      const source = await this.forkSource(request.sessionId, owned, nativeId, !!turnId);
       if (
         source.isStreaming || source.isCompacting || source.hasPendingAsyncWork ||
         (source.queuedMessageCount ?? 0) > 0 || source.isSettled === false
       ) throw new Error("OMP work is still active");
-      const result = z.object({ cancelled: z.boolean() }).safeParse(await this.rpc.request("fork"));
+      if (expected && turnId) {
+        const fileId = defaultSessionName.exec(basename(request.sessionId))?.[1];
+        if (source.isSettled !== true || !source.sessionId || (fileId && fileId !== source.sessionId)) {
+          throw new Error("OMP fork source is unverified");
+        }
+        const selected = activeHistory(await this.rpc.request("get_entries"));
+        verifyForkHistory(request.sessionId, expected, throughTurn(request.sessionId, selected, turnId));
+        await this.historyState(request.sessionId, source.sessionId);
+      }
+      const result = z.object({ cancelled: z.boolean() }).safeParse(
+        await this.rpc.request("fork", expected ? { entryId: expected.at(-1)!.id } : {}),
+      );
       if (!result.success) throw new Error("OMP returned an invalid fork response");
       if (result.data.cancelled) throw new Error("OMP cancelled session fork");
       const state = await this.readState();
       if (!state.sessionFile) throw new Error("OMP did not provide a persistent native session");
       if (state.sessionFile === request.sessionId) throw new Error("OMP fork did not select a different session");
       await this.requireSessionFile(state.sessionFile);
-      return await this.prepareSession(state, startupModel);
+      if (expected) {
+        if (!state.sessionId || state.sessionId === source.sessionId) throw new Error("OMP did not provide a new fork identity");
+        verifyForkHistory(request.sessionId, expected, activeHistory(await this.rpc.request("get_entries")));
+        await this.historyState(state.sessionFile, state.sessionId);
+      }
+      return await this.prepareSession(state, startupModel, expected ? state.sessionId : undefined);
     } finally {
       this.sessionChanging = false;
     }
@@ -604,6 +627,7 @@ export class OmpRpcConnection {
     }
     const active: ActivePrompt = {
       id: requestId,
+      submittedText: content.message,
       activities: new OmpActivities(notify),
       ...pending,
       done: pending.promise,
@@ -832,7 +856,7 @@ export class OmpRpcConnection {
     if (!file.isFile() || file.size === 0) throw new Error("OMP native session file is invalid");
   }
 
-  private async forkSource(sessionFile: string, owned: boolean, nativeId: string): Promise<OmpState> {
+  private async forkSource(sessionFile: string, owned: boolean, nativeId: string, needsLease: boolean): Promise<OmpState> {
     if (owned) {
       // Reopening even our own journal records a new activation. Snapshot it in place.
       await this.requireSessionFile(sessionFile);
@@ -850,7 +874,7 @@ export class OmpRpcConnection {
           throw new Error("OMP fork source is busy or its ownership is unknown");
         }
       } catch (error) {
-        if (!(error instanceof OmpUnsupportedCommand)) throw error;
+        if (needsLease || !(error instanceof OmpUnsupportedCommand)) throw error;
       }
     }
     // The lease can change after the query. Always verify the file OMP actually selected.
@@ -896,7 +920,7 @@ export class OmpRpcConnection {
     }
   }
 
-  private async prepareSession(state: OmpState, startupModel?: string): Promise<acp.NewSessionResponse> {
+  private async prepareSession(state: OmpState, startupModel?: string, requiredNativeId?: string): Promise<acp.NewSessionResponse> {
     if (!state.sessionFile) throw new Error("OMP did not provide a persistent native session");
     await this.subscribeSubagents();
     // Native ask always offers a free-text alternative, which needs Core's customAnswerFor.
@@ -911,7 +935,9 @@ export class OmpRpcConnection {
     }
     const models = await this.readModels();
     let current = await this.readState();
-    if (current.sessionFile !== state.sessionFile) throw new Error("OMP selected a different session");
+    if (current.sessionFile !== state.sessionFile || (requiredNativeId && current.sessionId !== requiredNativeId)) {
+      throw new Error("OMP selected a different session");
+    }
     let configuration;
     if (startupModel !== undefined) {
       const selected = this.modelCatalog(models).get(startupModel);
@@ -921,6 +947,7 @@ export class OmpRpcConnection {
         (current.queuedMessageCount ?? 0) > 0 || current.isSettled === false
       ) throw new Error("OMP work is still active");
       ({ state: current, configuration } = await this.applyModel(state.sessionFile, selected));
+      if (requiredNativeId && current.sessionId !== requiredNativeId) throw new Error("OMP selected a different session");
     } else configuration = this.modelConfiguration(current, models);
     if (this.failure) throw this.failure;
     this.sessionId = state.sessionFile;
@@ -1169,7 +1196,21 @@ export class OmpRpcConnection {
       void this.finishPrompt(this.active, { ...this.active.terminal, sessionSettled: true });
       return;
     }
-    if (frame.type === "message_end" && active) this.accountUsage(frame);
+    if (frame.type === "message_end" && active) {
+      this.accountUsage(frame);
+      if (this.ready && !active.completion && active.terminal?.sessionSettled !== true) {
+        const role = z.object({ role: z.string() }).safeParse(frame.message).data?.role;
+        const id = typeof frame.messageId === "string" && frame.messageId ? frame.messageId : undefined;
+        const fresh = id && !this.seenTurnMessages.has(id);
+        if (id) this.seenTurnMessages.add(id);
+        if (role === "user") {
+          active.userEvidence = fresh ? messageEvidence(frame.message, active.submittedText) : undefined;
+          active.assistantEvidence = undefined;
+        } else if (role === "assistant" || role === "toolResult") {
+          active.assistantEvidence = fresh ? messageEvidence(frame.message) : undefined;
+        }
+      }
+    }
     if (frame.type === "message_update") this.forwardMessage(frame);
   }
 
@@ -1333,6 +1374,25 @@ export class OmpRpcConnection {
     return false;
   }
 
+  private async publishCut(active: ActivePrompt, user: string, assistant: string): Promise<void> {
+    try {
+      const file = active.sessionFile;
+      const entries = activeHistory(await this.rpc.optionalSnapshot("get_entries"));
+      const turnId = completedTurn(file, entries, user, assistant);
+      if (!turnId || this.issuedTurns.has(turnId) || this.active !== active) return;
+      await this.historyState(file, this.nativeSessionId, true);
+      if (this.active !== active || active.abortState || active.commandFailure || active.outcome !== "completed" ||
+        active.localHandled || this.sessionId !== file) return;
+      this.issuedTurns.add(turnId);
+      this.enqueueNotification(() => this.host.update({
+        sessionId: file, update: { sessionUpdate: "session_info_update", _meta: { lody: { turnId } } },
+      }));
+    } catch {
+      // Unsupported/oversized optional history cannot change the result of an already settled prompt.
+      if (this.sessionId !== active.sessionFile) absorbPromptOutcome(active, "error");
+    }
+  }
+
   private async completePrompt(active: ActivePrompt, frame: Record<string, unknown>): Promise<void> {
     let identityVerified = true;
     for (;;) {
@@ -1347,6 +1407,13 @@ export class OmpRpcConnection {
       if (this.notificationTail !== observed) continue;
       // A local ACK or rejection may have arrived during notification drain.
       if ((active.localHandled || active.commandFailure) && !active.identityProbe) continue;
+      if (!active.cutChecked && !active.abortState && !active.localHandled && !active.commandFailure &&
+        active.outcome === "completed" && active.terminal?.sessionSettled === true && this.nativeSessionId &&
+        active.userEvidence && active.assistantEvidence) {
+        active.cutChecked = true;
+        await this.publishCut(active, active.userEvidence, active.assistantEvidence);
+        continue;
+      }
       break;
     }
     if (active.terminal?.sessionSettled === false) return;

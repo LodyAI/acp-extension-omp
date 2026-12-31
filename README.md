@@ -17,7 +17,7 @@ does not bundle OMP, inspect credentials, or persist user session data.
 发布前，必须通过稳定版本矩阵（Release 1 的平台范围只有 macOS arm64，其他系统未验证、不声称支持）、
 独立维护者审核、可复现的运行时归档、公开校验和回读以及 Lody
 端到端验收。这些门禁记录在 `TESTING.md` 和
-`RELEASE.md` 中；已宣告 Lody usage、compaction、goal、subagents、subagentEvents、sessionHistory、resume、fork 和图片能力，load 能力宣告仍保持禁用。
+`RELEASE.md` 中；已宣告 Lody usage、compaction、goal、subagents、subagentEvents、sessionHistory、forkAtTurn、resume、fork 和图片能力，load 能力宣告仍保持禁用。
 
 改这个仓库的 agent 先读 `AGENTS.md`。能力与发布边界仍以 `README.md`、
 `COMPATIBILITY.md`、`TESTING.md`、`RELEASE.md`、`MIGRATION.md` 为准；
@@ -68,8 +68,13 @@ OMP profile，只读公开的 v3 日志，不切换会话。支持用户文字�
 非当前会话仍要求精确打开。对于标准文件名，先通过 `get_session_lease` 排除占用或所有权未知的源。
 旧版明确不认识该命令时仍逐字核实切换后的文件。不能把 OMP 写入冲突时创建的续接文件当作分叉。
 两条路径都要求不同且非空的新文件。
-不支持历史切点 `forkAtTurn.turnId` 或非空 `additionalDirectories`；
-普通 `_meta.lody.turnId` 不是历史切点。原生准备或变更后失败须重新准备会话。
+仍不支持非空 `additionalDirectories`。原生准备或变更后失败须重新准备会话。
+
+可核实的已完成轮通过 `session_info_update._meta.lody.turnId` 给出不透明标识，
+只读历史也返回同一标识。在 `session/fork` 传 `_meta.lody.forkAtTurn: { version: 1, turnId }`
+可保留到该轮为止的活动分支。指定标识失效时不做全量分叉。普通 `_meta.lody.turnId`
+不选择切点。新连接按轮分叉须先能只读源文件、核对租约并精确激活。原连接持有时仅可
+在原连接空闲后直接分叉。
 
 模型目录与选择走标准 `session/set_config_option`、`category:'model'`。
 new／load／resume／fork 等待真实目录及最终同文件 state 后才交付配置；value 按当次
@@ -140,7 +145,7 @@ HTML 表单、混合审批和无法完整表达的对话框会取消。此路径
 活动或目标通知发送失败会关闭连接。
 
 ACP initialize advertises `_meta.lody.usage: { version: 1 }`, `_meta.lody.compaction: { version: 1 }`, `_meta.lody.goal`,
-`_meta.lody.subagents`, `_meta.lody.subagentEvents`, `_meta.lody.sessionHistory`, `sessionCapabilities.resume`, `sessionCapabilities.fork` and
+`_meta.lody.subagents`, `_meta.lody.subagentEvents`, `_meta.lody.sessionHistory`, `_meta.lody.forkAtTurn`, `sessionCapabilities.resume`, `sessionCapabilities.fork` and
 `promptCapabilities.image: true`. `loadSession` stays unadvertised: the method
 only switches to the exact native session and does not replay history, which
 ACP `session/load` requires. The advertised set has real-OMP evidence only on
