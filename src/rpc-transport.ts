@@ -33,9 +33,9 @@ export class OmpRpcTransport {
     void this.read(stream.readable);
   }
 
-  request(type: string, fields: Record<string, unknown> = {}): Promise<unknown> {
+  request(type: string, fields: Record<string, unknown> = {}, onResponse?: () => void): Promise<unknown> {
     const id = `omp-${++this.sequence}`;
-    return this.requestWithId(id, type, fields);
+    return this.requestWithId(id, type, fields, undefined, onResponse);
   }
 
   // Optional turn correlation must not hold an already settled prompt on an older runtime.
@@ -57,10 +57,15 @@ export class OmpRpcTransport {
     type: string,
     fields: Record<string, unknown> = {},
     onError?: (error: Error) => void,
+    onResponse?: () => void,
   ): Promise<unknown> {
     this.assertOpen();
     return new Promise<unknown>((resolve, reject) => {
-      this.pending.set(id, { command: type, resolve, reject, onError });
+      // Capture the exact wire position before the next event in this JSONL batch.
+      this.pending.set(id, { command: type, reject, onError, resolve: (data) => {
+        try { onResponse?.(); resolve(data); }
+        catch (error) { reject(error); }
+      } });
       void this.send({ id, type, ...fields }).catch((error: unknown) => this.fail(error));
     });
   }

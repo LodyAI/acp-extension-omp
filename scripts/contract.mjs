@@ -457,6 +457,12 @@ try {
   assert.equal((await first.request("session/prompt", promptParams(session.sessionId))).stopReason, "end_turn");
   assert.ok(requestCount > 0, "Actual OMP must call the loopback model");
   const initialPrompt = first.prompts.at(-1);
+  const activity = first.events.filter((event) => event.method === "_lody/session/activity_update");
+  assert.deepEqual(activity.map((event) => event.params), ["running", "idle"].map((state) => ({
+    version: 1, sessionId: session.sessionId, state, backgroundTaskCount: 0,
+  })), "A plain real prompt runs and returns to idle without background work");
+  assert.ok(first.events.indexOf(activity.at(-1)) < first.events.indexOf(initialPrompt.response),
+    "The final activity level precedes the response");
   const text = initialPrompt.notifications.filter((event) => event.method === "session/update").map((event) => event.params.update.content?.text ?? "").join("");
   assert.equal(text, "contract answer");
   const initialUsage = usageFrames(first).at(-1)?.params;

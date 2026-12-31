@@ -24,7 +24,7 @@ Status: repository candidate; no production OMP version is declared supported ye
 ## Runtime and release policy
 
 Version strings record evidence; they do not prove protocol compatibility.
-The candidate advertises Lody usage, compaction, goal, subagent control, negotiated subagent events, background tasks, read-only history and forkAtTurn, `sessionCapabilities.resume`,
+The candidate advertises Lody usage, compaction, goal, subagent control, negotiated subagent events, background tasks, session activity, read-only history and forkAtTurn, `sessionCapabilities.resume`,
 `sessionCapabilities.fork` and `promptCapabilities.image`. It withholds
 `loadSession` because that standard entry point does not replay history; explicit
 contract-runner calls still exercise that implementation path.
@@ -48,6 +48,11 @@ OMP 19.9.0、19.9.1 上的分叉有连接限制。持有源文件的连接可以
 Windows 不提供该文件路径。只接受当前 profile 和项目下、标准命名的单链接 v3 文件。
 上限为 32 MiB、十万条记录。遇到未完整落盘、读取中变动、目录别名或分支损坏时拒绝。
 热连接依赖空闲状态、精确原生 ID 和完整 `get_entries`，受原生 RPC 帧大小限制。
+
+会话活动观察原生运行、等待交互、压缩、重试和可跟踪的后台工具。
+19.9.x 的 `get_state` 仅给出是否还有异步工作，不能据此恢复连接前的任务数。
+对单次批量派发，依据工具返回后共享的进度快照计算仍在等待或运行的行。
+后台唤醒被抑制时，结算会清除对应计数。活动是提示性信息，不用于判断任务是否成功。
 
 后台任务要求根工具开始、返回时的 `details.async` 和可关联的原生进度。首次见到的
 调用 ID 只授予一次归属。重用或冲突时不把输出归给新调用。会话切换和进程退出后
