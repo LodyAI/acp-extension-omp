@@ -17,7 +17,7 @@ does not bundle OMP, inspect credentials, or persist user session data.
 发布前，必须通过稳定版本矩阵（Release 1 的平台范围只有 macOS arm64，其他系统未验证、不声称支持）、
 独立维护者审核、可复现的运行时归档、公开校验和回读以及 Lody
 端到端验收。这些门禁记录在 `TESTING.md` 和
-`RELEASE.md` 中；已宣告 Lody usage、compaction、goal、subagents、subagentEvents、resume、fork 和图片能力，load 能力宣告仍保持禁用。
+`RELEASE.md` 中；已宣告 Lody usage、compaction、goal、subagents、subagentEvents、sessionHistory、resume、fork 和图片能力，load 能力宣告仍保持禁用。
 
 改这个仓库的 agent 先读 `AGENTS.md`。能力与发布边界仍以 `README.md`、
 `COMPATIBILITY.md`、`TESTING.md`、`RELEASE.md`、`MIGRATION.md` 为准；
@@ -56,6 +56,12 @@ native session identity and Core usage accumulation.
 
 `newSession`、`loadSession`、`resumeSession` 和 `session/fork` 接受宿主给的 MCP
 列表（包括 `lody` stdio），但丢弃配置，不转发给 OMP、不宣告 MCP 能力，也不提供工具桥。
+
+只读历史走 `_lody/session/history/read`，请求只提供精确的 `sessionId`，响应前按当前分支
+发送 `session/update`。现有连接只读当前空闲会话。新连接使用启动时的项目目录和同一
+OMP profile，只读公开的 v3 日志，不切换会话。支持用户文字、可验证的内联图片、助手文字、
+工具名、状态和成功的文本结果。跳过思维、插件数据、外部资源和原始错误。不会再次计费。
+普通 `session/load` 的既有行为不变。
 
 完整分叉优先在持有源会话的空闲 ACP 连接上执行。适配器核实当前文件与原生 ID 后直接调用
 `fork`，避免重复激活源会话。分叉后该连接只接收新身份，原会话可以由另一连接精确恢复。
@@ -134,7 +140,7 @@ HTML 表单、混合审批和无法完整表达的对话框会取消。此路径
 活动或目标通知发送失败会关闭连接。
 
 ACP initialize advertises `_meta.lody.usage: { version: 1 }`, `_meta.lody.compaction: { version: 1 }`, `_meta.lody.goal`,
-`_meta.lody.subagents`, `_meta.lody.subagentEvents`, `sessionCapabilities.resume`, `sessionCapabilities.fork` and
+`_meta.lody.subagents`, `_meta.lody.subagentEvents`, `_meta.lody.sessionHistory`, `sessionCapabilities.resume`, `sessionCapabilities.fork` and
 `promptCapabilities.image: true`. `loadSession` stays unadvertised: the method
 only switches to the exact native session and does not replay history, which
 ACP `session/load` requires. The advertised set has real-OMP evidence only on

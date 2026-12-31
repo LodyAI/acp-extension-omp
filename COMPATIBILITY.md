@@ -24,9 +24,9 @@ Status: repository candidate; no production OMP version is declared supported ye
 ## Runtime and release policy
 
 Version strings record evidence; they do not prove protocol compatibility.
-The candidate advertises Lody usage, compaction, goal, subagent control and negotiated subagent events, `sessionCapabilities.resume`,
+The candidate advertises Lody usage, compaction, goal, subagent control, negotiated subagent events and read-only history, `sessionCapabilities.resume`,
 `sessionCapabilities.fork` and `promptCapabilities.image`. It withholds
-`loadSession` because the adapter does not replay history; explicit
+`loadSession` because that standard entry point does not replay history; explicit
 contract-runner calls still exercise that implementation path.
 
 `scripts/contract.mjs` does not cover fork, images or `resource_link`. Every new
@@ -39,6 +39,11 @@ is a maintainer decision at the release gate.
 OMP 19.9.0、19.9.1 上的分叉有连接限制。持有源文件的连接可以直接分叉，其他连接须等源文件释放。
 原能力探针要求从另一连接对仍占用的源文件分叉，继续判为失败。当前上游 `switch_session`
 在激活时会写入记录，不能用它对正在使用的文件做只读快照。
+
+独立历史读取要求进程可核对文件所有者，并支持拒绝跟随符号链接。当前只验证 macOS arm64，
+Windows 不提供该文件路径。只接受当前 profile 和项目下、标准命名的单链接 v3 文件。
+上限为 32 MiB、十万条记录。遇到未完整落盘、读取中变动、目录别名或分支损坏时拒绝。
+热连接依赖空闲状态、精确原生 ID 和完整 `get_entries`，受原生 RPC 帧大小限制。
 
 子代理管理依赖原生 ready、订阅、实时名单以及子文件归属。旧运行时不具备这些协议时，
 即使初始化列出了适配器接口，控制请求仍会失败。旧任务面板对同名后续执行的终态合并

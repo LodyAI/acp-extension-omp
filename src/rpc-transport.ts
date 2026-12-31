@@ -8,7 +8,7 @@ export class OmpUnsupportedCommand extends Error {}
 
 const requireCommand = new Set([
   "get_session_lease", "set_ask_dialog", "set_subagent_subscription", "get_subagents",
-  "get_subagent_messages", "cancel_subagent",
+  "get_subagent_messages", "cancel_subagent", "get_entries",
 ]);
 
 type Pending = {

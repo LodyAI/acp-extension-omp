@@ -233,6 +233,12 @@ input.on("line", (line) => {
         respond(command, !modelRecovered && ${JSON.stringify(modelCase)} === "set-wrong-return" ? models[0] : currentModel);
       }
     });
+  } else if (command.type === "get_entries") {
+    respond(command, { entries: [
+      { id: "start", type: "message", parentId: null, message: { role: "user", content: "fixture" } },
+      { id: "visible", type: "message", parentId: "start", message: { role: "assistant", content: "answer" } },
+      { id: "other", type: "message", parentId: "start", message: { role: "assistant", content: "off branch" } },
+    ], leafId: "visible" });
   } else if (command.type === "goal") {
     if (command.op === "create") goal = { id: "fixture", objective: command.objective, status: "active",
       tokensUsed: 0, timeUsedSeconds: 0, createdAt: 12000, updatedAt: 14000 };
@@ -666,6 +672,31 @@ afterEach(async () => {
 });
 
 describe("Core extensions over ACP", () => {
+  it("returns an empty history result after delivering only the selected branch", async () => {
+    const directory = await fakeOmp("model-config");
+    const previousPath = process.env.PATH;
+    process.env.PATH = [directory, dirname(process.execPath)].join(delimiter);
+    const notifications: unknown[] = [];
+    const client = harness(syntheticSpawn(directory), undefined, (frame) => {
+      if (frame.method === "session/update") notifications.push(frame.params);
+    });
+    try {
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+      const { sessionId } = await client.request<acp.NewSessionResponse>("session/new", { cwd: directory, mcpServers: [] });
+      const method = "_lody/session/history/read";
+      await expect(client.request(method, { sessionId, cwd: "/other" })).rejects.toThrow();
+      await expect(client.request(method, { sessionId: " " })).rejects.toThrow();
+      await expect(client.request(method, { sessionId })).resolves.toEqual({});
+      expect(notifications).toMatchObject([
+        { sessionId, update: { sessionUpdate: "user_message_chunk", content: { text: "fixture" } } },
+        { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { text: "answer" } } },
+      ]);
+    } finally {
+      restorePath(previousPath);
+      await client.close();
+    }
+  });
+
   it("routes only supported goal actions and publishes verified state on the bound session", async () => {
     const directory = await fakeOmp("model-config");
     const previousPath = process.env.PATH;
