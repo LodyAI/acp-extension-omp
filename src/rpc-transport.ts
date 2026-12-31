@@ -3,8 +3,13 @@ export type OmpStream = {
   readable: ReadableStream<Uint8Array>;
 };
 
-/** A matched unknown-command response, without any native diagnostic text. */
+/** A matched unsupported optional operation, without any native diagnostic text. */
 export class OmpUnsupportedCommand extends Error {}
+
+const requireCommand = new Set([
+  "get_session_lease", "set_ask_dialog", "set_subagent_subscription", "get_subagents",
+  "get_subagent_messages", "cancel_subagent",
+]);
 
 type Pending = {
   command: string;
@@ -109,11 +114,12 @@ export class OmpRpcTransport {
       if (!pending) return;
       this.pending.delete(frame.id);
       const matches = frame.command === pending.command ||
-        (frame.command === undefined && pending.command !== "get_session_lease");
+        (frame.command === undefined && !requireCommand.has(pending.command));
       if (frame.success === true && matches) pending.resolve(frame.data);
       else {
         const unsupported = frame.success === false && frame.command === pending.command &&
-          frame.error === `Unknown command: ${pending.command}`;
+          (frame.error === `Unknown command: ${pending.command}` ||
+            (pending.command === "set_subagent_subscription" && frame.error === "Subagent event bus is unavailable"));
         const error = unsupported ? new OmpUnsupportedCommand("OMP RPC command is not supported")
           : new Error("OMP RPC command failed");
         pending.onError?.(error);

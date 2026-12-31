@@ -502,6 +502,216 @@ describe("OMP RPC connection", () => {
       .resolves.toEqual({ stopReason: "end_turn" });
   });
 
+  describe("Core subagent controls", () => {
+    const owner = { id: "fixture", agent: "review", parentToolCallId: "root", index: 0, sessionFile: "/tmp/child.jsonl" };
+    const tool = { type: "tool_execution_start", toolName: "task", toolCallId: "root" };
+    const lifecycle = (status: string, extra: Record<string, unknown> = {}) => ({
+      type: "subagent_lifecycle", payload: { ...owner, status, ...extra },
+    });
+
+    async function setup(subscription: "progress" | "off" | "legacy" | "no bus" = "progress") {
+      const p = peer();
+      peers.push(p);
+      p.emit({ type: "ready" });
+      p.onCommand("set_subagent_subscription", (c) => {
+        if (subscription === "legacy" || subscription === "no bus") {
+          p.emit({ type: "response", command: c.type, id: c.id, success: false,
+            error: subscription === "legacy" ? "Unknown command: set_subagent_subscription" : "Subagent event bus is unavailable" });
+        }
+        else p.reply(c, { level: subscription === "off" ? "off" : c.level });
+      });
+      const roster: Record<string, unknown>[] = [{ ...owner, status: "running" }];
+      p.onCommand("get_subagents", (c) => p.reply(c, { subagents: roster }));
+      p.onCommand("cancel_subagent", (c) => p.reply(c, { cancelled: c.subagentId === owner.id }));
+      p.onCommand("get_subagent_messages", (c) => p.reply(c, {
+        sessionFile: owner.sessionFile, messages: [
+          { role: "user", content: "private task input" }, { role: "assistant", content: "first" },
+          { role: "toolResult", content: "raw tool payload" }, { role: "assistant", content: [
+            { type: "thinking", thinking: "private" }, { type: "text", text: "public " }, { type: "text", text: "reply🌲" },
+          ] },
+        ],
+      }));
+      const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+      const drive = async (frames: Record<string, unknown>[]) => {
+        const begun = deferred<void>();
+        p.setPrompt((command) => {
+          p.reply(command);
+          p.emitBatch([{ type: "prompt_result", id: command.id, status: "completed", sessionSettled: false }, ...frames]);
+          begun.resolve();
+        });
+        const prompt = p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "fixture" }] });
+        await begun.promise;
+        return { prompt, finish: async () => {
+          p.emit({ type: "session_settled" });
+          await expect(prompt).resolves.toEqual({ stopReason: "end_turn" });
+        } };
+      };
+      return { p, sessionId, roster, drive };
+    }
+
+    async function started() {
+      const fixture = await setup();
+      const { p, sessionId, drive } = fixture;
+      const controls = p.connection.subagentControls(sessionId);
+      const run = await drive([tool, { ...tool, type: "tool_execution_end" }, lifecycle("started", { detached: true })]);
+      const { tasks } = await controls.list({ sessionId });
+      expect(tasks).toMatchObject([{ status: "running", subagentType: owner.agent, endedAtEpochSeconds: null }]);
+      const taskId = tasks[0].taskId;
+      expect(taskId).not.toEqual(owner.id);
+      return { ...fixture, ...run, controls, key: { sessionId, taskId } };
+    }
+
+    it("tracks real lifecycle independently of the parent yield, filters output and retains terminal tasks", async () => {
+      const { p, sessionId, roster, controls, key, finish } = await started();
+      p.emitBatch([lifecycle("started"), lifecycle("failed", { index: 1 }),
+        { type: "subagent_event", payload: { id: owner.id, event: { type: "message_end", messageId: "child" } } }]);
+      await expect(controls.output(key)).resolves.toEqual({ output: "first\n\npublic reply🌲" });
+      await expect(controls.output({ ...key, tail: 2 })).resolves.toEqual({ output: "y🌲" });
+      roster.length = 0;
+      p.emitBatch([lifecycle("completed", { description: "done" }), lifecycle("aborted"), lifecycle("started")]);
+      await finish();
+      await expect(controls.list({ sessionId, activeOnly: true })).resolves.toEqual({ tasks: [] });
+      await expect(controls.list({ sessionId })).resolves.toMatchObject({
+        tasks: [{ taskId: key.taskId, description: "done", status: "completed", endedAtEpochSeconds: expect.any(Number) }],
+      });
+      expect(p.updates.map((e) => e.update)).toMatchObject([
+        { sessionUpdate: "tool_call", toolCallId: key.taskId, status: "in_progress",
+          _meta: { lody: { task: { kind: "subagent", parentToolCallId: "root", taskId: key.taskId } } } },
+        { sessionUpdate: "tool_call_update", toolCallId: key.taskId, status: "completed" },
+      ]);
+      expect(JSON.stringify(p.updates)).not.toContain(owner.sessionFile);
+      expect(p.usages).toEqual([]);
+      await expect(controls.cancel(key)).rejects.toThrow();
+      await expect(controls.output({ ...key, taskId: owner.id })).rejects.toThrow();
+    });
+
+    it.each(["legacy", "off", "no bus"] as const)("does not emulate controls when the subscription is %s", async (mode) => {
+      const { p, sessionId } = await setup(mode);
+      expect(() => p.connection.subagentControls(sessionId)).toThrow("unavailable");
+    });
+
+    it("rejects events outside the current parent and treats unowned live rows as inaccessible", async () => {
+      const { p, sessionId, drive } = await setup();
+      const { finish } = await drive([
+        { ...tool, sessionId: "wrong" }, lifecycle("started"), { ...tool, parentToolCallId: "outer" },
+        lifecycle("started"), tool, { ...lifecycle("started"), sessionFile: "/other" },
+        lifecycle("started", { parentToolCallId: "unseen" }), lifecycle("started", { sessionFile: sessionId }),
+        lifecycle("started", { sessionFile: "../relative" }), tool, lifecycle("started"),
+      ]);
+      await finish();
+      await expect(p.connection.subagentControls(sessionId).list({ sessionId })).resolves.toEqual({ tasks: [] });
+      expect(p.updates).toEqual([]);
+      expect(() => p.connection.subagentControls("/other")).toThrow("identity");
+    });
+
+    it("does not turn cancel acceptance into a terminal or route a second cancellation", async () => {
+      const { p, sessionId, controls, key, finish } = await started();
+      await expect(controls.cancel({ ...key, reason: "not forwarded" })).resolves.toEqual({});
+      await expect(controls.cancel(key)).rejects.toThrow();
+      await expect(controls.list({ sessionId })).resolves.toMatchObject({ tasks: [{ status: "running" }] });
+      expect(p.received.filter((r) => r.type === "cancel_subagent")).toEqual([
+        { type: "cancel_subagent", id: expect.any(String), subagentId: owner.id },
+      ]);
+      p.emit(lifecycle("aborted"));
+      await finish();
+      await expect(controls.list({ sessionId })).resolves.toMatchObject({ tasks: [{ status: "killed" }] });
+      expect(p.updates.at(-1)?.update).toMatchObject({ status: "failed", _meta: { lody: { task: { error: "Cancelled" } } } });
+    });
+
+    it.each(["parent", "file", "empty", "duplicate", "state", "terminal"])("rechecks %s drift before cancelling", async (change) => {
+      const { p, controls, roster, key, finish, prompt } = await started();
+      if (change === "parent") roster[0].parentToolCallId = "other";
+      if (change === "file") roster[0].sessionFile = "/tmp/other.jsonl";
+      if (change === "empty") roster.length = 0;
+      if (change === "duplicate") roster.push(roster[0]);
+      if (change === "state") p.setState((c) => p.reply(c, { ...p.state, sessionFile: "/other" }));
+      if (change === "terminal") p.onCommand("get_subagents", (c) => p.emitBatch([
+        { type: "response", command: c.type, success: true, id: c.id, data: { subagents: roster } },
+        lifecycle("completed"),
+      ]));
+      await expect(controls.cancel(key)).rejects.toThrow();
+      expect(p.received.find((r) => r.type === "cancel_subagent")).toBeUndefined();
+      if (change === "state") await expect(prompt).rejects.toThrow("connection closed");
+      else await finish();
+    });
+
+    it("requires a command match before accepting a native kill", async () => {
+      const { p, controls, key, finish } = await started();
+      p.onCommand("cancel_subagent", (c) => p.emit({ type: "response", id: c.id, success: true, data: { cancelled: true } }));
+      await expect(controls.cancel(key)).rejects.toThrow("command failed");
+      p.emit(lifecycle("completed"));
+      await finish();
+    });
+
+    it("rejects a native cancellation refusal and mismatched output without failing the root", async () => {
+      const { p, controls, key, finish } = await started();
+      p.onCommand("cancel_subagent", (c) => p.reply(c, { cancelled: false }));
+      p.onCommand("get_subagent_messages", (c) => p.reply(c, { sessionFile: "/other", messages: [
+        { role: "assistant", content: "private text" },
+      ] }));
+      await expect(controls.cancel(key)).rejects.toThrow("did not cancel");
+      await expect(controls.output(key)).rejects.toThrow("did not confirm");
+      await finish();
+    });
+
+    it("revokes in-flight reads and old controls after a session change even if paths repeat", async () => {
+      const { p, sessionId, key, controls, finish } = await started();
+      const reading = deferred<Record<string, unknown>>();
+      p.onCommand("get_subagent_messages", (c) => reading.resolve(c));
+      const pending = controls.output(key);
+      const command = await reading.promise;
+      await finish();
+      await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+      p.reply(command, { sessionFile: owner.sessionFile, messages: [{ role: "assistant", content: "old" }] });
+      await expect(pending).rejects.toThrow("ownership");
+      await expect(controls.cancel(key)).rejects.toThrow("ownership");
+      await expect(p.connection.subagentControls(sessionId).output(key)).rejects.toThrow("not bound");
+    });
+
+    it.each(["running", "stale", "terminal", "refused"])("requires roster evidence to reopen a %s same-owner wake", async (mode) => {
+      const { p, controls, key, sessionId, finish, roster } = await started();
+      p.emit(lifecycle("completed"));
+      await finish();
+      const query = deferred<Record<string, unknown>>();
+      p.onCommand("get_subagents", (c) => query.resolve(c));
+      p.emitBatch([lifecycle("started", { detached: true }), lifecycle("started")]);
+      const command = await query.promise;
+      await expect(controls.output(key)).rejects.toThrow("ownership");
+      if (mode === "stale") roster.length = 0;
+      p.onCommand("get_subagents", (c) => p.reply(c, { subagents: roster }));
+      p.emitBatch([{ type: "response", command: command.type, id: command.id, success: mode !== "refused", data: { subagents: roster } },
+        ...mode === "terminal" ? [lifecycle("completed")] : []]);
+      const { tasks } = await controls.list({ sessionId, activeOnly: true });
+      if (mode === "running") {
+        expect(tasks).toMatchObject([{ taskId: key.taskId, status: "running" }]);
+        await expect(controls.cancel(key)).resolves.toEqual({});
+        expect(p.updates.at(-1)?.update).toMatchObject({ sessionUpdate: "tool_call_update", status: "in_progress" });
+      } else {
+        expect(tasks).toEqual([]);
+        await expect(controls.cancel(key)).rejects.toThrow();
+        expect(p.updates.at(-1)?.update).toMatchObject({ status: "completed" });
+      }
+    });
+
+    it("keeps a legacy child id for a confirmed follow-up but never aliases a different transcript", async () => {
+      const { p, sessionId, roster, controls, key, finish, drive } = await started();
+      p.emit(lifecycle("completed"));
+      await finish();
+      let last = key.taskId;
+      for (const same of [true, false]) {
+        const next = { parentToolCallId: same ? "next" : "another", sessionFile: same ? owner.sessionFile : "/tmp/replacement.jsonl" };
+        Object.assign(roster[0], next);
+        const turn = await drive([{ ...tool, toolCallId: next.parentToolCallId }, lifecycle("started", next)]);
+        const { tasks } = await controls.list({ sessionId });
+        expect(tasks[0].taskId === last).toBe(same);
+        last = tasks[0].taskId;
+        p.emit(lifecycle("completed", next));
+        await turn.finish();
+      }
+      await expect(controls.output(key)).rejects.toThrow("not bound");
+    });
+  });
+
   describe("native dialog ownership", () => {
     const tool = { type: "tool_execution_start", toolCallId: "tool-1", toolName: "task", args: { unused: "private" } };
     const request = {
