@@ -24,21 +24,53 @@ export const activityFrame = z.discriminatedUnion("type", [
 type ActivityKey = z.infer<typeof action> | "manual" | "retry";
 type Activity = { toolCallId: string; meta: LodyActivityMeta };
 
+/** One native sequence feeds both session activity and the prompt's tool notifications. */
+export class OmpRetrySequence {
+  private open?: { attempt: number; owner?: OmpActivities };
+  private lost = false;
+
+  accept(frame: Record<string, unknown>, owner?: OmpActivities): boolean {
+    if (this.lost) return false;
+    const event = activityFrame.safeParse(frame).data;
+    if (event?.type === "auto_retry_start") {
+      // Attempt numbering can restart on model changes. Only a single end is emitted.
+      if (this.open && this.open.owner !== owner) {
+        this.abandon();
+        return false;
+      }
+      this.open = { owner, attempt: event.attempt };
+      return true;
+    }
+    if (event?.type !== "auto_retry_end" || !this.open ||
+      this.open.attempt !== event.attempt || this.open.owner !== owner) return false;
+    this.open = undefined;
+    return true;
+  }
+
+  abandon(): void {
+    // An unpaired end carries no cross-prompt ID. It can collide with any future attempt.
+    if (!this.open) return;
+    this.lost = true;
+    this.open = undefined;
+  }
+}
+
 /** A single root prompt owns these pairs, including while it waits for session_settled. */
 export class OmpActivities {
   private readonly open = new Map<ActivityKey, Activity>();
   private settled = false;
+  private late?: { done: Promise<void>; release(): void; lost(): void };
 
   constructor(private readonly send: (update: acp.SessionNotification["update"]) => void) {}
 
   accept(frame: Record<string, unknown>): void {
-    if (this.settled || typeof frame.type !== "string" || !/^(?:auto_retry|(?:auto|manual)_compaction)_/.test(frame.type)) return;
+    if (this.settled && !(this.late && frame.type === "auto_retry_end")) return;
+    if (typeof frame.type !== "string" || !/^(?:auto_retry|(?:auto|manual)_compaction)_/.test(frame.type)) return;
     const parsed = activityFrame.safeParse(frame);
     if (!parsed.success) return;
     const event = parsed.data;
     switch (event.type) {
       case "auto_retry_start":
-        // OMP can restart attempt numbering on model changes and emits only one end.
         return this.start("retry");
       case "auto_retry_end":
         return this.end("retry", event.success ? undefined : event.finalError === "Retry cancelled" ? "cancelled" : "retry_failed");
@@ -63,9 +95,37 @@ export class OmpActivities {
     return this.open.has("manual");
   }
 
-  settle(cancelled: boolean): void {
+  get retryDrain(): Promise<void> | undefined {
+    return this.late?.done;
+  }
+
+  settle(cancelled: boolean, onRetryLost?: () => void): void {
+    if (this.settled) {
+      if (!onRetryLost) this.interruptRetry();
+      return;
+    }
     this.settled = true;
-    for (const key of this.open.keys()) this.end(key, cancelled ? "cancelled" : "interrupted");
+    // OMP can persist retry annotations after the successful prompt has settled.
+    if (onRetryLost && this.open.has("retry")) {
+      let resolve!: () => void;
+      const done = new Promise<void>((finish) => { resolve = finish; });
+      const timer = setTimeout(() => this.interruptRetry(), 2_000);
+      this.late = { done, release: () => { clearTimeout(timer); resolve(); }, lost: onRetryLost };
+    }
+    for (const key of this.open.keys()) {
+      if (key !== "retry" || !this.late) this.end(key, cancelled ? "cancelled" : "interrupted");
+    }
+  }
+
+  interruptRetry(): void {
+    if (!this.late) return;
+    this.late.lost();
+    this.end("retry", "interrupted");
+  }
+
+  dispose(): void {
+    this.late?.release();
+    this.late = undefined;
   }
 
   private start(key: ActivityKey): void {
@@ -85,6 +145,7 @@ export class OmpActivities {
     const entry = this.open.get(key);
     if (!entry) return;
     this.open.delete(key);
+    if (key === "retry") this.dispose();
     const activity: LodyActivityMeta = { ...entry.meta };
     if (failureReason) activity.failureReason = failureReason;
     if (usedTokensBefore !== undefined) activity.usedTokensBefore = usedTokensBefore;
