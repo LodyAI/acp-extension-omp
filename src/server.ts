@@ -3,7 +3,7 @@ import { writeSync } from "node:fs";
 import { constants } from "node:os";
 import { Readable, Writable } from "node:stream";
 import { AgentSideConnection, RequestError, type Agent, type ClientCapabilities, type Stream } from "@agentclientprotocol/sdk";
-import { LODY_EXTENSION_METHODS, supportsLodySubagentEvents, type LodyExtensionCapabilities } from "acp-extension-core";
+import { LODY_EXTENSION_METHODS, supportsLodyPromptSuggestions, supportsLodySubagentEvents, type LodyExtensionCapabilities } from "acp-extension-core";
 import { limitsRequest } from "./rate-limits.js";
 import { historyRequest } from "./history.js";
 import { cancelRequest, listRequest, outputRequest } from "./subagents.js";
@@ -279,6 +279,8 @@ export function serve(stream: Stream, options: ServeOptions) {
           rateLimits: (value) => client.extNotification(LODY_EXTENSION_METHODS.rateLimitsUpdate, value),
           steerApplied: (value) => client.extNotification(LODY_EXTENSION_METHODS.sessionSteerApplied, value),
           activity: (level) => client.extNotification(LODY_EXTENSION_METHODS.sessionActivityUpdate, level),
+          suggestion: supportsLodyPromptSuggestions(capabilities)
+            ? (value) => client.extNotification(LODY_EXTENSION_METHODS.sessionPromptSuggestion, value) : undefined,
           subagentEvent: supportsLodySubagentEvents(capabilities)
             ? (event) => client.extNotification(LODY_EXTENSION_METHODS.subagentEvent, event) : undefined,
           failure: abortParent,
@@ -298,7 +300,7 @@ export function serve(stream: Stream, options: ServeOptions) {
             sessionCapabilities: { resume: {}, fork: {} },
             _meta: { lody: {
               usage: { version: 1 }, compaction: { version: 1 }, goal: goalCapability,
-              rateLimits: { version: 1, query: true },
+              promptSuggestions: { version: 1 }, rateLimits: { version: 1, query: true },
               steering: steeringCapability,
               sessionActivity: { version: 1 }, tasks: { version: 1, background: true },
               subagents: { version: 1, lifecycle: true, list: true, cancel: true, output: true },

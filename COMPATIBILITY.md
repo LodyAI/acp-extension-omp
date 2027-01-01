@@ -24,7 +24,7 @@ Status: repository candidate; no production OMP version is declared supported ye
 ## Runtime and release policy
 
 Version strings record evidence; they do not prove protocol compatibility.
-The candidate advertises Lody usage, rate limits, compaction, goal, subagent control, negotiated subagent events, background tasks, session activity, steering, read-only history and forkAtTurn, `sessionCapabilities.resume`,
+The candidate advertises Lody usage, prompt suggestions, rate limits, compaction, goal, subagent control, negotiated subagent events, background tasks, session activity, steering, read-only history and forkAtTurn, `sessionCapabilities.resume`,
 `sessionCapabilities.fork` and `promptCapabilities.image`. It withholds
 `loadSession` because that standard entry point does not replay history; explicit
 contract-runner calls still exercise that implementation path.
@@ -48,6 +48,12 @@ OMP 19.9.0、19.9.1 上的分叉有连接限制。持有源文件的连接可以
 Windows 不提供该文件路径。只接受当前 profile 和项目下、标准命名的单链接 v3 文件。
 上限为 32 MiB、十万条记录。遇到未完整落盘、读取中变动、目录别名或分支损坏时拒绝。
 热连接依赖空闲状态、精确原生 ID 和完整 `get_entries`，受原生 RPC 帧大小限制。
+
+输入建议只来自 OMP `set_editor_text`，使用 UI 请求 ID，不推测来源回合。
+原生没有提供逐条预填的会话身份时，只在连接首次直接建立的会话中接收。
+冷分叉、首次建立失败后重开或换过会话的连接需要显式身份。
+成功结算时以文件和原生 ID 复核。超过 16,384 个 UTF-16 码元的正文、
+超过 256 个码元的 ID、无法验证的来源和空闲时的写入均忽略，无重放。
 
 原生限额只反映当前进程 `get_state.usageLimit` 可见的 Anthropic 订阅窗口。
 达到主限额后仍可能享有收尾或低优先级额度。低优先级剩余百分比单独换算，

@@ -1,4 +1,5 @@
 {
+  "promptSuggestions": { "version": 1 },
   "usage": { "version": 1 },
   "rateLimits": { "version": 1, "query": true },
   "compaction": { "version": 1 },
