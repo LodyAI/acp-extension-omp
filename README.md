@@ -17,7 +17,7 @@ does not bundle OMP, inspect credentials, or persist user session data.
 发布前，必须通过稳定版本矩阵（Release 1 的平台范围只有 macOS arm64，其他系统未验证、不声称支持）、
 独立维护者审核、可复现的运行时归档、公开校验和回读以及 Lody
 端到端验收。这些门禁记录在 `TESTING.md` 和
-`RELEASE.md` 中；已宣告 Lody usage、compaction、goal、subagents、subagentEvents、tasks.background、sessionActivity、sessionHistory、forkAtTurn、resume、fork 和图片能力，load 能力宣告仍保持禁用。
+`RELEASE.md` 中；已宣告 Lody usage、compaction、goal、subagents、subagentEvents、tasks.background、sessionActivity、steering、sessionHistory、forkAtTurn、resume、fork 和图片能力，load 能力宣告仍保持禁用。
 
 改这个仓库的 agent 先读 `AGENTS.md`。能力与发布边界仍以 `README.md`、
 `COMPATIBILITY.md`、`TESTING.md`、`RELEASE.md`、`MIGRATION.md` 为准；
@@ -106,7 +106,13 @@ new／load／resume／fork 等待真实目录及最终同文件 state 后才交�
 预判。`resource_link` 按块顺序翻译成一段文字 `<name>: <uri>`，和其他文字一样拼接；
 适配器不读取链接内容、不校验 scheme，`file://` URI 保持宿主给的百分号编码。
 含 `audio` 或 `resource` 等未支持内容块时整请求拒绝；原生拒绝不重试纯文字。
-steering 与 interactions 等未实现控制仍不宣告。
+
+运行中的文本插入使用 `_lody/session/steer`，沿用本次提示的配置和生命周期。
+客户端为每次插入提供唯一 `steerId`。只支持同一流式根回合中的一条并发请求。
+原生实际接收相符的用户消息后，适配器先发送 `_lody/session/steer_applied`，
+再回答 `injected`。仅入队没有应用通知。图片、命令、忙碌或无活跃回合在写入前拒绝。
+取消时优先取回属于本请求且尚未采纳的单条消息。明确未提交或已取回才回答 `failed`。
+连接故障或无法证实已投递时，结果未知，禁止据此自动重新发送。
 
 当前根回合的 OMP 工具审批会触发标准 ACP `session/request_permission`，只提供允许一次与拒绝一次。
 工具 ID、原生对话框 ID 和当前会话都必须匹配。取消、超时或宿主拒答不会授权。

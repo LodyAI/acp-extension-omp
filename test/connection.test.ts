@@ -1,6 +1,6 @@
 import { basename } from "node:path";
 import { appendFile, link, mkdir, readFile, realpath, symlink, truncate } from "node:fs/promises";
-import { isLodySubagentEvent, type LodySessionActivityUpdate, type LodySessionMeta, type LodySubagentEvent } from "acp-extension-core";
+import { isLodySubagentEvent, type LodySteerRequest, type LodySessionActivityUpdate, type LodySessionMeta, type LodySubagentEvent } from "acp-extension-core";
 import type { OmpHost } from "../src/connection.js";
 import type { DialogHost } from "../src/dialogs.js";
 import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
@@ -54,7 +54,7 @@ type Peer = {
   exited: Promise<void>;
 };
 
-function peer(dialogs: DialogHost & Pick<OmpHost, "activity" | "subagentEvent"> = {}): Peer {
+function peer(dialogs: DialogHost & Pick<OmpHost, "activity" | "subagentEvent" | "steerApplied"> = {}): Peer {
   let output!: ReadableStreamDefaultController<Uint8Array>;
   let closed = false;
   const received: Record<string, unknown>[] = [];
@@ -724,6 +724,348 @@ describe("OMP RPC connection", () => {
         expect(p.updates).toEqual([]);
       });
     });
+  });
+
+  describe("Core acknowledged steering", () => {
+    type Frame = Record<string, unknown>;
+    const message = "please adjust";
+    const blocks = [{ type: "text", text: message }];
+    const empty = { steering: [] as string[], followUp: [] as string[], liveSteered: 0 };
+    const state = { isStreaming: true, isSettled: false, isCompacting: false, queuedMessageCount: 0, queuedMessages: empty };
+    const queued = { type: "queue_update", ...empty, steering: [message] };
+    const claimed = { ...queued, liveSteered: 1 };
+    const drained = { type: "queue_update", ...empty };
+    const user = { role: "user", steering: true, attribution: "user", timestamp: 55, content: blocks };
+    const start = { type: "message_start", messageId: "injected", message: user };
+    const end = { ...start, type: "message_end" };
+    const proof = [queued, claimed, start, drained, end];
+    const delta = (text: string) => ({ type: "message_update", messageId: "assistant-" + text,
+      message: { role: "assistant" }, assistantMessageEvent: { type: "text_delta", delta: text } });
+    const result = (id: unknown, status = "completed") => ({
+      type: "prompt_result", id, status, agentInvoked: true, sessionSettled: true,
+    });
+
+    async function open(publish?: () => Promise<void>, holdParent = false) {
+      const events: string[] = [];
+      const applied: unknown[] = [];
+      const p = peer({ steerApplied: async (value) => {
+        applied.push(value);
+        events.push("applied");
+        await publish?.();
+      } });
+      peers.push(p);
+      p.emit({ type: "ready" });
+      p.onCommand("set_subagent_subscription", (c) => p.reply(c, { level: c.level }));
+      const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+      const input = { sessionId, steerId: "unique", prompt: blocks };
+      const submit = (other: Partial<LodySteerRequest> = {}) => p.connection.steer({ ...input, ...other });
+      const begun = deferred<void>();
+      const written = deferred<Frame>();
+      const later = deferred<void>();
+      let parentId: unknown;
+      p.setUpdate(async ({ update }) => {
+        if (update.sessionUpdate !== "agent_message_chunk" || update.content.type !== "text") return;
+        events.push(update.content.text.trim());
+        if (events.length === 1) begun.resolve();
+        else later.resolve();
+      });
+      p.setState((c) => p.reply(c, { ...p.state, ...state }));
+      p.setPrompt((c) => {
+        if (c.streamingBehavior || !holdParent) p.reply(c);
+        if (c.streamingBehavior) return written.resolve(c);
+        parentId = c.id;
+        p.emitBatch([{ type: "agent_start" }, delta("first")]);
+      });
+      const parent = p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "original" }] });
+      void parent.catch(() => {});
+      await begun.promise;
+      const finish = () => p.emit(result(parentId));
+      const stop = () => p.connection.cancel({ sessionId });
+      return { p, submit, parent, written: written.promise, parentId, input, events, applied, finish, stop, later: later.promise };
+    }
+
+    it.each(["waiting", "local", "prior-run", "unmatched"])(
+      "does not steer into an unrelated run with a %s parent acknowledgement", async (mode) => {
+        const f = await open(undefined, true);
+        if (mode === "unmatched") f.p.emit({ type: "response", id: f.parentId, success: true });
+        if (mode === "prior-run") f.p.reply({ id: f.parentId, type: "prompt" });
+        if (mode === "local") f.p.reply({ id: f.parentId, type: "prompt" }, { agentInvoked: false });
+        f.p.emit(delta("later"));
+        await f.later;
+        await expect(f.submit()).resolves.toEqual({ outcome: "failed" });
+        if (mode === "waiting") f.p.reply({ id: f.parentId, type: "prompt" }, { agentInvoked: false });
+        if (mode === "prior-run" || mode === "unmatched") f.finish();
+        await expect(f.parent).resolves.toEqual({ stopReason: "end_turn" });
+        expect(f.p.received.some((c) => c.streamingBehavior)).toBe(false);
+      },
+    );
+
+    it.each(["ok", "rejected", "local", "wrong", "missing", "late", "omitted", "bad-data"])(
+      "checks the exact steering ticket at its wire position with %s ACK", async (mode) => {
+        const f = await open();
+        const admitted = deferred<Frame>();
+        f.p.setPrompt((c) => admitted.resolve(c));
+        const answer = f.submit();
+        void answer.catch(() => {});
+        const wire = await admitted.promise;
+        const ack: Frame = { type: "response", id: wire.id, command: "prompt", success: true };
+        if (mode === "rejected") ack.success = false;
+        if (mode === "wrong") ack.command = "other";
+        if (mode === "omitted") delete ack.command;
+        if (mode === "bad-data") ack.data = { agentInvoked: "true" };
+        if (mode === "local") ack.data = { agentInvoked: false };
+        f.p.emitBatch([queued, ...(["late", "missing"].includes(mode) ? [] : [ack]),
+          ...proof.slice(1), delta("later"), ...(mode === "late" ? [ack] : []), result(f.parentId)]);
+        if (mode === "ok") {
+          await expect(answer).resolves.toEqual({ outcome: "injected" });
+          await expect(f.parent).resolves.toEqual({ stopReason: "end_turn" });
+          expect(f.events).toEqual(["first", "applied", "later"]);
+        } else {
+          await expect(answer).rejects.toThrow("unknown");
+          await expect(f.parent).rejects.toThrow();
+          expect(f.applied).toEqual([]);
+        }
+      },
+    );
+
+    it.each(["claimed", "recording", "drained"])(
+      "prevents an implicit requeue on Stop while the singleton is %s", async (phase) => {
+        const f = await open();
+        const answer = f.submit();
+        void answer.catch(() => {});
+        const wire = await f.written;
+        f.p.emitBatch([queued, claimed, ...(phase === "claimed" ? [] : [start]),
+          ...(phase === "drained" ? [drained] : []), delta("later")]);
+        await f.later;
+        f.p.onCommand("abort_and_restore_queue", (c) => {
+          f.p.emitBatch([drained, result(wire.id, "aborted")]);
+          f.p.reply(c, { steering: [{ text: message }], followUp: [] });
+        });
+        f.p.setAbort((c) => {
+          f.p.reply(c);
+          f.p.emitBatch([end, result(wire.id, "aborted"), result(f.parentId, "aborted")]);
+        });
+        if (phase === "drained") {
+          await f.stop();
+          await expect(answer).resolves.toEqual({ outcome: "injected" });
+          await expect(f.parent).resolves.toEqual({ stopReason: "cancelled" });
+          expect(f.applied).toHaveLength(1);
+          expect(f.p.received.some((c) => c.type === "abort_and_restore_queue")).toBe(false);
+        } else {
+          await expect(f.stop()).rejects.toThrow();
+          await expect(answer).rejects.toThrow("unknown");
+          await expect(f.parent).rejects.toThrow();
+          expect(f.applied).toEqual([]);
+          expect(f.p.received.some((c) => c.type === "abort")).toBe(false);
+          expect(f.p.received.some((c) => c.type === "abort_and_restore_queue")).toBe(true);
+        }
+      },
+    );
+
+    it.each(["aborted", "completed", "not-invoked", "wrong-ticket", "no-drain", "no-ack"])(
+      "never treats a restored row alone as a retryable refusal, result %s", async (mode) => {
+        const f = await open();
+        const admitted = deferred<Frame>();
+        f.p.setPrompt((c) => {
+          if (mode !== "no-ack") f.p.reply(c);
+          admitted.resolve(c);
+        });
+        const answer = f.submit();
+        void answer.catch(() => {});
+        const wire = await admitted.promise;
+        f.p.emitBatch([queued, delta("queued")]);
+        await f.later;
+        const released = deferred<void>();
+        f.p.onCommand("abort_and_restore_queue", (c) => {
+          if (mode !== "no-drain") f.p.emit(drained);
+          f.p.reply(c, { steering: [{ text: message }], followUp: [] });
+          f.p.emit(result(f.parentId, "aborted"));
+          f.p.emit(delta("after-restore"));
+        });
+        f.p.setUpdate(async () => { released.resolve(); });
+        const stop = f.stop();
+        void stop.catch(() => {});
+        if (mode !== "no-ack") {
+          await released.promise;
+          let pending = true;
+          void answer.finally(() => { pending = false; }).catch(() => {});
+          await Promise.resolve();
+          expect(pending).toBe(true);
+          if (mode === "wrong-ticket") {
+            f.p.emit(result("other", "aborted"));
+            f.p.close();
+          } else {
+            f.p.emit({ ...result(wire.id, mode === "completed" ? "completed" : "aborted"),
+              agentInvoked: mode !== "not-invoked" });
+          }
+        }
+        if (mode === "aborted") {
+          await stop;
+          await expect(answer).resolves.toEqual({ outcome: "failed" });
+          await expect(f.parent).resolves.toEqual({ stopReason: "cancelled" });
+        } else {
+          await expect(stop).rejects.toThrow();
+          await expect(answer).rejects.toThrow("unknown");
+          await expect(f.parent).rejects.toThrow();
+        }
+        expect(f.applied).toEqual([]);
+      },
+    );
+
+    it("confirms actual consumption exactly once before subsequent output, independently of both prompt tickets", async () => {
+      const sending = deferred<void>();
+      const release = deferred<void>();
+      const f = await open(async () => { sending.resolve(); await release.promise; });
+      const answer = f.submit();
+      const duplicate = f.submit();
+      const wire = await f.written;
+      expect(wire).toMatchObject({ type: "prompt", streamingBehavior: "steer", message });
+      expect(wire.id).not.toBe(f.parentId);
+      await expect(f.submit({ steerId: "parallel" })).resolves.toEqual({ outcome: "failed" });
+      await expect(f.submit({ prompt: [{ type: "text", text: "different" }] })).rejects.toThrow("unknown");
+      f.p.emitBatch([queued, delta("before")]);
+      await f.later;
+      expect(f.applied).toEqual([]);
+      f.p.emitBatch([...proof.slice(1), delta("next"), result(wire.id), result(f.parentId)]);
+      await sending.promise;
+      expect(f.events).toEqual(["first", "before", "applied"]);
+      release.resolve();
+      await expect(Promise.all([answer, duplicate, f.parent])).resolves.toEqual([
+        { outcome: "injected" }, { outcome: "injected" }, { stopReason: "end_turn" },
+      ]);
+      await expect(f.submit()).resolves.toEqual({ outcome: "injected" });
+      expect(f.applied).toEqual([{ sessionId: f.input.sessionId, steerId: f.input.steerId }]);
+      expect(f.events).toEqual(["first", "before", "applied", "next"]);
+      expect(f.p.received.filter((c) => c.type === "prompt")).toHaveLength(2);
+    });
+
+    it.each([
+      { sessionId: "wrong" }, { prompt: [] }, { prompt: [{ type: "text", text: " " }] },
+      { prompt: [{ type: "text", text: " /rename title" }] }, { prompt: [{ type: "text", text: "!echo" }] },
+      { prompt: [...blocks, { type: "image", data: "AQID", mimeType: "image/png" }] },
+    ])("refuses an unsupported steer before dispatch %#", async (other) => {
+      const f = await open();
+      await expect(f.submit(other)).resolves.toEqual({ outcome: "failed" });
+      f.finish();
+      await expect(f.parent).resolves.toEqual({ stopReason: "end_turn" });
+      expect(f.p.received.map((c) => c.type).filter((type) => type === "prompt")).toEqual(["prompt"]);
+    });
+
+    it.each([{ isSettled: true }, { isStreaming: false }, { isCompacting: true }, { queuedMessageCount: 1 },
+      { queuedMessages: { ...empty, followUp: [message] } }, { queuedMessages: { ...empty, liveSteered: 1 } },
+      { queuedMessages: undefined }])("declines stale or incomplete active state %#", async (extra) => {
+      const f = await open();
+      f.p.setState((c) => f.p.reply(c, { ...f.p.state, ...state, ...extra }));
+      await expect(f.submit()).resolves.toEqual({ outcome: "failed" });
+      f.finish();
+      await f.parent;
+      expect(f.applied).toEqual([]);
+    });
+
+    it.each(["stop", "end", "queued", "replace"])("does not submit after %s during the admission read", async (mode) => {
+      const f = await open();
+      const read = deferred<Frame>();
+      f.p.setState((c) => read.resolve(c));
+      const answer = f.submit();
+      const command = await read.promise;
+      if (mode === "stop") await f.stop();
+      else if (mode === "end") f.finish();
+      else f.p.emit(mode === "queued" ? queued : { type: "agent_start" });
+      f.p.reply(command, { ...f.p.state, ...state });
+      await expect(answer).resolves.toEqual({ outcome: "failed" });
+      if (mode === "queued" || mode === "replace") f.finish();
+      await f.parent;
+      expect(f.p.received.some((c) => c.streamingBehavior)).toBe(false);
+    });
+
+    it.each(["sessionId", "sessionFile"])("rejects and retires a changed native %s before writing", async (key) => {
+      const f = await open();
+      f.p.setState((c) => f.p.reply(c, { ...f.p.state, ...state, [key]: "/tmp/foreign" }));
+      await expect(f.submit()).resolves.toEqual({ outcome: "failed" });
+      await expect(f.parent).rejects.toThrow("closed");
+      expect(f.p.received.some((c) => c.streamingBehavior)).toBe(false);
+    });
+
+    it.each([
+      [queued, { ...queued, steering: [message, message] }], [{ ...queued, followUp: ["foreign"] }],
+      [{ ...queued, steering: ["rewritten"] }], [queued, start], [queued, claimed, end],
+      [queued, claimed, { ...start, message: { ...user, synthetic: true } }],
+      [queued, claimed, { ...start, message: { ...user, attribution: "agent" } }],
+      [queued, claimed, { ...start, message: { ...user, steering: false } }],
+      [queued, claimed, { ...start, message: { ...user, content: [...blocks, ...blocks] } }],
+      [queued, claimed, start, drained, { ...end, messageId: "other" }],
+      [queued, claimed, start, drained, { ...end, message: { ...user, timestamp: 56 } }],
+      [queued, claimed, start, end], [queued, { type: "agent_start" }], [queued, { type: "session_settled" }],
+      [queued, { type: "agent_end", messages: [], yielded: true }],
+    ].map((frames) => ({ frames })))("reports unknown delivery on an ambiguous post-write sequence %#", async ({ frames }) => {
+      const f = await open();
+      const answer = f.submit();
+      await f.written;
+      f.p.emitBatch(frames);
+      await expect(answer).rejects.toThrow("unknown");
+      await expect(f.parent).rejects.toThrow("closed");
+      expect(f.applied).toEqual([]);
+    });
+
+    it.each(["reused", "foreign", "ticket", "parent", "rejected", "eof", "write", "cancel"])(
+      "never reports a retryable refusal after an attempted steer and %s", async (mode) => {
+        const f = await open(mode === "write" ? async () => { throw new Error("wire failure"); } : undefined);
+        if (mode === "reused") f.p.emit({ ...start, message: { role: "assistant" } });
+        if (mode === "rejected") f.p.setPrompt((c) => f.p.emit({
+          type: "response", command: c.type, id: c.id, success: false, error: "private error",
+        }));
+        const answer = f.submit();
+        void answer.catch(() => {});
+        if (mode !== "rejected") {
+          const wire = await f.written;
+          if (mode === "eof") f.p.close();
+          if (mode === "ticket") f.p.emit(result(wire.id, "aborted"));
+          if (mode === "parent") f.p.emit({ ...result(f.parentId), sessionSettled: false });
+          if (mode === "foreign") f.p.emitBatch([...proof.map((event) => ({ ...event, sessionFile: "other" })), result(f.parentId)]);
+          if (mode === "reused" || mode === "write") f.p.emitBatch(proof);
+          if (mode === "cancel") await expect(f.stop()).rejects.toThrow();
+        }
+        await expect(answer).rejects.toThrow("unknown");
+        await expect(f.parent).rejects.toThrow();
+        await expect(f.submit()).rejects.toThrow("unknown");
+        expect(f.applied).toHaveLength(mode === "write" ? 1 : 0);
+      },
+    );
+
+    it.each(["before", "after"])("withdraws exactly the sole unsent item with restore ACK %s results", async (order) => {
+      const f = await open();
+      const answer = f.submit();
+      const wire = await f.written;
+      f.p.emitBatch([queued, delta("queued")]);
+      await f.later;
+      f.p.onCommand("abort_and_restore_queue", (c) => {
+        const reply = () => f.p.reply(c, { steering: [{ text: message, richText: [message] }], followUp: [] });
+        if (order === "before") reply();
+        f.p.emitBatch([drained, result(wire.id, "aborted"), result(f.parentId, "aborted")]);
+        if (order === "after") reply();
+      });
+      await f.stop();
+      await expect(answer).resolves.toEqual({ outcome: "failed" });
+      await expect(f.parent).resolves.toEqual({ stopReason: "cancelled" });
+      expect(f.applied).toEqual([]);
+      expect(f.p.received.some((c) => c.type === "abort")).toBe(false);
+    });
+
+    it.each([{ truncated: true }, { imagesDropped: true }, { steering: [] }, { steering: [{ text: "other" }] },
+      { steering: [{ text: message, images: [{}] }] }, { steering: [{ text: message, richText: ["other"] }] },
+      { followUp: [{ text: "other" }] }])("does not claim a mismatched or incomplete restoration %#", async (extra) => {
+        const f = await open();
+        const answer = f.submit();
+        void answer.catch(() => {});
+        await f.written;
+        f.p.emitBatch([queued, delta("queued")]);
+        await f.later;
+        f.p.onCommand("abort_and_restore_queue", (c) => f.p.reply(c, { steering: [{ text: message }], followUp: [], ...extra }));
+        await expect(f.stop()).rejects.toThrow();
+        await expect(answer).rejects.toThrow("unknown");
+        await expect(f.parent).rejects.toThrow();
+        expect(f.applied).toEqual([]);
+      });
   });
 
   describe("Core session activity", () => {

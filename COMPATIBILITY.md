@@ -24,7 +24,7 @@ Status: repository candidate; no production OMP version is declared supported ye
 ## Runtime and release policy
 
 Version strings record evidence; they do not prove protocol compatibility.
-The candidate advertises Lody usage, compaction, goal, subagent control, negotiated subagent events, background tasks, session activity, read-only history and forkAtTurn, `sessionCapabilities.resume`,
+The candidate advertises Lody usage, compaction, goal, subagent control, negotiated subagent events, background tasks, session activity, steering, read-only history and forkAtTurn, `sessionCapabilities.resume`,
 `sessionCapabilities.fork` and `promptCapabilities.image`. It withholds
 `loadSession` because that standard entry point does not replay history; explicit
 contract-runner calls still exercise that implementation path.
@@ -48,6 +48,16 @@ OMP 19.9.0、19.9.1 上的分叉有连接限制。持有源文件的连接可以
 Windows 不提供该文件路径。只接受当前 profile 和项目下、标准命名的单链接 v3 文件。
 上限为 32 MiB、十万条记录。遇到未完整落盘、读取中变动、目录别名或分支损坏时拒绝。
 热连接依赖空闲状态、精确原生 ID 和完整 `get_entries`，受原生 RPC 帧大小限制。
+
+运行时插入要求 OMP 的实时队列、liveSteered 和带身份的用户消息事件。
+根运行开始前以及插入消息记录完成前，分别需要同票的非本地 ACK。
+只对未领取的单项、队列已空且有匹配的 aborted 票据和撤回响应时确认未送达。
+已经领取的项目可能已传给模型，停止会尝试取回尚未入账的消息并报告结果未知。
+19.9.0、19.9.1 的 RPC 没有“仅在同一回合仍活跃时加入”的原子入口。
+状态核对与提交之间仍可能发生变化。发送后失去归属时会关闭连接，不能保证外部模型尚未收到输入。
+`abort_and_restore_queue` 作用于整个队列。只在最近一次快照恰有唯一匹配项时使用，
+上游不支持按票据条件撤回。查看后若外部扩展并发排队，可能一并被取回。
+同一连接内重复 ID 不重发，重启后无法恢复投递证明。
 
 会话活动观察原生运行、等待交互、压缩、重试和可跟踪的后台工具。
 19.9.x 的 `get_state` 仅给出是否还有异步工作，不能据此恢复连接前的任务数。

@@ -7,13 +7,13 @@ export type OmpStream = {
 export class OmpUnsupportedCommand extends Error {}
 
 const requireCommand = new Set([
-  "get_session_lease", "set_ask_dialog", "set_subagent_subscription", "get_subagents",
+  "abort_and_restore_queue", "get_session_lease", "set_ask_dialog", "set_subagent_subscription", "get_subagents",
   "get_subagent_messages", "cancel_subagent", "get_entries",
 ]);
 
 type Pending = {
   command: string;
-  resolve(value: unknown): void;
+  resolve(value: unknown, exact: boolean): void;
   reject(error: Error): void;
   onError?: (error: Error) => void;
 };
@@ -57,13 +57,13 @@ export class OmpRpcTransport {
     type: string,
     fields: Record<string, unknown> = {},
     onError?: (error: Error) => void,
-    onResponse?: () => void,
+    onResponse?: (data: unknown, exact: boolean) => void,
   ): Promise<unknown> {
     this.assertOpen();
     return new Promise<unknown>((resolve, reject) => {
       // Capture the exact wire position before the next event in this JSONL batch.
-      this.pending.set(id, { command: type, reject, onError, resolve: (data) => {
-        try { onResponse?.(); resolve(data); }
+      this.pending.set(id, { command: type, reject, onError, resolve: (data, exact) => {
+        try { onResponse?.(data, exact); resolve(data); }
         catch (error) { reject(error); }
       } });
       void this.send({ id, type, ...fields }).catch((error: unknown) => this.fail(error));
@@ -134,7 +134,7 @@ export class OmpRpcTransport {
       this.pending.delete(frame.id);
       const matches = frame.command === pending.command ||
         (frame.command === undefined && !requireCommand.has(pending.command));
-      if (frame.success === true && matches) pending.resolve(frame.data);
+      if (frame.success === true && matches) pending.resolve(frame.data, frame.command === pending.command);
       else {
         const unsupported = frame.success === false && frame.command === pending.command &&
           (frame.error === `Unknown command: ${pending.command}` ||

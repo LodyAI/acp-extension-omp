@@ -13,6 +13,8 @@ import { activeHistory, coldHistory, defaultSessionName, historyUpdates, verifyF
 import type { LodySessionHistoryReadRequest, LodySessionHistoryReadResponse } from "acp-extension-core";
 import { OmpSubagents, SubagentHistory } from "./subagents.js";
 import { OmpDialogs, type DialogHost } from "./dialogs.js";
+import type { LodySteerApplied, LodySteerRequest, LodySteerResponse } from "acp-extension-core";
+import { acceptedPrompt, OmpSteering } from "./steering.js";
 import { OmpSessionActivity } from "./session-activity.js";
 import { OmpBackground } from "./background.js";
 import { OmpActivities } from "./activities.js";
@@ -21,6 +23,7 @@ import { OmpRpcTransport, OmpUnsupportedCommand, type OmpStream } from "./rpc-tr
 export type OmpHost = DialogHost & {
   update(notification: acp.SessionNotification): Promise<void>;
   usage(usage: SessionUsageUpdate): void | Promise<void>;
+  steerApplied?(value: LodySteerApplied): void | Promise<void>;
   activity?(level: LodySessionActivityUpdate): void | Promise<void>;
   subagentEvent?(event: LodySubagentEvent): void | Promise<void>;
   failure(error: Error): void;
@@ -96,6 +99,8 @@ type ActivePrompt = {
   assistantEvidence?: string;
   cutChecked?: boolean;
   activityReleased?: boolean;
+  admitted?: boolean;
+  rootRun?: "active" | "ended";
 };
 
 type TitleControl = {
@@ -247,6 +252,7 @@ function promptContent(blocks: acp.ContentBlock[]) {
 export class OmpRpcConnection {
   private readonly rpc: OmpRpcTransport;
   private readonly dialogs: OmpDialogs;
+  private readonly steering: OmpSteering;
   private askNegotiated = false;
   private ready = false;
   private subagentSubscription?: boolean;
@@ -285,6 +291,11 @@ export class OmpRpcConnection {
 
   constructor(stream: OmpStream, private readonly host: OmpHost) {
     this.rpc = new OmpRpcTransport(stream, (frame) => this.event(frame), (error) => this.fail(error));
+    this.steering = new OmpSteering(this.rpc, (value) => {
+      if (this.active) this.active.cutChecked = true;
+      this.enqueueNotification(() => this.host.steerApplied!(value));
+      return this.notificationTail;
+    });
     this.dialogs = new OmpDialogs(host, (frame) => {
       void this.rpc.send(frame).catch(() => this.rpc.close());
     }, (pending) => this.activity?.dialog(pending));
@@ -673,6 +684,9 @@ export class OmpRpcConnection {
         (error) => {
           if (this.active === active) active.commandFailure = error;
         },
+        (data, exact) => {
+          if (this.active === active) active.admitted = exact && acceptedPrompt(data);
+        },
       );
       const invoked = z.object({ agentInvoked: z.boolean() }).safeParse(result);
       if (invoked.success && this.active === active && !invoked.data.agentInvoked) {
@@ -709,6 +723,15 @@ export class OmpRpcConnection {
     return pending.promise;
   }
 
+  steer(input: LodySteerRequest): Promise<LodySteerResponse> {
+    const owner = this.active;
+    return this.steering.submit(input, this.nativeSessionId, () =>
+      !!owner && this.ready && !!this.host.steerApplied && this.active === owner &&
+      this.sessionId === input.sessionId && owner.sessionFile === this.sessionId &&
+      !!owner.admitted && owner.rootRun === "active" && !owner.terminal && !owner.promptResultReceived &&
+      !owner.commandFailure && !owner.abortState && !owner.completion && !owner.goal && !owner.localHandled);
+  }
+
   async cancel(request: acp.CancelNotification): Promise<void> {
     this.assertSession(request.sessionId);
     if (this.cancellationInFlight) throw new Error("OMP cancellation is still active");
@@ -733,7 +756,7 @@ export class OmpRpcConnection {
         return;
       }
       active.abortState = "requested";
-      const abort = this.rpc.request("abort");
+      const abort = this.steering.abort();
       this.dialogs.close({ dismissForms: true });
       await abort;
       active.abortState = "acknowledged";
@@ -1126,6 +1149,8 @@ export class OmpRpcConnection {
     if (this.host.subagentEvent && (!this.subagents || unbound)) {
       this.childHistory.unowned(frame, this.subagents);
     }
+    const reused = frame.type === "message_start" && typeof frame.messageId === "string" &&
+      this.messageGenerations.has("message:" + frame.messageId);
     if (frame.type === "message_start" || frame.type === "message_update" || frame.type === "message_end") {
       if (!this.acceptMessage(frame, wrongSession)) return;
     } else if (wrongSession) return;
@@ -1137,6 +1162,15 @@ export class OmpRpcConnection {
     }
     if (this.sessionId && (!hasOwn(frame, "sessionId") ||
       frame.sessionId === this.nativeSessionId || frame.sessionId === this.sessionId)) {
+      if (active && !("parentToolCallId" in frame || "subagentId" in frame || "parentTaskId" in frame)) {
+        // A run starting before admission may belong to an autonomous continuation.
+        if (frame.type === "agent_start") {
+          active.rootRun = active.admitted && !active.rootRun && !this.activity?.running ? "active" : "ended";
+        }
+        if (frame.type === "agent_end" || frame.type === "session_settled") active.rootRun = "ended";
+      }
+      this.steering.observe(frame, reused);
+      if (this.failure) return;
       const allowTool = !!active && !active.commandFailure && !active.abortState &&
         active.goal?.phase !== "checking" && active.terminal?.sessionSettled !== true && !active.completion;
       const observeRoot = allowTool || (this.activity?.running === true &&
@@ -1228,6 +1262,8 @@ export class OmpRpcConnection {
     }
     if (frame.type === "prompt_result" && typeof frame.id === "string") {
       if (!active || active.id !== frame.id) return;
+      this.steering.endRun();
+      if (this.failure) return;
       if (frame.agentInvoked === false) active.localHandled = true;
       const hasCurrentSettlement = hasOwn(frame, "status") || hasOwn(frame, "sessionSettled");
       if (frame.agentInvoked === false && !hasCurrentSettlement) {
@@ -1390,6 +1426,8 @@ export class OmpRpcConnection {
     absorbPromptOutcome(active, frame.status);
     if (frame.sessionSettled === true) active.terminal = frame;
     if (active.terminal?.sessionSettled !== false) {
+      this.steering.endRun();
+      if (this.active !== active) return Promise.resolve();
       this.subagents?.settle();
       if (!active.activityReleased && (active.terminal?.sessionSettled === true ||
         (!active.commandFailure && !active.localHandled && active.legacyTerminal))) {
@@ -1493,6 +1531,7 @@ export class OmpRpcConnection {
   private fail(error: Error): void {
     const safe = this.safeError(error);
     this.failure = safe;
+    this.steering.close();
     this.subagents?.retire();
     this.subagents = undefined;
     this.background = undefined;
