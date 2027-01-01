@@ -5,6 +5,7 @@ import { Readable, Writable } from "node:stream";
 import { AgentSideConnection, RequestError, type Agent, type ClientCapabilities, type Stream } from "@agentclientprotocol/sdk";
 import { LODY_EXTENSION_METHODS, supportsLodyPromptSuggestions, supportsLodySubagentEvents, type LodyExtensionCapabilities } from "acp-extension-core";
 import { limitsRequest } from "./rate-limits.js";
+import { projectSupported } from "./project.js";
 import { historyRequest } from "./history.js";
 import { cancelRequest, listRequest, outputRequest } from "./subagents.js";
 import { steeringCapability, steerRequest } from "./steering.js";
@@ -299,6 +300,7 @@ export function serve(stream: Stream, options: ServeOptions) {
             // loadSession stays unadvertised: session/load must replay history and this adapter only switches files.
             sessionCapabilities: { resume: {}, fork: {} },
             _meta: { lody: {
+              ...(projectSupported ? { worktreeProject: { version: 1 } } : {}),
               usage: { version: 1 }, compaction: { version: 1 }, goal: goalCapability,
               sessionTitle: { version: 1 }, promptSuggestions: { version: 1 }, rateLimits: { version: 1, query: true },
               steering: steeringCapability,

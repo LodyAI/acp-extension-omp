@@ -17,7 +17,7 @@ does not bundle OMP, inspect credentials, or persist user session data.
 发布前，必须通过稳定版本矩阵（Release 1 的平台范围只有 macOS arm64，其他系统未验证、不声称支持）、
 独立维护者审核、可复现的运行时归档、公开校验和回读以及 Lody
 端到端验收。这些门禁记录在 `TESTING.md` 和
-`RELEASE.md` 中；已宣告 Lody usage、sessionTitle、promptSuggestions、rateLimits、compaction、goal、subagents、subagentEvents、tasks.background、sessionActivity、steering、sessionHistory、forkAtTurn、resume、fork 和图片能力，load 能力宣告仍保持禁用。
+`RELEASE.md` 中；已宣告 Lody usage、sessionTitle、promptSuggestions、rateLimits、compaction、goal、subagents、subagentEvents、tasks.background、sessionActivity、steering、sessionHistory、forkAtTurn、可用平台上的 worktreeProject、resume、fork 和图片能力，load 能力宣告仍保持禁用。
 
 改这个仓库的 agent 先读 `AGENTS.md`。能力与发布边界仍以 `README.md`、
 `COMPATIBILITY.md`、`TESTING.md`、`RELEASE.md`、`MIGRATION.md` 为准；
@@ -56,6 +56,11 @@ native session identity and Core usage accumulation.
 
 `newSession`、`loadSession`、`resumeSession` 和 `session/fork` 接受宿主给的 MCP
 列表（包括 `lody` stdio），但丢弃配置，不转发给 OMP、不宣告 MCP 能力，也不提供工具桥。
+
+新建、加载、恢复和分叉接受 `_meta.lody.worktreeProject: { version: 1, originProjectPath }`。
+原项目和执行目录可为同一路径或同一仓库各 Git 工作树中的对应目录。
+适配器核实 OMP 的原生仓库归组和实际会话目录，保留 ACP `cwd`。
+项目路径不授予访问权限，不传入 OMP 作为新工作区。无法核实则失败。省略时沿用原行为。
 
 只读历史走 `_lody/session/history/read`，请求只提供精确的 `sessionId`，响应前按当前分支
 发送 `session/update`。现有连接只读当前空闲会话。新连接使用启动时的项目目录和同一

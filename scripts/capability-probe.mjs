@@ -2,7 +2,7 @@
 // 真实 OMP + 本地回环模型，隔离 HOME/profile，无用户凭据。每个新的 OMP 目标行都要重跑。
 // 用法：node scripts/capability-probe.mjs /abs/dist/index.js /abs/omp
 import assert from "node:assert/strict";
-import expectedLody from "./expected-lody-capabilities.json" with { type: "json" };
+import commonLody from "./expected-lody-capabilities.json" with { type: "json" };
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
@@ -12,6 +12,8 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { realpathSync, statSync } from "node:fs";
+
+const expectedLody = process.platform === "win32" ? commonLody : { ...commonLody, worktreeProject: { version: 1 } };
 
 const entry = resolve(process.argv[2]);
 const binary = resolve(process.argv[3]);
