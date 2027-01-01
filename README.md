@@ -50,6 +50,11 @@ The implementation currently contains the translation paths for ACP
 `setSessionConfigOption`, and `unstable_forkSession` (`session/fork`), plus exact
 native session identity and Core usage accumulation.
 
+OMP 在 `ready` 中明确支持 RPC 协议 2、1 MiB 物理行与 64 MiB 逻辑帧上限时，
+适配器协商分块输出。收到准确回执后重组大消息和历史。旧端点保留普通 JSONL，
+大帧可能被原生端缩减。握手失败或数据损坏时中断连接，未完成的工作不会自动重试。
+外层 ACP 版本及 `omp --mode rpc` 启动方式保持不变。
+
 明确 `agentInvoked:false` 的本地完成或原生 prompt command 拒绝，在原完成边界
 以单次 `get_session_stats` 核实精确原 `sessionFile`；不同或无法核实则失败并失效
 旧身份，不采用返回的新文件，其他 stats 字段不参与计量，同文件时保留原结果／错误。
