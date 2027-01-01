@@ -459,6 +459,13 @@ macOS arm64、Node 24.22.1、官方 OMP 19.9.0 和 19.9.1，临时 profile 与�
 非空订阅、余量与恢复、非法数据、会话和模型切换交错、推送失败由合成 RPC 覆盖。
 没有使用官方 OAuth 账户或付费端点，未验证跨进程刷新及桌面额度缓存。
 
+### 编辑器输入建议开发验证（2027-01-01）
+
+官方 OMP 19.9.0、19.9.1，macOS arm64、Node 24.22.1，在临时 profile 注册合成扩展，
+调用 `ctx.ui.setEditorText`。声明 v1 的客户端收到一次带原始文字及 UI 请求 ID 的建议，
+未声明或声明 v2 均没有建议。全部控制提示正常结束，无模型请求、助手文本或额外用量。
+同批交错、换会话、失败处理和身份检查使用合成 RPC。未实测桌面采纳或展示。
+
 ## Remaining gates
 
 The OMP 18.2.8 baseline real contract passed on macOS arm64 / Node 22.22.3

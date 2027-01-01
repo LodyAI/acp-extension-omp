@@ -78,7 +78,7 @@ const modelCatalog = [
   { provider: "org/branch", id: "leaf", name: "Branch" },
   { provider: "fixture", id: "fork-model", name: "Fork model" },
 ];
-type ModelCase = "success" | "rate-limits" | "conflict" | "empty" | "missing-current" | "malformed-catalog" | "catalog-error"
+type ModelCase = "success" | "suggestions" | "rate-limits" | "conflict" | "empty" | "missing-current" | "malformed-catalog" | "catalog-error"
   | "set-error" | "set-invalid" | "set-wrong-return" | "state-mismatch" | "state-error" | "state-missing"
   | "state-wrong-file" | "post-catalog-conflict" | "streaming" | "compacting" | "pending-async" | "queued" | "unsettled";
 
@@ -138,6 +138,7 @@ let heldModelResponse;
 const models = ${JSON.stringify(modelCatalog)};
 if (${JSON.stringify(modelCase)} === "rate-limits") currentModel = models[0] = { ...models[0], provider: "anthropic" };
 const emit = (frame) => process.stdout.write(JSON.stringify(frame) + "\\n");
+if (${JSON.stringify(modelCase)} === "suggestions") emit({ type: "ready" });
 const availableModels = () => {
   if (${JSON.stringify(mode)} !== "model-config") return [models[0], models[3]];
   if (${JSON.stringify(modelCase)} === "empty") return [];
@@ -167,6 +168,11 @@ const switchToSource = (command) => {
 input.on("line", (line) => {
   if (!["serve", "mcp-session", "fork-session", "model-config", "title-control", "notify", "ignore-eof", "abort-rejected"].includes(${JSON.stringify(mode)})) return;
   const command = JSON.parse(line);
+  if (command.type === "set_subagent_subscription") return respond(command, { level: command.level });
+  if (command.type === "prompt" && ${JSON.stringify(modelCase)} === "suggestions") {
+    emit({ type: "extension_ui_request", id: "prefill", method: "set_editor_text", text: "  local draft  " });
+    return respond(command, { agentInvoked: false });
+  }
   if (command.type === "fixture_hold") {
     holdModelType = command.command;
     return;
@@ -675,6 +681,31 @@ afterEach(async () => {
 });
 
 describe("Core extensions over ACP", () => {
+  it.each([undefined, 1, 2])("negotiates prompt suggestions with client version %s", async (version) => {
+    const directory = await fakeOmp("model-config", "success", "suggestions");
+    const previousPath = process.env.PATH;
+    process.env.PATH = [directory, dirname(process.execPath)].join(delimiter);
+    const visible: unknown[] = [];
+    const client = harness(syntheticSpawn(directory), undefined, (frame) => {
+      if (frame.method) visible.push({ method: frame.method, params: frame.params });
+    });
+    try {
+      const clientCapabilities = version ? { _meta: { lody: { promptSuggestions: { version } } } } : {};
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities });
+      const { sessionId } = await client.request<acp.NewSessionResponse>("session/new", { cwd: directory, mcpServers: [] });
+      await expect(client.request("session/prompt", {
+        sessionId, prompt: [{ type: "text", text: "/fixture" }],
+      })).resolves.toEqual({ stopReason: "end_turn" });
+      expect(visible).toEqual(version === 1 ? [{
+        method: "_lody/session/prompt_suggestion",
+        params: { sessionId, suggestionId: "prefill", result: { type: "completed", text: "  local draft  " } },
+      }] : []);
+    } finally {
+      restorePath(previousPath);
+      await client.close();
+    }
+  });
+
   it("queries rate limits before and after selection and clears the full snapshot on a model change", async () => {
     const directory = await fakeOmp("model-config", "success", "rate-limits");
     const previousPath = process.env.PATH;

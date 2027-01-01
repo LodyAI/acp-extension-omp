@@ -2,7 +2,7 @@ import { stat } from "node:fs/promises";
 import type * as acp from "@agentclientprotocol/sdk";
 import { basename } from "node:path";
 import { z } from "zod";
-import { SessionUsageAccumulator, type LodySessionActivityUpdate, type LodySubagentEvent, type SessionUsageUpdate } from "acp-extension-core";
+import { SessionUsageAccumulator, type LodyPromptSuggestion, type LodySessionActivityUpdate, type LodySubagentEvent, type SessionUsageUpdate } from "acp-extension-core";
 
 import {
   goalAction, goalSnapshot, readGoal, verifyGoal,
@@ -25,6 +25,7 @@ import { OmpRpcTransport, OmpUnsupportedCommand, type OmpStream } from "./rpc-tr
 export type OmpHost = DialogHost & {
   update(notification: acp.SessionNotification): Promise<void>;
   usage(usage: SessionUsageUpdate): void | Promise<void>;
+  suggestion?(value: LodyPromptSuggestion): void | Promise<void>;
   rateLimits?(value: RateLimitsUpdate): void | Promise<void>;
   steerApplied?(value: LodySteerApplied): void | Promise<void>;
   activity?(level: LodySessionActivityUpdate): void | Promise<void>;
@@ -67,6 +68,11 @@ const ompStateSchema = z.object({
 const leaseReport = z.object({ held: z.array(z.string()), unknown: z.array(z.string()) });
 const sessionIdentitySchema = z.object({ sessionFile: z.string().min(1) });
 const sessionTitleSchema = z.object({ sessionName: z.string().min(1) });
+const editorPrefill = z.strictObject({
+  type: z.literal("extension_ui_request"), method: z.literal("set_editor_text"),
+  id: z.string().max(256).refine((value) => !!value.trim()), text: z.string().max(16_384),
+  sessionId: z.string().min(1).optional(), sessionFile: z.string().min(1).optional(),
+});
 const explicitRenamePrefix = /^\/rename(?=\s)/u;
 const nativeTitleControlCharacters = /[\x00-\x1f\x7f-\x9f]/g;
 const nativeTitleSpaces = / +/g;
@@ -99,6 +105,7 @@ type ActivePrompt = {
   outcome?: "completed" | "aborted" | "error";
   textMessageKey?: string;
   submittedText?: string;
+  suggestion?: LodyPromptSuggestion;
   userEvidence?: string;
   assistantEvidence?: string;
   cutChecked?: boolean;
@@ -269,6 +276,8 @@ export class OmpRpcConnection {
   private readonly seenBackgroundCalls = new Set<string>();
   private readonly seenTaskCalls = new Set<string>();
   private readonly seenTurnMessages = new Set<string>();
+  private readonly seenUiIds = new Set<string>();
+  private acceptUnscopedDrafts = false;
   private readonly issuedTurns = new Set<string>();
   private readonly childHistory = new SubagentHistory();
   private sessionId = "";
@@ -320,7 +329,7 @@ export class OmpRpcConnection {
     const startupModel = this.startupModel(request._meta);
     this.sessionChanging = true;
     try {
-      this.invalidateSession();
+      this.invalidateSession("single");
       const result = await this.rpc.request("new_session");
       if (this.cancelled(result)) throw new Error("OMP cancelled session creation");
       return await this.prepareSession(await this.readState(), startupModel);
@@ -712,7 +721,8 @@ export class OmpRpcConnection {
             ? (result as Record<string, unknown>)
             : {};
         if (!hasOwn(record, "status") && !hasOwn(record, "sessionSettled")) {
-          if (!active.promptResultReceived) await this.finishPrompt(active, { status: "completed" });
+          // Return the owned result immediately. EOF must reject it even during a stalled host write.
+          if (!active.promptResultReceived) void this.finishPrompt(active, { status: "completed" });
         } else {
           applyCurrentPromptSettlement(
             active,
@@ -892,7 +902,7 @@ export class OmpRpcConnection {
     if (this.active || this.sessionChanging || this.goalChanging || this.cancellationInFlight) throw new Error("OMP work is still active");
     this.sessionChanging = true;
     try {
-      this.invalidateSession();
+      this.invalidateSession("single");
       return await this.prepareSession(await this.switchSession(nativeSession), startupModel);
     } finally {
       this.sessionChanging = false;
@@ -1116,7 +1126,9 @@ export class OmpRpcConnection {
     this.manualCompaction = undefined;
   }
 
-  private invalidateSession(): void {
+  private invalidateSession(next?: "single"): void {
+    // A failed selection may have switched files. A cold fork opens more than one.
+    this.acceptUnscopedDrafts = next === "single" && this.pristine;
     // A failed switch may still have selected a file. Its directory is never a cold-read anchor.
     this.pristine = false;
     this.limits.retire();
@@ -1148,7 +1160,24 @@ export class OmpRpcConnection {
     this.seenTaskCalls.add(frame.toolCallId);
   }
 
+  private prefill(frame: Record<string, unknown>): void {
+    if (typeof frame.id !== "string" || frame.id.length > 256 || this.seenUiIds.has(frame.id)) return;
+    this.seenUiIds.add(frame.id);
+    const active = this.active;
+    if (!this.ready || !this.nativeSessionId || !this.sessionId || !active || active.goal ||
+      active.abortState || active.commandFailure || active.completion || active.terminal?.sessionSettled ||
+      active.sessionFile !== this.sessionId || this.sessionChanging) return;
+    const hint = editorPrefill.safeParse(frame).data;
+    if (!hint || (hint.sessionFile !== undefined && hint.sessionFile !== this.sessionId) ||
+      (hint.sessionId !== undefined && hint.sessionId !== this.nativeSessionId && hint.sessionId !== this.sessionId) ||
+      (!hint.sessionFile && !hint.sessionId && !this.acceptUnscopedDrafts)) return;
+    active.suggestion = {
+      sessionId: this.sessionId, suggestionId: hint.id, result: { type: "completed", text: hint.text },
+    };
+  }
+
   private event(frame: Record<string, unknown>): void {
+    if (this.host.suggestion && frame.type === "extension_ui_request") this.prefill(frame);
     // Only the verified final state may anchor events between its reply and activation.
     if (this.activationFrames && typeof frame.type === "string" &&
       /^(?:agent_start|agent_end|session_settled|(?:auto_retry|manual_compaction|auto_compaction)_(?:start|end)|tool_execution_(?:start|end|update))$/.test(frame.type)) {
@@ -1493,6 +1522,29 @@ export class OmpRpcConnection {
     return false;
   }
 
+  private async publishSuggestion(active: ActivePrompt, draft: LodyPromptSuggestion): Promise<void> {
+    const send = this.host.suggestion;
+    if (!send) return;
+    const raw = await this.rpc.optionalSnapshot("get_state").catch(() => undefined);
+    if (this.active !== active || active.sessionFile !== this.sessionId || this.failure ||
+      !raw || typeof raw !== "object") return;
+    if (("sessionFile" in raw && raw.sessionFile !== this.sessionId) ||
+      ("sessionId" in raw && raw.sessionId !== this.nativeSessionId)) {
+      this.invalidateSession();
+      absorbPromptOutcome(active, "error");
+      return;
+    }
+    if (!("sessionFile" in raw && "sessionId" in raw) || active.abortState || active.commandFailure ||
+      active.outcome !== "completed") return;
+    this.enqueueNotification(() => {
+      // A preceding write can keep the draft queued across Stop, invalidation or EOF.
+      if (this.failure || this.active !== active || active.sessionFile !== this.sessionId ||
+        active.generation !== this.sessionGeneration || active.abortState || active.commandFailure ||
+        active.outcome !== "completed" || active.terminal?.sessionSettled === false) return;
+      return send(draft);
+    });
+  }
+
   private async publishCut(active: ActivePrompt, user: string, assistant: string): Promise<void> {
     try {
       const file = active.sessionFile;
@@ -1531,6 +1583,14 @@ export class OmpRpcConnection {
         active.userEvidence && active.assistantEvidence) {
         active.cutChecked = true;
         await this.publishCut(active, active.userEvidence, active.assistantEvidence);
+        continue;
+      }
+      if (active.suggestion && !active.abortState && !active.commandFailure && identityVerified &&
+        active.outcome === "completed" && active.terminal?.sessionSettled !== false &&
+        (active.admitted || active.localHandled)) {
+        const draft = active.suggestion;
+        active.suggestion = undefined;
+        await this.publishSuggestion(active, draft);
         continue;
       }
       break;

@@ -1,6 +1,6 @@
 import { basename } from "node:path";
 import { appendFile, link, mkdir, readFile, realpath, symlink, truncate } from "node:fs/promises";
-import { isLodySubagentEvent, type RateLimitsUpdate, type LodySteerRequest, type LodySessionActivityUpdate, type LodySessionMeta, type LodySubagentEvent } from "acp-extension-core";
+import { isLodyPromptSuggestion, type LodyPromptSuggestion, isLodySubagentEvent, type RateLimitsUpdate, type LodySteerRequest, type LodySessionActivityUpdate, type LodySessionMeta, type LodySubagentEvent } from "acp-extension-core";
 import type { OmpHost } from "../src/connection.js";
 import type { DialogHost } from "../src/dialogs.js";
 import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
@@ -54,7 +54,7 @@ type Peer = {
   exited: Promise<void>;
 };
 
-function peer(dialogs: DialogHost & Pick<OmpHost, "activity" | "subagentEvent" | "steerApplied" | "rateLimits"> = {}): Peer {
+function peer(dialogs: DialogHost & Pick<OmpHost, "activity" | "subagentEvent" | "steerApplied" | "rateLimits" | "suggestion"> = {}): Peer {
   let output!: ReadableStreamDefaultController<Uint8Array>;
   let closed = false;
   const received: Record<string, unknown>[] = [];
@@ -723,6 +723,211 @@ describe("OMP RPC connection", () => {
         await expect(read(path)).rejects.toThrow(mode === "invalidated" ? "identity" : "history is unavailable");
         expect(p.updates).toEqual([]);
       });
+    });
+  });
+
+  describe("Core prompt suggestions", () => {
+    type Frame = Record<string, unknown>;
+    const create = { cwd: "/work", mcpServers: [] };
+    const draft = (id = "request", text = "draft") => ({ type: "extension_ui_request", method: "set_editor_text", id, text });
+    function setup(send?: (hint: LodyPromptSuggestion) => Promise<void>) {
+      const hints: LodyPromptSuggestion[] = [];
+      const p = peer({ suggestion: (hint) => { hints.push(hint); return send?.(hint); } });
+      peers.push(p);
+      p.emit({ type: "ready" });
+      p.onCommand("set_subagent_subscription", (c) => p.reply(c, { level: c.level }));
+      const run = (frames: Frame[], mode = "completed") => {
+        p.setPrompt((c) => {
+          const ack = { type: "response", command: "prompt", id: c.id, success: true };
+          if (mode === "local") p.emitBatch([...frames, { ...ack, data: { agentInvoked: false } }]);
+          else p.emitBatch([ack, ...frames, {
+            type: "prompt_result", id: c.id, status: mode, agentInvoked: true, sessionSettled: true,
+          }]);
+        });
+        return p.connection.prompt({ sessionId: p.state.sessionFile, prompt: [{ type: "text", text: "ordinary" }] });
+      };
+      return { p, run, hints };
+    }
+
+    it.each(["", "  keep\n  all whitespace  ", "/rename as a draft", "你".repeat(16_384)])(
+      "preserves the final prefill verbatim without submitting it or creating a reply %#", async (text) => {
+        const { p, run, hints } = setup();
+        const { sessionId } = await p.connection.newSession(create);
+        await expect(run([draft("earlier"), draft("final", text), draft("final", "duplicate")], "local"))
+          .resolves.toEqual({ stopReason: "end_turn" });
+        expect(hints).toEqual([{ sessionId, suggestionId: "final", result: { type: "completed", text } }]);
+        expect(isLodyPromptSuggestion(hints[0])).toBe(true);
+        expect(p.updates).toEqual([]);
+        expect(p.usages).toEqual([]);
+        expect(p.received.filter((c) => c.type === "prompt" || c.type === "extension_ui_response" ||
+          c.type === "set_session_name").map((c) => c.message)).toEqual(["ordinary"]);
+        await run([draft("earlier"), draft("final")]);
+        expect(hints).toHaveLength(1);
+      },
+    );
+
+    it.each([
+      { id: " " }, { id: "x".repeat(257) }, { text: null }, { text: "x".repeat(16_385) },
+      { parentToolCallId: "nested" }, { subagentId: "child" }, { parentTaskId: "task" }, { secret: true },
+      { sessionId: "wrong" }, { sessionFile: "wrong" }, { sessionId: null }, { method: "notify" },
+      { method: "setTitle" }, { approval: true }, { sourceTurnId: "untrusted" },
+    ])("ignores malformed, foreign or unrelated prefill frames and their replays %#", async (extra) => {
+      const { p, run, hints } = setup();
+      await p.connection.newSession(create);
+      await run([{ ...draft(), ...extra }]);
+      if (!("id" in extra)) await run([draft()]);
+      expect(hints).toEqual([]);
+    });
+
+    it("keeps an editor form separate and remembers ignored UI IDs across preparation and idle gaps", async () => {
+      const { p, run, hints } = setup();
+      p.onCommand("extension_ui_response", () => {});
+      p.emit(draft("before"));
+      p.setSessionChange((c) => { p.emit(draft("during")); p.reply(c, { cancelled: false }); });
+      await p.connection.newSession(create);
+      p.emit(draft("idle"));
+      await p.connection.getRateLimits({}); // Cross the RPC reader while no prompt is active.
+      await run([
+        draft("before"), draft("during"), draft("idle"),
+        { type: "extension_ui_request", method: "editor", id: "editor", title: "Edit", prefill: "private" },
+        draft("editor"),
+      ]);
+      expect(hints).toEqual([]);
+      expect(p.received.filter((c) => c.type === "extension_ui_response")).toMatchObject([{ id: "editor", cancelled: true }]);
+    });
+
+    it.each(["failed", "switch", "cold-fork"])("rejects ambiguous unscoped suggestions after a %s selection", async (first) => {
+      const { p, run, hints } = setup();
+      if (first === "cold-fork") {
+        const cwd = await mkdtemp(join(tmpdir(), "omp-draft-"));
+        directories.push(cwd);
+        const source = p.state.sessionFile = join(cwd, "parent.jsonl");
+        const target = join(cwd, "child.jsonl");
+        await Promise.all([source, target].map((file) => writeFile(file, '{"type":"session"}\n')));
+        p.setFork((c) => {
+          p.state.sessionFile = target;
+          p.state.sessionId = "child";
+          p.reply(c, { cancelled: false });
+        });
+        await p.connection.forkSession({ cwd, sessionId: source, mcpServers: [] });
+      } else {
+        if (first === "failed") {
+          p.setSessionChange((c) => p.reply(c, { cancelled: true }));
+          await expect(p.connection.newSession(create)).rejects.toThrow("cancelled");
+          p.setSessionChange((c) => p.reply(c, { cancelled: false }));
+        } else {
+          await p.connection.newSession(create);
+        }
+        p.state.sessionFile = "/tmp/next.jsonl";
+        p.state.sessionId = "next";
+        await p.connection.newSession(create);
+      }
+      await run([draft("late")]);
+      expect(hints).toEqual([]);
+      await run([{ ...draft("bound"), sessionId: p.state.sessionId, sessionFile: p.state.sessionFile }]);
+      expect(hints).toEqual([{ sessionId: p.state.sessionFile, suggestionId: "bound", result: { type: "completed", text: "draft" } }]);
+    });
+
+    it.each(["aborted", "error"])("drops an advisory draft if the prompt ends with %s", async (outcome) => {
+      const { p, run, hints } = setup();
+      await p.connection.newSession(create);
+      const answer = run([draft()], outcome);
+      if (outcome === "error") await expect(answer).rejects.toThrow();
+      else await expect(answer).resolves.toEqual({ stopReason: "cancelled" });
+      expect(hints).toEqual([]);
+    });
+
+    it.each(["sessionFile", "sessionId"])("invalidates a conflicting %s instead of publishing on the wrong file", async (key) => {
+      const { p, run, hints } = setup();
+      await p.connection.newSession(create);
+      p.setState((c) => p.reply(c, { [key]: "wrong" }));
+      await expect(run([draft()])).rejects.toThrow();
+      await expect(run([])).rejects.toThrow("identity");
+      expect(hints).toEqual([]);
+    });
+
+    it.each(["missing", "rejected"])("suppresses drafts without breaking a prompt if identity evidence is %s", async (mode) => {
+      const { p, run, hints } = setup();
+      await p.connection.newSession(create);
+      p.setState((c) => mode === "missing" ? p.reply(c, { sessionId: p.state.sessionId })
+        : p.emit({ type: "response", id: c.id, command: "get_state", success: false }));
+      await expect(run([draft()])).resolves.toEqual({ stopReason: "end_turn" });
+      expect(hints).toEqual([]);
+    });
+
+    it.each(["completed", "local"])("rejects a %s prompt on EOF during suggestion delivery", async (mode) => {
+      const sending = deferred<void>();
+      const release = deferred<void>();
+      const { p, run, hints } = setup(async () => { sending.resolve(); await release.promise; });
+      await p.connection.newSession(create);
+      const result = run([draft()], mode);
+      await sending.promise;
+      expect(hints).toHaveLength(1);
+      await expect(run([])).rejects.toThrow("active");
+      p.close();
+      await expect(result).rejects.toThrow("closed");
+      release.resolve();
+    });
+
+    it.each(["stop", "eof"])("revokes a queued local suggestion on %s during an earlier write", async (mode) => {
+      const { p, run, hints } = setup();
+      const { sessionId } = await p.connection.newSession(create);
+      const sending = deferred<void>();
+      const release = deferred<void>();
+      const released = deferred<void>();
+      p.setUpdate(async () => { sending.resolve(); await release.promise; released.resolve(); });
+      p.setState((c) => p.emitBatch([
+        { type: "message_update", messageId: "late", message: { role: "assistant" },
+          assistantMessageEvent: { type: "text_delta", delta: "earlier output" } },
+        { type: "response", id: c.id, command: "get_state", success: true, data: p.state },
+      ]));
+      const response = run([draft()], "local");
+      void response.catch(() => {});
+      try {
+        await sending.promise;
+        if (mode === "eof") {
+          p.close();
+          await expect(response).rejects.toThrow("closed");
+        } else {
+          const cancelled = p.connection.cancel({ sessionId });
+          release.resolve();
+          await cancelled;
+          await expect(response).resolves.toEqual({ stopReason: "cancelled" });
+        }
+      } finally {
+        release.resolve();
+        await released.promise;
+      }
+      expect(hints).toEqual([]);
+    });
+
+    it("discards the staged prefill when Stop races a nominally successful result", async () => {
+      const { p, hints } = setup();
+      const { sessionId } = await p.connection.newSession(create);
+      const written = deferred<void>();
+      let ticket: unknown;
+      p.setPrompt((c) => {
+        ticket = c.id;
+        p.reply(c);
+        p.emit(draft());
+        written.resolve();
+      });
+      p.setAbort((c) => {
+        p.reply(c);
+        p.emit({ type: "prompt_result", id: ticket, status: "completed", agentInvoked: true, sessionSettled: true });
+      });
+      const result = p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "fixture" }] });
+      await written.promise;
+      await p.connection.cancel({ sessionId });
+      await expect(result).resolves.toEqual({ stopReason: "end_turn" });
+      expect(hints).toEqual([]);
+    });
+
+    it("closes on a failed suggestion write", async () => {
+      const { p, run } = setup(async () => { throw new Error("private"); });
+      await p.connection.newSession(create);
+      await expect(run([draft()])).rejects.toThrow("closed");
+      expect(p.failures.map((error) => error.message)).toEqual(["OMP RPC connection closed"]);
     });
   });
 
@@ -3412,8 +3617,8 @@ describe("OMP RPC connection", () => {
 
   describe("native fork ownership", () => {
     const id = "01a99db9-79b8-71f9-8458-9ec11f6d6ecf";
-    async function fixture() {
-      const p = peer();
+    async function fixture(suggestion?: OmpHost["suggestion"]) {
+      const p = peer({ suggestion });
       peers.push(p);
       const cwd = await mkdtemp(join(tmpdir(), "omp-owner-"));
       directories.push(cwd);
@@ -3448,8 +3653,8 @@ describe("OMP RPC connection", () => {
         return update.sessionUpdate === "session_info_update" && turnId ? [turnId] : [];
       });
       const point = (turnId: unknown) => ({ _meta: { lody: { forkAtTurn: { version: 1, turnId } } } });
-      async function prepared() {
-        const f = await fixture();
+      async function prepared(suggestion?: OmpHost["suggestion"]) {
+        const f = await fixture(suggestion);
         const { p, request, fork } = f;
         p.emit({ type: "ready" });
         p.onCommand("set_subagent_subscription", (c) => p.reply(c, { level: c.level }));
@@ -3460,6 +3665,9 @@ describe("OMP RPC connection", () => {
           p.setPrompt((command) => {
             p.reply(command);
             p.emitBatch([
+              ...(suggestion ? [{
+                type: "extension_ui_request", id: "draft", method: "set_editor_text", text: "private",
+              }] : []),
               { type: "message_end", messageId: "msg-1", message: mode === "other prompt" ? { ...user, content: "different" } : user },
               { type: "message_update", messageId: "msg-2", message: { role: "assistant" },
                 assistantMessageEvent: { type: "text_delta", delta: "first reply" } },
@@ -3472,6 +3680,27 @@ describe("OMP RPC connection", () => {
         };
         return { ...f, prompt };
       }
+
+      it.each(["identity", "write", "normal"])(
+        "keeps prompt suggestions behind cut verification and delivery (%s)", async (mode) => {
+          const order: string[] = [];
+          const { p, prompt } = await prepared(() => { order.push("suggestion"); });
+          p.setUpdate(async ({ update }) => {
+            if (update.sessionUpdate !== "session_info_update") return;
+            if (mode === "write") throw new Error("failed cut");
+            order.push("cut");
+          });
+          if (mode === "identity") {
+            let entriesRead = false;
+            p.onCommand("get_entries", (c) => { entriesRead = true; p.reply(c, initial); });
+            p.setState((c) => p.reply(c, { ...p.state, isSettled: true,
+              ...(entriesRead ? { sessionId: "different" } : {}) }));
+          }
+          if (mode === "normal") await expect(prompt()).resolves.toEqual({ stopReason: "end_turn" });
+          else await expect(prompt()).rejects.toThrow();
+          expect(order).toEqual(mode === "normal" ? ["cut", "suggestion"] : []);
+        },
+      );
 
       it("uses the same source-scoped cut after a live turn and replay, then verifies the native fork", async () => {
         const { p, request, fork, prompt } = await prepared();
