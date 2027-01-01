@@ -7,6 +7,10 @@ import { constants, tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { Duplex, PassThrough } from "node:stream";
 import { ndJsonStream } from "@agentclientprotocol/sdk";
+import {
+  LODY_EXTENSION_METHODS as methods, type LodyClientExtensionCapabilities,
+  type LodyExtensionCapabilities, type LodyExtensionRequestMap,
+} from "acp-extension-core";
 import type * as acp from "@agentclientprotocol/sdk";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import packageJson from "../package.json" with { type: "json" };
@@ -799,6 +803,28 @@ describe.skipIf(process.platform === "win32")("Core title-marker archive over AC
     return { client, capability, state, log, target, commands, writes, pending: pending.promise, respond: () => respond(true) };
   }
 
+  it("keeps each Core capability conditional while supporting the whole set on a paired, negotiated client", async () => {
+    const { client, commands, writes } = await fixture();
+    try {
+      const offered = {
+        promptSuggestions: { version: 1 }, subagentEvents: { version: 1 },
+        elicitation: { version: 1, answerNotes: true }, mcpApps: { version: 1 },
+      } satisfies Required<LodyClientExtensionCapabilities>;
+      const response = await client.request<acp.InitializeResponse>("initialize", {
+        protocolVersion: 1, clientCapabilities: { _meta: { lody: offered } },
+      });
+      const all = {
+        ...commonLody, worktreeProject: { version: 1 }, mcpApps: { version: 1 },
+        sessionArchive: { version: 1, mode: "title-marker" },
+      } satisfies Record<keyof LodyExtensionCapabilities, unknown>;
+      expect(response.agentCapabilities?._meta?.lody).toEqual(all);
+      expect(response.agentCapabilities?.mcpCapabilities).toEqual({ acp: true });
+      expect(response.agentCapabilities).not.toHaveProperty("loadSession");
+      expect(commands).toEqual(["get_state"]);
+      expect(writes).toEqual([]);
+    } finally { await client.close(); }
+  });
+
   it("never starts an archive process or enables either method by default", async () => {
     vi.stubEnv("ACP_OMP_ARCHIVE", undefined);
     let launched = false;
@@ -912,6 +938,34 @@ describe.skipIf(process.platform === "win32")("Core title-marker archive over AC
 });
 
 describe("Core extensions over ACP", () => {
+  it("routes each Core request through its own admission checks before starting a default runtime", async () => {
+    vi.stubEnv("ACP_OMP_ARCHIVE", undefined);
+    let started = false;
+    const client = harness(() => { started = true; throw new Error("unexpected OMP launch"); });
+    try {
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+      const expected = {
+        [methods.sessionArchive]: -32600, [methods.sessionUnarchive]: -32600,
+        [methods.mcpAppsLoad]: -32600, [methods.mcpAppsResourceRead]: -32600, [methods.mcpAppsToolCall]: -32600,
+        [methods.subagentsList]: -32602, [methods.subagentsCancel]: -32602, [methods.subagentsOutput]: -32602,
+        [methods.sessionHistoryRead]: -32602, [methods.sessionGoal]: -32602,
+        [methods.sessionSteer]: { outcome: "failed" }, [methods.rateLimitsGet]: { rateLimits: [] },
+      } satisfies { [K in keyof LodyExtensionRequestMap]: number | LodyExtensionRequestMap[K]["result"] };
+      for (const [method, result] of Object.entries(expected)) {
+        const reply = client.request(method, {});
+        if (typeof result === "number") await expect(reply).rejects.toMatchObject({ code: result });
+        else await expect(reply).resolves.toEqual(result);
+      }
+      for (const sessionId of ["relative.jsonl", join(process.cwd(), "invalid\0name.jsonl")]) {
+        await expect(client.request(methods.sessionHistoryRead, { sessionId })).rejects.toMatchObject({ code: -32602 });
+      }
+      for (const method of ["_lody/unsupported", "__proto__", "constructor", methods.sessionUsageUpdate]) {
+        await expect(client.request(method, {})).rejects.toMatchObject({ code: -32601 });
+      }
+      expect(started).toBe(false);
+    } finally { await client.close(); vi.unstubAllEnvs(); }
+  });
+
   it.each([undefined, 1, 2])("negotiates prompt suggestions with client version %s", async (version) => {
     const directory = await fakeOmp("model-config", "success", "suggestions");
     const previousPath = process.env.PATH;

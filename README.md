@@ -11,13 +11,14 @@ does not bundle OMP, inspect credentials, or persist user session data.
 运行记录见 `TESTING.md`。
 `npm run check` 中的合成回归测试不使用 OMP，
 也不与任何证据行绑定；其中一项 stdout-EOF 用例和八项适配器进程用例
-仅在 POSIX 上运行，在 Windows 上跳过。不修改任何生产环境的
+以及依赖本地文件身份与匿名管道的用例仅在 POSIX 上运行，在 Windows 上跳过。不修改任何生产环境的
 运行时清单。
 
 发布前，必须通过稳定版本矩阵（Release 1 的平台范围只有 macOS arm64，其他系统未验证、不声称支持）、
 独立维护者审核、可复现的运行时归档、公开校验和回读以及 Lody
-端到端验收。这些门禁记录在 `TESTING.md` 和
-`RELEASE.md` 中；已宣告 Lody usage、sessionTitle、promptSuggestions、rateLimits、compaction、goal、subagents、subagentEvents、tasks.background、tasks.scheduled、sessionActivity、steering、sessionHistory、forkAtTurn、可用平台上的 worktreeProject、协商后的 mcpApps、显式配对后的 sessionArchive、resume、fork 和图片能力，load 能力宣告仍保持禁用。
+端到端验收。这些门禁记录在 `TESTING.md` 和 `RELEASE.md` 中。
+[Core 0.4.0 接口表](COMPATIBILITY.md) 列出每项能力的启用条件和对应 PR。
+当前入口使用 ACP v1，宣告 resume、fork 和图片，标准 load 能力宣告仍保持禁用。
 
 改这个仓库的 agent 先读 `AGENTS.md`。能力与发布边界仍以 `README.md`、
 `COMPATIBILITY.md`、`TESTING.md`、`RELEASE.md`、`MIGRATION.md` 为准；

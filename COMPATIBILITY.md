@@ -4,6 +4,41 @@ Status: repository candidate; no production OMP version is declared supported ye
 
 历史运行与静态审查记录的时态、引用位置及证据限制更正，见 [012.015](docs-ai/012-remaining-v1-gates/015-factual-corrections.md)；该修订不新增兼容性或发布声明。
 
+## Core 0.4.0 接口覆盖
+
+对照 [Core 0.4.0](https://github.com/LodyAI/acp-extension-core/tree/9fc8d81d3bcda55a731d8ceea297b195f09b3109)
+的导出类型。[#50](https://github.com/LodyAI/acp-extension-omp/pull/50) 升级依赖和锁文件。适配器按 12 个请求和 6 个通知核对入口。
+表中列出 16 个可声明的能力键，实际初始化仍取决于平台、客户端和原生端条件。
+协议方法、会话配置和使用方式见 [README](README.md)，实测范围见 [TESTING](TESTING.md)。
+
+| 能力 | 行为和前提 | PR |
+| --- | --- | --- |
+| `usage` | 终端助手消息，按 Core 记账范围累计和修正。缺失的费用保持未知 | [#47](https://github.com/LodyAI/acp-extension-omp/pull/47)、[#50](https://github.com/LodyAI/acp-extension-omp/pull/50) |
+| `compaction` | 原生压缩和自动重试生命周期 | [#52](https://github.com/LodyAI/acp-extension-omp/pull/52) |
+| `goal` | 设置和继续经提示启动工作。暂停和清除也可在运行中控制 | [#53](https://github.com/LodyAI/acp-extension-omp/pull/53) |
+| `subagents` | 原生名单和运行身份经核对后，支持列出、取消和读取输出 | [#56](https://github.com/LodyAI/acp-extension-omp/pull/56) |
+| `subagentEvents` | 双端协商后订阅子运行的快照、进度和输出 | [#57](https://github.com/LodyAI/acp-extension-omp/pull/57) |
+| `sessionHistory` | 当前分支回放，新连接可只读同项目的本地 v3 文件 | [#58](https://github.com/LodyAI/acp-extension-omp/pull/58) |
+| `forkAtTurn` | 只接受可复核的轮次切点。源文件由其他进程持有时拒绝 | [#51](https://github.com/LodyAI/acp-extension-omp/pull/51)、[#59](https://github.com/LodyAI/acp-extension-omp/pull/59) |
+| `tasks` | 后台命令和定时提示登记。未确认触发、调度或唤醒 | [#60](https://github.com/LodyAI/acp-extension-omp/pull/60)、[#73](https://github.com/LodyAI/acp-extension-omp/pull/73) |
+| `sessionActivity` | 运行、等待交互、空闲以及可唤醒的后台任务数 | [#61](https://github.com/LodyAI/acp-extension-omp/pull/61) |
+| `steering` | 对当前轮使用请求通道，插入纯文本并在原生应用后确认 | [#62](https://github.com/LodyAI/acp-extension-omp/pull/62) |
+| `rateLimits` | 查询及推送原生已观察到的限额。无证据时返回空列表 | [#63](https://github.com/LodyAI/acp-extension-omp/pull/63) |
+| `promptSuggestions` | 协商后只转发原生编辑器建议 | [#64](https://github.com/LodyAI/acp-extension-omp/pull/64) |
+| `sessionTitle` | 首轮可核实时生成标题，保留用户命名 | [#65](https://github.com/LodyAI/acp-extension-omp/pull/65) |
+| `worktreeProject` | POSIX 上核对同一 Git 项目和实际文件归属 | [#66](https://github.com/LodyAI/acp-extension-omp/pull/66) |
+| `mcpApps` | 双端协商及宿主 ACP 工具。支持加载、读资源、按原调用访问工具 | [#70](https://github.com/LodyAI/acp-extension-omp/pull/70) |
+| `sessionArchive` | 显式配对后使用原生标题标记归档和撤销，默认关闭 | [#74](https://github.com/LodyAI/acp-extension-omp/pull/74) |
+
+标准 ACP 及其他 Core 元数据另有单次审批和表单（[#54](https://github.com/LodyAI/acp-extension-omp/pull/54)、[#55](https://github.com/LodyAI/acp-extension-omp/pull/55)）、
+启动配置及布尔计划模式（[#67](https://github.com/LodyAI/acp-extension-omp/pull/67)）、回复阶段和运行提示（[#68](https://github.com/LodyAI/acp-extension-omp/pull/68)、[#69](https://github.com/LodyAI/acp-extension-omp/pull/69)）、
+原生大帧和生成图片（[#71](https://github.com/LodyAI/acp-extension-omp/pull/71)、[#72](https://github.com/LodyAI/acp-extension-omp/pull/72)）。OMP 表单没有可独立回传的选项附注，
+不把自定义答案当附注。未观察到原生 Cron 或 ScheduleWakeup 工具时不发这些工具标识。
+
+现有原版工作保留了模型发现夹具（[#45](https://github.com/LodyAI/acp-extension-omp/pull/45)）、输入校验（[#46](https://github.com/LodyAI/acp-extension-omp/pull/46)）、
+用量修正（[#47](https://github.com/LodyAI/acp-extension-omp/pull/47)）和原版 RPC 观察与串行对照（[#48](https://github.com/LodyAI/acp-extension-omp/pull/48)、[#49](https://github.com/LodyAI/acp-extension-omp/pull/49)）。
+当前实现使用 ACP v1。原生 RPC 的分块协议与 ACP 的版本各自独立。
+
 ## Version matrix
 
 | OMP version | Role | Required evidence | Current state |
@@ -17,17 +52,18 @@ Status: repository candidate; no production OMP version is declared supported ye
 | 18.12.5 | Historical, former Previous stable target (2026-10-25) | Same V1 suite | Official `omp-darwin-arm64` asset 197,113,888 bytes, SHA-256 `5e50df9879de9165d5c6df5e48bb5d038737270013cd849e189da7774fb7368b`. Not installed or tested; the historical regression row remains incomplete |
 | 18.18.1 | 历史证据，原 Latest stable 目标（2026-11-09） | 同一 V1 套件及 schema/behavior 差异核对 | [官方发布](https://github.com/can1357/oh-my-pi/releases/tag/v18.18.1)，2026-11-08T00:25:06Z 发布，非 draft/prerelease。Homebrew 字节与官方 `omp-darwin-arm64` 一致：220,595,344 字节，SHA-256 `ce80099f10c5ea4367523767230cb5b920f30cc139b9cf8758c1cc4b2f1f9409`。当时的候选工作树在 macOS arm64 / Node 26.13.0 上通过 smoke/contract 和真实启动模型选择；源码身份、静态核对及证据边界见 `TESTING.md` 与 `docs-ai/018-startup-session-config/001-action.md`。不是干净 tag 或完整平台矩阵。已不是当前目标 |
 | 18.18.0 | 历史，原 Previous stable 目标（2026-11-09） | 同一 V1 套件 | [官方发布](https://github.com/can1357/oh-my-pi/releases/tag/v18.18.0)，2026-11-07T01:49:16Z 发布，非 draft/prerelease。官方 `omp-darwin-arm64` 资产：220,479,632 字节，SHA-256 `0adae2a341a1e6840b00c96ce0b1c9d2e0257b1ea6782e4302e17b717a6ffb0a`。未安装、未测试；该历史回归行保持不完整 |
-| Latest stable | 当前适配目标 | 同一 V1 套件及 schema/behavior 差异核对 | 截至 2026-11-15 为 18.20.2（[官方发布](https://github.com/can1357/oh-my-pi/releases/tag/v18.20.2)，2026-11-14T20:08:51Z 发布，非 draft/prerelease）。Homebrew 字节与官方 `omp-darwin-arm64` 一致：224,277,648 字节，SHA-256 `e2de0974ce581bfcf2044ea795c712fa240fdf8304f7bdb4b3d81b154d2b57fc`。提交 `d6362de` 的干净导出经独立安装的 npm 归档在 macOS arm64 / Node 26.13.0 上通过 smoke、contract 和 `scripts/capability-probe.mjs`；18.18.1→18.20.2 只做了 RPC 合同文件子集的静态比对，尚无独立 reviewer 核对。源码身份和证据边界见 `TESTING.md` 的 18.20.2 记录。不是干净 tag 或完整平台矩阵 |
-| Previous stable | 上一稳定版回归目标 | 同一 V1 套件 | 截至 2026-11-15 为 18.20.1（[官方发布](https://github.com/can1357/oh-my-pi/releases/tag/v18.20.1)，2026-11-14T17:29:17Z 发布，非 draft/prerelease）。官方 `omp-darwin-arm64` 资产：224,046,224 字节，SHA-256 `2a080bfd790309001ea001140382a5850be284e984c2f8678a81a41a37e77490`。官方资产下载到隔离目录并核对摘要后，同一提交 `d6362de` 的归档在 macOS arm64 / Node 26.13.0 上通过 smoke、contract 和能力探针；见 `TESTING.md`。其他平台未验证 |
+| 18.20.2 | 历史证据，原 Latest stable 目标（2026-11-15） | 同一 V1 套件及 schema/behavior 差异核对 | 截至 2026-11-15 为 18.20.2（[官方发布](https://github.com/can1357/oh-my-pi/releases/tag/v18.20.2)，2026-11-14T20:08:51Z 发布，非 draft/prerelease）。Homebrew 字节与官方 `omp-darwin-arm64` 一致：224,277,648 字节，SHA-256 `e2de0974ce581bfcf2044ea795c712fa240fdf8304f7bdb4b3d81b154d2b57fc`。提交 `d6362de` 的干净导出经独立安装的 npm 归档在 macOS arm64 / Node 26.13.0 上通过 smoke、contract 和 `scripts/capability-probe.mjs`；18.18.1→18.20.2 只做了 RPC 合同文件子集的静态比对，尚无独立 reviewer 核对。源码身份和证据边界见 `TESTING.md` 的 18.20.2 记录。不是干净 tag 或完整平台矩阵 |
+| 18.20.1 | 历史证据，原 Previous stable 目标（2026-11-15） | 同一 V1 套件 | 截至 2026-11-15 为 18.20.1（[官方发布](https://github.com/can1357/oh-my-pi/releases/tag/v18.20.1)，2026-11-14T17:29:17Z 发布，非 draft/prerelease）。官方 `omp-darwin-arm64` 资产：224,046,224 字节，SHA-256 `2a080bfd790309001ea001140382a5850be284e984c2f8678a81a41a37e77490`。官方资产下载到隔离目录并核对摘要后，同一提交 `d6362de` 的归档在 macOS arm64 / Node 26.13.0 上通过 smoke、contract 和能力探针；见 `TESTING.md`。其他平台未验证 |
+| [19.9.1](https://github.com/can1357/oh-my-pi/releases/tag/v19.9.1) | Latest stable 开发验证（2027-01-01） | 同一 V1 套件及独立能力探针 | macOS arm64 上 smoke 和 contract 通过，跨进程活动源分叉未通过。尚未完成发布验收 |
+| [19.9.0](https://github.com/can1357/oh-my-pi/releases/tag/v19.9.0) | Previous stable 开发验证（2027-01-01） | 同一 V1 套件及独立能力探针 | 同上，版本与验证条件见 [测试记录](TESTING.md) |
 | Unknown/future | Probe only | Base RPC schema and each optional primitive | Do not infer compatibility from a higher version number |
 
 ## Runtime and release policy
 
 Version strings record evidence; they do not prove protocol compatibility.
-The candidate advertises Lody usage, automatic titles, worktree projects where supported, prompt suggestions, rate limits, compaction, goal, subagent control, negotiated subagent events, background and scheduled tasks, session activity, steering, read-only history and forkAtTurn, `sessionCapabilities.resume`,
-`sessionCapabilities.fork` and `promptCapabilities.image`. It withholds
-`loadSession` because that standard entry point does not replay history; explicit
-contract-runner calls still exercise that implementation path.
+除上表中的 Core 扩展，候选分支还宣告 `sessionCapabilities.resume`、
+`sessionCapabilities.fork` 和 `promptCapabilities.image`。标准 `session/load` 入口
+不回放历史，暂不宣告 `loadSession`。真实合同仍直接验证该路径。
 
 `scripts/contract.mjs` does not cover fork, images or `resource_link`. Every new
 OMP target row must also run `scripts/capability-probe.mjs` against that
