@@ -1,4 +1,6 @@
-import { stat } from "node:fs/promises";
+import { realpath, stat } from "node:fs/promises";
+import type { ArchiveAction, ArchiveChannel } from "./archive.js";
+import type { LodySessionArchiveRequest, LodySessionArchiveResponse } from "acp-extension-core";
 import type * as acp from "@agentclientprotocol/sdk";
 import { basename } from "node:path";
 import { z } from "zod";
@@ -16,7 +18,7 @@ import {
   type GoalAction, type GoalRequest, type NativeGoal,
 } from "./goals.js";
 import { completedTurn, messageEvidence, requestedCut, throughTurn } from "./cuts.js";
-import { activeHistory, coldHistory, defaultSessionName, historyUpdates, journal, verifyForkHistory, type Journal } from "./history.js";
+import { activeHistory, archiveDigest, coldHistory, defaultSessionName, historyUpdates, journal, verifyForkHistory, type Journal } from "./history.js";
 import { ScheduleCursor, schedules, type Schedules } from "./scheduled.js";
 import type { LodySessionHistoryReadRequest, LodySessionHistoryReadResponse } from "acp-extension-core";
 import { OmpSubagents, SubagentHistory } from "./subagents.js";
@@ -418,6 +420,42 @@ export class OmpRpcConnection {
     if (file && !nativeId) throw new Error("OMP session history requires a native ID");
     if (!idle(state)) throw new Error("OMP session is not idle");
     return state;
+  }
+
+  private requireArchiveConnection(): void {
+    if (this.failure || !this.pristine || this.active || this.sessionChanging || this.goalChanging || this.cancellationInFlight) {
+      throw new Error("OMP archive requires an idle, unused connection");
+    }
+  }
+
+  async pairArchive(channel: ArchiveChannel, cwd: string): Promise<boolean> {
+    return channel.pair(async (anchor) => {
+      this.requireArchiveConnection();
+      this.sessionChanging = true;
+      try {
+        if (await realpath(cwd) !== anchor.cwd) throw new Error("OMP archive project mismatch");
+        await this.historyState(anchor.sessionFile, anchor.sessionId, true);
+      } finally { this.sessionChanging = false; }
+    });
+  }
+
+  async archive(channel: ArchiveChannel, action: ArchiveAction, { sessionId }: LodySessionArchiveRequest): Promise<LodySessionArchiveResponse> {
+    this.requireArchiveConnection();
+    const anchor = channel.identity;
+    const name = basename(sessionId);
+    if (!anchor || sessionId === anchor.sessionFile || defaultSessionName.exec(name)?.[1] === anchor.sessionId) {
+      throw new Error("OMP archive target is unavailable");
+    }
+    this.sessionChanging = true;
+    try {
+      await this.historyState(anchor.sessionFile, anchor.sessionId, true);
+      const digest = await archiveDigest(sessionId, anchor.cwd, anchor.sessionFile, anchor.sessionId);
+      await this.historyState(anchor.sessionFile, anchor.sessionId, true);
+      if (this.failure || !await channel.change(action, name, digest) || this.failure) {
+        throw new Error("OMP archive was not confirmed");
+      }
+      return {};
+    } finally { this.sessionChanging = false; }
   }
 
   private async snapshotHistory(file: string, cwd: string): Promise<Journal> {

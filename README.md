@@ -17,7 +17,7 @@ does not bundle OMP, inspect credentials, or persist user session data.
 发布前，必须通过稳定版本矩阵（Release 1 的平台范围只有 macOS arm64，其他系统未验证、不声称支持）、
 独立维护者审核、可复现的运行时归档、公开校验和回读以及 Lody
 端到端验收。这些门禁记录在 `TESTING.md` 和
-`RELEASE.md` 中；已宣告 Lody usage、sessionTitle、promptSuggestions、rateLimits、compaction、goal、subagents、subagentEvents、tasks.background、tasks.scheduled、sessionActivity、steering、sessionHistory、forkAtTurn、可用平台上的 worktreeProject、协商后的 mcpApps、resume、fork 和图片能力，load 能力宣告仍保持禁用。
+`RELEASE.md` 中；已宣告 Lody usage、sessionTitle、promptSuggestions、rateLimits、compaction、goal、subagents、subagentEvents、tasks.background、tasks.scheduled、sessionActivity、steering、sessionHistory、forkAtTurn、可用平台上的 worktreeProject、协商后的 mcpApps、显式配对后的 sessionArchive、resume、fork 和图片能力，load 能力宣告仍保持禁用。
 
 改这个仓库的 agent 先读 `AGENTS.md`。能力与发布边界仍以 `README.md`、
 `COMPATIBILITY.md`、`TESTING.md`、`RELEASE.md`、`MIGRATION.md` 为准；
@@ -83,6 +83,18 @@ HTTP 和 SSE 配置。宿主管理服务器、凭据和执行策略。适配器�
 OMP profile，只读公开的 v3 日志，不切换会话。支持用户文字、可验证的内联图片、助手文字、
 工具名、状态和成功的文本结果。跳过思维、插件数据、外部资源和原始错误。不会再次计费。
 普通 `session/load` 的既有行为不变。
+
+归档默认关闭。需要标题标记时，须自行审核仓库中的
+[`examples/omp-title-marker.js`](https://github.com/LodyAI/acp-extension-omp/blob/feat/omp-session-archive/examples/omp-title-marker.js)，
+将它单独放入所选 OMP profile 的 `agent/extensions/`，并仅为归档适配器进程设置
+`ACP_OMP_ARCHIVE=1`。参考扩展不随 npm 包分发，适配器不会安装或启用它。
+该设置会在初始化时按进程的工作目录提前启动 OMP。只有同一目录、原生身份和版本
+都核对成功后，才返回 `sessionArchive: { version: 1, mode: "title-marker" }`。
+
+先释放原会话，再在目标项目中用未激活会话的新连接调用 `_lody/session/archive`
+或 `_lody/session/unarchive`。参数只有精确的 `{ sessionId }`，成功返回 `{}`。
+标记只改变原生标题，OMP 选择器仍可能显示会话。撤销会还原原标题，重复同一操作不重写。
+文件被占用、标题放不下标记、标记被改过或无法核实时均拒绝，不切换会话、不调用模型。
 
 完整分叉优先在持有源会话的空闲 ACP 连接上执行。适配器核实当前文件与原生 ID 后直接调用
 `fork`，避免重复激活源会话。分叉后该连接只接收新身份，原会话可以由另一连接精确恢复。

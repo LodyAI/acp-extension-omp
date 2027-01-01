@@ -1,15 +1,17 @@
 import type * as NodeFS from "node:fs";
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { chmod, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { constants, tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
-import { PassThrough } from "node:stream";
+import { Duplex, PassThrough } from "node:stream";
 import { ndJsonStream } from "@agentclientprotocol/sdk";
 import type * as acp from "@agentclientprotocol/sdk";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import packageJson from "../package.json" with { type: "json" };
 import commonLody from "../scripts/expected-lody-capabilities.json" with { type: "json" };
+import { ArchiveChannel } from "../src/archive.js";
 import { closeOnSignals, serve } from "../src/server.js";
 
 const expectedLody = process.platform === "win32" ? commonLody : { ...commonLody, worktreeProject: { version: 1 } };
@@ -719,6 +721,194 @@ describe("016 ACP close cause", () => {
 
 afterEach(async () => {
   for (const directory of tempDirectories.splice(0)) await rm(directory, { recursive: true, force: true });
+});
+
+describe.skipIf(process.platform === "win32")("Core title-marker archive over ACP", () => {
+  const initial = { protocolVersion: 1, clientCapabilities: {} };
+  const parameter = (file: string) => ({ sessionId: file });
+  const archive = "_lody/session/archive";
+  const undo = "_lody/session/unarchive";
+  const anchorId = "11111111-1111-1111-1111-111111111111";
+  const targetId = "22222222-2222-2222-2222-222222222222";
+  const name = (id: string) => "2027-01-01T00-00-00-000Z_" + id + ".jsonl";
+  const line = (value: unknown) => Buffer.from(JSON.stringify(value) + "\n");
+
+  afterEach(() => { vi.unstubAllEnvs(); vi.useRealTimers(); });
+
+  async function fixture(problem = "") {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "omp-archive-acp-")));
+    tempDirectories.push(directory);
+    const target = join(directory, name(targetId));
+    const anchor = { sessionId: anchorId, sessionFile: join(directory, name(anchorId)) };
+    const log = Buffer.concat([
+      line({ type: "title", v: 1, title: "do not forward" }),
+      line({ type: "session", version: 3, id: targetId, cwd: process.cwd() }),
+    ]);
+    await writeFile(target, log);
+    const commands: string[] = [];
+    const writes: Record<string, string>[] = [];
+    const pending = Promise.withResolvers<void>();
+    let respond!: (ok: boolean) => void;
+    const state = { ...anchor, isSettled: true };
+    const spawn: SyntheticSpawn = (command, args, options) => {
+      expect([command, ...args]).toEqual(["omp", "--mode", "rpc"]);
+      expect(options.cwd).toBe(process.cwd());
+      expect(options.stdio).toEqual(["pipe", "pipe", "pipe", "pipe"]);
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      stderr.end(); // This double has no child exit to release its diagnostic pipe.
+      stdin.on("data", (chunk) => {
+        const frame = JSON.parse(chunk);
+        commands.push(frame.type);
+        const data = frame.type === "get_state" ? state : {};
+        stdout.write(line({ type: "response", command: frame.type, id: frame.id, success: true, data }));
+      });
+      const pipe = new Duplex({
+        read() {},
+        write(chunk, _encoding, done) {
+          const request = JSON.parse(chunk.toString());
+          writes.push(request);
+          const { id, name, action } = request;
+          respond = (ok) => { pipe.push(line({ id, name, action, ok })); };
+          if (problem === "pause") pending.resolve();
+          else respond(problem !== "refuse");
+          done();
+        },
+      });
+      const greeting = line({
+        nonce: problem === "nonce" ? "wrong" : options.env?.ACP_OMP_ARCHIVE_CHANNEL,
+        protocol: 1, version: problem === "version" ? "19.9.2" : "19.9.1",
+        cwd: problem === "cwd" ? directory : process.cwd(),
+        sessionFile: problem === "file" ? join(directory, "other", name(anchorId)) : anchor.sessionFile,
+        sessionId: problem === "id" ? targetId : anchor.sessionId,
+      });
+      if (problem === "missing") pipe.push(null);
+      else {
+        pipe.push(greeting.subarray(0, 10));
+        pipe.push(greeting.subarray(10));
+      }
+      return Object.assign(new EventEmitter(), { stdin, stdout, stderr, stdio: [stdin, stdout, stderr, pipe] }) as unknown as ChildProcess;
+    };
+    vi.stubEnv("ACP_OMP_ARCHIVE", "1");
+    const client = harness(spawn);
+    const capability = async () => {
+      const result = await client.request<{ agentCapabilities: { _meta: { lody: { sessionArchive?: unknown } } } }>("initialize", initial);
+      return result.agentCapabilities._meta.lody.sessionArchive;
+    };
+    return { client, capability, state, log, target, commands, writes, pending: pending.promise, respond: () => respond(true) };
+  }
+
+  it("never starts an archive process or enables either method by default", async () => {
+    vi.stubEnv("ACP_OMP_ARCHIVE", undefined);
+    let launched = false;
+    const client = harness(() => { launched = true; throw new Error("unexpected launch"); });
+    try {
+      await client.request("initialize", initial);
+      for (const method of [archive, undo]) await expect(client.request(method, parameter("/unused"))).rejects.toMatchObject({ code: -32600 });
+      expect(launched).toBe(false);
+    } finally { await client.close(); }
+  });
+
+  it.each(["missing", "nonce", "version", "cwd", "file", "id"])("does not advertise a bridge with a %s mismatch", async (problem) => {
+    const { client, capability, target, writes } = await fixture(problem);
+    try {
+      expect(await capability()).toBeUndefined();
+      await expect(client.request(archive, parameter(target))).rejects.toMatchObject({ code: -32600 });
+      expect(writes).toEqual([]);
+    } finally { await client.close(); }
+  });
+
+  it("uses only the exact cold identity, digest and action, never activating the target", async () => {
+    const { client, capability, target, commands, writes, state, log } = await fixture();
+    try {
+      await expect(client.request(archive, parameter(target))).rejects.toMatchObject({ code: -32600 });
+      expect(await capability()).toEqual({ version: 1, mode: "title-marker" });
+      for (const params of [null, {}, { sessionId: 3 }, { sessionId: target, title: "no" }, parameter("relative")]) {
+        await expect(client.request(archive, params as Record<string, unknown>)).rejects.toBeDefined();
+      }
+      await expect(client.request(archive, parameter(state.sessionFile))).rejects.toMatchObject({ code: -32600 });
+      await expect(client.request(archive, parameter(target + ".other"))).rejects.toMatchObject({ code: -32600 });
+      state.isSettled = false;
+      await expect(client.request(archive, parameter(target))).rejects.toMatchObject({ code: -32600 });
+      state.isSettled = true;
+      for (const method of [archive, undo]) await expect(client.request(method, parameter(target))).resolves.toEqual({});
+      expect(writes).toEqual(["archive", "unarchive"].map((action) => ({
+        action, name: name(targetId), digest: createHash("sha256").update(log).digest("hex"), id: expect.any(String),
+      })));
+      expect(writes[0].id).not.toBe(writes[1].id);
+      expect(new Set(commands)).toEqual(new Set(["get_state"]));
+      state.sessionId = targetId;
+      await expect(client.request(archive, parameter(target))).rejects.toMatchObject({ code: -32600 });
+      expect(writes).toHaveLength(2);
+    } finally { await client.close(); }
+  });
+
+  it("rejects a native refusal without returning a title or path", async () => {
+    const { client, capability, target } = await fixture("refuse");
+    try {
+      await capability();
+      await expect(client.request(archive, parameter(target))).rejects.toMatchObject({ code: -32600, message: "Invalid request: OMP could not confirm the archive change" });
+    } finally { await client.close(); }
+  });
+
+  it("excludes session changes and other requests while a native writer holds the target", async () => {
+    const { client, capability, target, pending, respond, writes, commands } = await fixture("pause");
+    try {
+      await capability();
+      const result = client.request(archive, parameter(target));
+      await pending;
+      await expect(client.request(undo, parameter(target))).rejects.toMatchObject({ code: -32600 });
+      await expect(client.request("session/new", { cwd: process.cwd(), mcpServers: [] })).rejects.toBeDefined();
+      await expect(client.request("_lody/session/history/read", parameter(target))).rejects.toBeDefined();
+      expect(new Set(commands)).toEqual(new Set(["get_state"]));
+      expect(writes).toHaveLength(1);
+      respond();
+      await expect(result).resolves.toEqual({});
+    } finally { await client.close(); }
+  });
+
+  it.each(["timeout", "oversized", "utf8", "extra", "id", "action", "name", "close"])(
+    "retires a lost or ambiguous native outcome (%s), with no replay", async (fault) => {
+      vi.useFakeTimers();
+      const failures: Error[] = [];
+      const pipe = new Duplex({
+        read() {},
+        write(chunk, _encoding, done) {
+          const { id, action, name } = JSON.parse(chunk.toString());
+          const ack = line({ id, action, name, ok: true, ...(["id", "action", "name"].includes(fault) ? { [fault]: "other" } : {}) });
+          if (fault === "oversized") pipe.push(Buffer.alloc(8193));
+          else if (fault === "utf8") pipe.push(Buffer.from([0xff, 10]));
+          else if (fault === "extra") pipe.push(Buffer.concat([ack, ack]));
+          else if (fault === "close") pipe.push(null);
+          else if (fault !== "timeout") pipe.push(ack);
+          done();
+        },
+      });
+      const channel = new ArchiveChannel(pipe, "nonce", (error) => failures.push(error));
+      pipe.push(line({ protocol: 1, nonce: "nonce", version: "19.9.0", cwd: process.cwd(),
+        sessionId: anchorId, sessionFile: join(process.cwd(), name(anchorId)) }));
+      expect(await channel.pair(async () => {})).toBe(true);
+      const action = channel.change("archive", name(targetId), "a".repeat(64));
+      if (fault === "timeout") await vi.advanceTimersByTimeAsync(10_000);
+      expect(await action).toBe(false);
+      expect(await channel.change("unarchive", name(targetId), "b".repeat(64))).toBe(false);
+      expect(failures.map((error) => error.message)).toEqual(["OMP archive outcome is unknown"]);
+      expect(pipe.destroyed).toBe(true);
+    },
+  );
+
+  it("stops waiting for an absent optional extension without retiring ordinary OMP", async () => {
+    vi.useFakeTimers();
+    const failures: Error[] = [];
+    const pipe = new PassThrough();
+    const channel = new ArchiveChannel(pipe, "nonce", (error) => failures.push(error));
+    const result = channel.pair(async () => { throw new Error("unexpected handshake"); });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await result).toBe(false);
+    expect(failures).toEqual([]);
+    expect(pipe.destroyed).toBe(true);
+  });
 });
 
 describe("Core extensions over ACP", () => {

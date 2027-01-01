@@ -1,12 +1,14 @@
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { writeSync } from "node:fs";
 import { constants } from "node:os";
-import { Readable, Writable } from "node:stream";
+import { Duplex, Readable, Writable } from "node:stream";
 import { AgentSideConnection, RequestError, type Agent, type ClientCapabilities, type Stream } from "@agentclientprotocol/sdk";
 import { LODY_EXTENSION_METHODS, supportsLodyPromptSuggestions, supportsLodySubagentEvents, type LodyExtensionCapabilities } from "acp-extension-core";
 import { supportsApps, loadApp, readApp, callApp } from "./mcp-transport.js";
 import { limitsRequest } from "./rate-limits.js";
 import { projectSupported } from "./project.js";
+import { ArchiveChannel, archiveRequest } from "./archive.js";
 import { historyRequest } from "./history.js";
 import { cancelRequest, listRequest, outputRequest } from "./subagents.js";
 import { steeringCapability, steerRequest } from "./steering.js";
@@ -131,6 +133,9 @@ export type ServeOptions = {
 };
 
 export function serve(stream: Stream, options: ServeOptions) {
+  const archiveOptIn = projectSupported && process.env.ACP_OMP_ARCHIVE === "1";
+  let archive: ArchiveChannel | undefined;
+  let pairing: Promise<boolean> | undefined;
   let child: ChildProcess | undefined;
   let runtime: OmpRpcConnection | undefined;
   let cwd: string | undefined;
@@ -168,6 +173,7 @@ export function serve(stream: Stream, options: ServeOptions) {
     if (!failure) closeRequested = true;
     if (closing) return closing;
     closing = (async () => {
+      archive?.close();
       runtime?.close();
       const owned = child;
       if (!owned?.pid) return;
@@ -252,12 +258,14 @@ export function serve(stream: Stream, options: ServeOptions) {
       if (!directory) throw RequestError.invalidRequest(undefined, "Create or resume a session first");
       cwd = directory;
       capabilities ??= {};
+      const nonce = archiveOptIn ? randomUUID() : undefined;
       child = (options.spawnProcess ?? spawn)("omp", ["--mode", "rpc"], {
         cwd,
-        env: process.env,
-        stdio: ["pipe", "pipe", "pipe"],
+        env: nonce ? { ...process.env, ACP_OMP_ARCHIVE_CHANNEL: nonce } : process.env,
+        stdio: nonce ? ["pipe", "pipe", "pipe", "pipe"] : ["pipe", "pipe", "pipe"],
         detached: process.platform !== "win32",
       });
+      if (nonce && child.stdio[3] instanceof Duplex) archive = new ArchiveChannel(child.stdio[3], nonce, abortParent);
       child.stderr!.pipe(process.stderr, { end: false });
       child.once("error", (error) => {
         abortParent(error instanceof Error ? error : new Error(String(error)));
@@ -297,6 +305,10 @@ export function serve(stream: Stream, options: ServeOptions) {
     return {
       initialize: async (request) => {
         capabilities ??= request.clientCapabilities ?? {};
+        if (archiveOptIn) {
+          pairing ??= get(process.cwd()).then((owner) => archive ? owner.pairArchive(archive, process.cwd()) : false);
+          await pairing;
+        }
         return {
           protocolVersion: 1,
           agentInfo: { name: "omp-rpc", version: packageJson.version },
@@ -307,6 +319,7 @@ export function serve(stream: Stream, options: ServeOptions) {
             sessionCapabilities: { resume: {}, fork: {} },
             _meta: { lody: {
               ...(supportsApps(capabilities) ? { mcpApps: { version: 1 } } : {}),
+              ...(archive?.identity ? { sessionArchive: { version: 1, mode: "title-marker" } } : {}),
               ...(projectSupported ? { worktreeProject: { version: 1 } } : {}),
               usage: { version: 1 }, compaction: { version: 1 }, goal: goalCapability,
               sessionTitle: { version: 1 }, promptSuggestions: { version: 1 }, rateLimits: { version: 1, query: true },
@@ -320,6 +333,14 @@ export function serve(stream: Stream, options: ServeOptions) {
         };
       },
       extMethod: async (method, params) => {
+        if (method === LODY_EXTENSION_METHODS.sessionArchive || method === LODY_EXTENSION_METHODS.sessionUnarchive) {
+          if (!runtime || !archive?.identity) throw RequestError.invalidRequest();
+          const request = archiveRequest.safeParse(params);
+          if (!request.success) throw RequestError.invalidParams();
+          try {
+            return await runtime.archive(archive, method === LODY_EXTENSION_METHODS.sessionArchive ? "archive" : "unarchive", request.data);
+          } catch { throw RequestError.invalidRequest(undefined, "OMP could not confirm the archive change"); }
+        }
         if (method === LODY_EXTENSION_METHODS.mcpAppsLoad || method === LODY_EXTENSION_METHODS.mcpAppsResourceRead ||
           method === LODY_EXTENSION_METHODS.mcpAppsToolCall) {
           if (!supportsApps(capabilities)) throw RequestError.invalidRequest();
