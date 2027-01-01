@@ -24,7 +24,7 @@ Status: repository candidate; no production OMP version is declared supported ye
 ## Runtime and release policy
 
 Version strings record evidence; they do not prove protocol compatibility.
-The candidate advertises Lody usage, prompt suggestions, rate limits, compaction, goal, subagent control, negotiated subagent events, background tasks, session activity, steering, read-only history and forkAtTurn, `sessionCapabilities.resume`,
+The candidate advertises Lody usage, automatic titles, prompt suggestions, rate limits, compaction, goal, subagent control, negotiated subagent events, background tasks, session activity, steering, read-only history and forkAtTurn, `sessionCapabilities.resume`,
 `sessionCapabilities.fork` and `promptCapabilities.image`. It withholds
 `loadSession` because that standard entry point does not replay history; explicit
 contract-runner calls still exercise that implementation path.
@@ -39,6 +39,11 @@ is a maintainer decision at the release gate.
 OMP 19.9.0、19.9.1 上的分叉有连接限制。持有源文件的连接可以直接分叉，其他连接须等源文件释放。
 原能力探针要求从另一连接对仍占用的源文件分叉，继续判为失败。当前上游 `switch_session`
 在激活时会写入记录，不能用它对正在使用的文件做只读快照。
+
+自动标题依赖与按轮分叉相同的真实历史证据。已有、已取消、来源不明或无法提取主题的
+首轮不补发。标题含用户输入摘录，可能显示在共享列表，不能识别所有敏感自然语言。
+OMP 19.9.0、19.9.1 的 `set_session_name` 会把标题写成用户来源，所以仅显式改名调用该命令。
+宿主仍需在接收更新时保护用户已设定的标题。
 
 按轮分叉还要求持久条目和活动分支可完整读回。实时关联限于 ready 后可核实的原生
 用户及助手消息。不提供足够证据、记录过大、超时或存在歧义时，普通对话可以完成，

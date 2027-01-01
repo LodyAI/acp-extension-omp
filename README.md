@@ -17,7 +17,7 @@ does not bundle OMP, inspect credentials, or persist user session data.
 发布前，必须通过稳定版本矩阵（Release 1 的平台范围只有 macOS arm64，其他系统未验证、不声称支持）、
 独立维护者审核、可复现的运行时归档、公开校验和回读以及 Lody
 端到端验收。这些门禁记录在 `TESTING.md` 和
-`RELEASE.md` 中；已宣告 Lody usage、promptSuggestions、rateLimits、compaction、goal、subagents、subagentEvents、tasks.background、sessionActivity、steering、sessionHistory、forkAtTurn、resume、fork 和图片能力，load 能力宣告仍保持禁用。
+`RELEASE.md` 中；已宣告 Lody usage、sessionTitle、promptSuggestions、rateLimits、compaction、goal、subagents、subagentEvents、tasks.background、sessionActivity、steering、sessionHistory、forkAtTurn、resume、fork 和图片能力，load 能力宣告仍保持禁用。
 
 改这个仓库的 agent 先读 `AGENTS.md`。能力与发布边界仍以 `README.md`、
 `COMPATIBILITY.md`、`TESTING.md`、`RELEASE.md`、`MIGRATION.md` 为准；
@@ -99,7 +99,14 @@ new／load／resume／fork 等待真实目录及最终同文件 state 后才交�
 最终身份失败失效旧 A，明确同 A 仅名称错误则保留身份。
 局部取消不发 native abort；成功通知提交后的 late cancel 只等这两条通知排空。
 无参、混合内容或非 literal 形式仍走原普通路径，未知 native 标题帧不偷标 explicit。
-这不提供双向 UI setter，也不宣告 Core `sessionTitle` 自动生成 ownership。
+没有双向 UI setter。
+
+`sessionTitle` v1 为全新、未命名会话的首轮纯文本请求提取简短主题。
+仅当实时消息、完整历史和空闲状态均可核实时，才在切点后单独发送一次
+`session_info_update`，标明 `_meta.lody.titleSource: "generated"`。
+只取单行请求的主题句，忽略已知宿主尾注，跳过来源不明的多行文本、命令、附件、
+疑似凭据、分支和改名记录。用户明确设置
+`PI_NO_TITLE` 时关闭。自动标题只发给宿主，不触发模型请求，也不写入 OMP。
 
 `prompt` 已翻译内联图片：保留文字的双换行拼接，按原顺序转发图片
 `data`／`mimeType`，支持 image-only；不读取 `uri`、不添加模型／MIME／编码
@@ -183,7 +190,7 @@ The adapter launches only `omp --mode rpc`. OMP diagnostics go to stderr; ACP
 and OMP RPC traffic remain separate. Transport failure and child-process exit
 fail the ACP connection rather than synthesizing a successful prompt result.
 
-ACP 文本、用量、模型配置、显式标题或改名确认通知发送失败时，适配器立即关闭 RPC／ACP 连接并回收 OMP，
+ACP 文本、用量、模型配置、标题或改名确认通知发送失败时，适配器立即关闭 RPC／ACP 连接并回收 OMP，
 不等待 prompt ACK 或 native terminal；缓慢但成功的通知仍按顺序排空。
 
 父输入正常 EOF、显式关闭与信号关闭保持原正常／按信号退出规则。未观察到正常关闭
