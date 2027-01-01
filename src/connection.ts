@@ -31,7 +31,7 @@ import { OmpSessionActivity } from "./session-activity.js";
 import { bindProject, nativeDirectory, requestedProject, type ProjectBinding } from "./project.js";
 import { generatedTitle, supportsTitle, unnamedFirstTurn } from "./titles.js";
 import { OmpBackground } from "./background.js";
-import { OmpActivities } from "./activities.js";
+import { activityFrame, OmpActivities, OmpRetrySequence } from "./activities.js";
 import { OmpRpcTransport, OmpUnsupportedCommand, type OmpStream } from "./rpc-transport.js";
 
 export type OmpHost = DialogHost & {
@@ -137,6 +137,8 @@ type ActivePrompt = {
   assistantEvidence?: string;
   cutChecked?: boolean;
   activityReleased?: boolean;
+  admittedRoot?: boolean;
+  superseded?: boolean;
   admitted?: boolean;
   rootRun?: "active" | "ended";
   noticeRun?: "open" | "settled" | "cancelled";
@@ -304,6 +306,7 @@ export class OmpRpcConnection {
   private background?: OmpBackground;
   private schedules?: ScheduleCursor;
   private activity?: OmpSessionActivity;
+  private readonly retries = new OmpRetrySequence();
   private activationFrames?: Record<string, unknown>[];
   private readonly seenActivityCalls = new Set<string>();
   private readonly seenBackgroundCalls = new Set<string>();
@@ -1321,6 +1324,7 @@ export class OmpRpcConnection {
   }
 
   private invalidateSession(next?: "single"): void {
+    this.retries.abandon();
     this.apps?.retire();
     // A failed selection may have switched files. A cold fork opens more than one.
     this.titleEligible = false;
@@ -1442,14 +1446,24 @@ export class OmpRpcConnection {
       this.ready = true;
       return;
     }
-    if (this.host.rateLimits) this.limits.event(frame, this.active?.id);
-    if (frame.type === "notice") return this.publishNotice(frame);
     const wrongSession =
       (typeof frame.sessionId === "string" && !!this.nativeSessionId &&
         frame.sessionId !== this.nativeSessionId && frame.sessionId !== this.sessionId) ||
       (hasOwn(frame, "sessionFile") && frame.sessionFile !== this.sessionId);
     const unbound = wrongSession || (hasOwn(frame, "sessionId") &&
       frame.sessionId !== this.nativeSessionId && frame.sessionId !== this.sessionId);
+    const child = "parentToolCallId" in frame || "subagentId" in frame || "parentTaskId" in frame;
+    const retry = frame.type === "auto_retry_start" || frame.type === "auto_retry_end";
+    // Check ownership before either activity consumer or the terminal handlers can act.
+    // A steering ticket has its own prompt_result ID, distinct from the root prompt.
+    if (retry || frame.type === "agent_start" || frame.type === "agent_end" ||
+      frame.type === "prompt_result" || frame.type === "session_settled") {
+      const id = frame.type === "prompt_result" ? frame.id : owner?.id;
+      if (child || unbound || (hasOwn(frame, "sessionId") && !frame.sessionId) ||
+        (hasOwn(frame, "promptId") && frame.promptId !== id) || (hasOwn(frame, "id") && frame.id !== id)) return;
+    }
+    if (this.host.rateLimits) this.limits.event(frame, this.active?.id);
+    if (frame.type === "notice") return this.publishNotice(frame);
     if (!this.background || unbound) this.reserveUnownedTool(frame);
     if (this.host.subagentEvent && (!this.subagents || unbound)) {
       this.childHistory.unowned(frame, this.subagents);
@@ -1462,8 +1476,7 @@ export class OmpRpcConnection {
       const eligible = owner?.admitted && this.ready && this.nativeSessionId.trim() && !unbound &&
         owner.rootRun === "active" && owner.noticeRun === "open" && !owner.goal && !owner.localHandled &&
         !owner.abortState && !owner.commandFailure && !owner.completion && !owner.terminal &&
-        !this.sessionChanging && owner.sessionFile === this.sessionId && owner.generation === this.sessionGeneration &&
-        !("parentToolCallId" in frame || "subagentId" in frame || "parentTaskId" in frame);
+        !this.sessionChanging && owner.sessionFile === this.sessionId && owner.generation === this.sessionGeneration && !child;
       // Check both aliases before acceptMessage records the new native origin.
       const start = eligible && !reused && frame.type === "message_start" ? this.imageStart(owner, frame) : undefined;
       const matches = owner?.images?.matches(frame, (id) => this.messageGenerations.has("response:" + id));
@@ -1484,10 +1497,18 @@ export class OmpRpcConnection {
     }
     if (this.sessionId && (!hasOwn(frame, "sessionId") ||
       frame.sessionId === this.nativeSessionId || frame.sessionId === this.sessionId)) {
-      if (active && !("parentToolCallId" in frame || "subagentId" in frame || "parentTaskId" in frame)) {
+      if (active && !child) {
+        if (active.terminal?.sessionSettled === true && (frame.type === "agent_start" ||
+          (frame.type === "auto_retry_start" && activityFrame.safeParse(frame).success))) {
+          active.superseded = true;
+          active.activities.interruptRetry();
+        }
         // A run starting before admission may belong to an autonomous continuation.
         if (frame.type === "agent_start") {
           active.rootRun = active.admitted && !active.rootRun && !this.activity?.running ? "active" : "ended";
+          // A retry can have several agent_start frames separated by yielded:false.
+          // Keep the first admission proof even after rootRun stops allowing tools.
+          if (active.rootRun === "active") active.admittedRoot = true;
           // The final loop notice follows agent_end but still precedes session_settled.
           if (active.rootRun === "active" && !active.noticeRun && rootNoticeStart.safeParse(frame).success) {
             active.noticeRun = "open";
@@ -1503,6 +1524,10 @@ export class OmpRpcConnection {
         }
         if (frame.type === "session_settled" && active.noticeRun === "open") active.noticeRun = "settled";
       }
+      // A new root still fences the old prompt's text and usage when retry projection is disabled.
+      const retryOwner = active && (!this.ready || active.admittedRoot) && !active.superseded ? active.activities : undefined;
+      if (retry && !this.retries.accept(frame, retryOwner)) return;
+      if (!active && frame.type === "session_settled") this.retries.abandon();
       this.steering.observe(frame, reused);
       if (this.failure) return;
       const allowTool = !!active && !active.commandFailure && !active.abortState &&
@@ -1529,7 +1554,7 @@ export class OmpRpcConnection {
         const started = manual.manualRunning;
         manual.accept(frame);
         if (started && !manual.manualRunning) this.clearManualCompaction();
-      } else {
+      } else if (!retry || retryOwner) {
         active?.activities.accept(frame);
       }
     }
@@ -1596,6 +1621,9 @@ export class OmpRpcConnection {
     }
     if (frame.type === "prompt_result" && typeof frame.id === "string") {
       if (!active || active.id !== frame.id) return;
+      // A duplicate result cannot reopen an already settled success while notifications drain.
+      if (active.promptResultReceived && active.terminal?.sessionSettled === true && active.outcome === "completed" &&
+        !active.abortState && !active.commandFailure) return;
       // A matching native result ends tool authority even when settlement is still pending.
       this.apps?.settle();
       this.steering.endRun();
@@ -1644,7 +1672,7 @@ export class OmpRpcConnection {
   private acceptMessage(frame: Record<string, unknown>, wrongSession: boolean): boolean {
     const active = this.active;
     const generation =
-      active && active.goal?.phase !== "checking" && this.sessionId && !this.sessionChanging && !wrongSession
+      active && !active.superseded && active.goal?.phase !== "checking" && this.sessionId && !this.sessionChanging && !wrongSession
         ? active.generation
         : 0;
     const message = frame.message;
@@ -1787,7 +1815,12 @@ export class OmpRpcConnection {
       }
       this.apps?.settle();
       this.dialogs.close();
-      active.activities.settle(active.outcome === "aborted");
+      const waitForRetry = this.ready && !!this.nativeSessionId.trim() && active.admittedRoot &&
+        active.promptResultReceived && active.terminal?.sessionSettled === true && active.outcome === "completed" &&
+        !active.localHandled && !active.abortState && !active.commandFailure && !active.goal &&
+        active.generation === this.sessionGeneration && active.sessionFile === this.sessionId;
+      active.activities.settle(active.outcome === "aborted", waitForRetry ? () => this.retries.abandon() : undefined);
+      if (!active.activities.retryDrain) this.retries.abandon();
       if (this.manualCompaction?.owner === active.id && (!active.localHandled || active.outcome !== "completed" || active.commandFailure)) {
         this.clearManualCompaction();
       }
@@ -1940,6 +1973,12 @@ export class OmpRpcConnection {
   private async completePrompt(active: ActivePrompt, frame: Record<string, unknown>): Promise<void> {
     let identityVerified = true;
     for (;;) {
+      const retry = active.activities.retryDrain;
+      if (retry) {
+        await retry;
+        if (this.active !== active) return;
+        continue;
+      }
       if (active.localHandled || active.commandFailure) {
         active.identityProbe ??= this.verifyLocalIdentity(active);
         identityVerified = await active.identityProbe;
@@ -2013,6 +2052,8 @@ export class OmpRpcConnection {
     const active = this.active;
     this.active = undefined;
     this.cancellationInFlight = undefined;
+    this.retries.abandon();
+    active?.activities.dispose();
     active?.reject(safe);
     this.host.failure(safe);
   }
