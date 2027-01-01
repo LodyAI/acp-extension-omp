@@ -498,6 +498,14 @@ macOS arm64、Node 24.22.1、官方 OMP 19.9.0、19.9.1，临时 HOME 和回环�
 partial_answer 和无阶段块保留原文。ACP 没有携带原始签名。每版一次回环生成。
 Codex 编码、子代理、冲突及分叉阶段错配使用合成 RPC，未实测外部供应商或 UI。
 
+### 运行通知开发验证（2027-01-01）
+
+macOS arm64、Node 24.22.1、官方 OMP 19.9.0、19.9.1、隔离 HOME。
+合成扩展的 notify 没有变成 Core 通知。普通提示 `/loop 1 first-message` 在回环模型
+完成两次请求，收到一条循环上限 info 后以 end_turn 结束。19.9.1 的原生事件顺序中，
+sessionSettled 为 false 的首个结果后仍有下一轮，最终的 notice 在 session_settled 前。
+其他来源、身份混淆、取消和宿主拒写使用合成 RPC。未实测桌面展示及真实存储失败。
+
 ## Remaining gates
 
 The OMP 18.2.8 baseline real contract passed on macOS arm64 / Node 22.22.3

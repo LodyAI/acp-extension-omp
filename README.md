@@ -145,6 +145,10 @@ Core `plan_mode`。四个入口接受 `configOptionValues.plan_mode`，运行时
 可在一个表单中处理多个问题。自定义答案替换本题选项。秘密输入要求 Core 支持。
 HTML 表单、混合审批和无法完整表达的对话框会取消。此路径不为 RPC 模式安装内置问答工具。
 
+有归属的运行通知通过 `session_info_update._meta.lody.notice` 发送。
+保留级别及已知来源，对持久化、循环、媒体和工具等诊断仅使用固定描述。
+不会把错误原文、扩展 UI 通知或命令输出当成助手回复。
+
 目标状态通过 `session_info_update._meta.lody.goal` 发送，包括现有目标的恢复和清除。
 设置和恢复通过 `session/prompt._meta.lody.goalControl` 进入，使用原生 `goal` RPC。
 客户端提供一条非命令的备用提示。若 OMP 已安排目标续跑，适配器会等到原生回合结束并结算；
