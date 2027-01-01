@@ -4386,6 +4386,238 @@ describe("OMP RPC connection", () => {
       return { p, run: () => p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "work" }] }) };
     }
 
+    describe("late retry result", () => {
+      const begin = { type: "agent_start" };
+      const finish = { type: "auto_retry_end", success: true, attempt: 1 };
+      const settled = { type: "session_settled" };
+      const resume = [begin, retry, { type: "agent_end", yielded: false, messages: [] },
+        begin, { type: "agent_end", yielded: true, messages: [{ role: "assistant", stopReason: "stop" }] }];
+
+      afterEach(() => { vi.useRealTimers(); });
+
+      async function open() {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        const states: string[] = [];
+        const p = peer({ activity: (level) => { states.push(level.state); } });
+        peers.push(p);
+        p.emit({ type: "ready" });
+        p.onCommand("set_subagent_subscription", (c) => p.reply(c, { level: c.level }));
+        const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+        const run = (tail: Record<string, unknown>[] = [], before: Record<string, unknown>[] = resume,
+          status = "completed") => {
+          p.setPrompt((command) => {
+            p.reply(command, { agentInvoked: true });
+            p.emitBatch([...before, { ...terminal(command.id), status }, settled, ...tail]);
+          });
+          return p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "retry" }] });
+        };
+        return { p, states, sessionId, run };
+      }
+
+      it.each([true, false])("pairs a same-batch end with only the last attempt and keeps the prompt outcome (%s)", async (success) => {
+        const { p, run } = await open();
+        await expect(run([finish, { ...finish, attempt: 2, success, finalError: "private" }, finish],
+          [...resume, { ...retry, attempt: 2 }])).resolves.toEqual({ stopReason: "end_turn" });
+        expect(p.updates).toMatchObject([
+          { update: { sessionUpdate: "tool_call", status: "in_progress" } },
+          { update: { sessionUpdate: "tool_call_update", status: success ? "completed" : "failed" } },
+        ]);
+        if (!success) expect(p.updates[1].update).toMatchObject({ _meta: { lody: { activity: { failureReason: "retry_failed" } } } });
+        expect(JSON.stringify(p.updates)).not.toContain("private");
+        expect(vi.getTimerCount()).toBe(0);
+      });
+
+      it("waits through a separate read, cancel and notification delivery without admitting more work", async () => {
+        const { p, run, sessionId, states } = await open();
+        const release = deferred<void>();
+        const result = deferred<acp.SessionNotification>();
+        p.setUpdate(async (notification) => {
+          p.updates.push(notification);
+          if (notification.update.sessionUpdate === "tool_call_update") {
+            result.resolve(notification);
+            await release.promise;
+          }
+        });
+        const pending = run([{ ...finish, sessionId: "other" }, { ...finish, sessionFile: "/elsewhere" },
+          { ...finish, attempt: 2 }, { ...finish, success: 1 }, { ...finish, parentToolCallId: "child" },
+          { ...begin, subagentId: "child" }, { ...retry, parentTaskId: "child" }, { ...finish, subagentId: "child" },
+          { ...finish, promptId: "other" }, { ...finish, sessionId: null }, manual, automatic,
+          { type: "manual_compaction_end", aborted: true },
+          { type: "auto_compaction_end", action: "shake", aborted: false, willRetry: false }]);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(p.updates).toHaveLength(1);
+        // Session activity also sees independent compactions. They never join the settled prompt.
+        expect(states).toEqual(["running", "idle", "running", "idle"]);
+        const cancel = p.connection.cancel({ sessionId });
+        await expect(run()).rejects.toThrow("still active");
+        p.emit({ ...finish, sessionId: p.state.sessionId });
+        expect((await result.promise).update).toMatchObject({ status: "completed" });
+        await expect(run()).rejects.toThrow("still active");
+        release.resolve();
+        await expect(pending).resolves.toEqual({ stopReason: "end_turn" });
+        await cancel;
+        expect(p.received.filter((c) => c.type === "abort" || c.type === "prompt").map((c) => c.type)).toEqual(["prompt"]);
+        expect(vi.getTimerCount()).toBe(0);
+      });
+
+      it("bounds an orphan once and fences unidentified late retry frames from the next prompt and session activity", async () => {
+        const { p, run, states } = await open();
+        const pending = run();
+        await vi.advanceTimersByTimeAsync(1_500);
+        p.emitBatch([settled, settled]);
+        await vi.advanceTimersByTimeAsync(499);
+        expect(p.updates).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(1);
+        await expect(pending).resolves.toEqual({ stopReason: "end_turn" });
+        expect(p.updates[1].update).toMatchObject({ _meta: { lody: { activity: { failureReason: "interrupted" } } } });
+        await run([], [retry, finish, begin, { type: "agent_end", yielded: true, messages: [] }, retry, finish]);
+        expect(p.updates).toHaveLength(2);
+        expect(states).toEqual(["running", "idle", "running", "idle"]);
+        expect(vi.getTimerCount()).toBe(0);
+      });
+
+      const message = { role: "assistant", provider: "fixture", model: "model",
+        usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 } };
+      const otherOutput = [{ type: "message_update", messageId: "new", message,
+        assistantMessageEvent: { type: "text_delta", delta: "new output" } },
+        { type: "message_end", messageId: "new", message }];
+
+      it.each([begin, retry])("stops waiting when another run starts with $type and excludes its output", async (start) => {
+        const { p, run } = await open();
+        await run([start, finish, ...otherOutput]);
+        expect(p.updates).toHaveLength(2);
+        expect(p.updates[1].update).toMatchObject({ _meta: { lody: { activity: { failureReason: "interrupted" } } } });
+        expect(p.usages).toEqual([]);
+        expect(vi.getTimerCount()).toBe(0);
+      });
+
+      it("still fences the next run's text and usage once ambiguous retry events are suppressed", async () => {
+        const { p, run } = await open();
+        await run([begin, settled]);
+        await run([retry, ...otherOutput], [begin, { type: "agent_end", yielded: true, messages: [] }]);
+        expect(p.updates).toHaveLength(2);
+        expect(p.usages).toEqual([]);
+      });
+
+      it("lets an unsettled result wait for settlement first, then a matching retry end", async () => {
+        const { p, sessionId } = await open();
+        p.setPrompt((command) => {
+          p.reply(command);
+          p.emitBatch([...resume, { ...terminal(command.id), sessionSettled: false }]);
+        });
+        const pending = p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "work" }] });
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(p.updates).toHaveLength(1);
+        p.emit(settled);
+        await vi.advanceTimersByTimeAsync(1_999);
+        expect(p.updates).toHaveLength(1);
+        p.emit(finish);
+        await expect(pending).resolves.toEqual({ stopReason: "end_turn" });
+        expect(p.updates[1].update).toMatchObject({ status: "completed" });
+        expect(vi.getTimerCount()).toBe(0);
+      });
+
+      it.each([{ status: "completed", sessionSettled: false }, { status: "error", sessionSettled: true }])(
+        "never reopens or overrides a successful native result with $status/$sessionSettled while waiting", async (extra) => {
+          const { p, sessionId } = await open();
+          p.setPrompt((c) => {
+            p.reply(c);
+            p.emitBatch([...resume, terminal(c.id), settled, { ...terminal(c.id), ...extra }, finish]);
+          });
+          const pending = p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "work" }] });
+          const outcome = pending.then((value) => value.stopReason, () => "rejected");
+          await vi.advanceTimersByTimeAsync(0);
+          expect(await Promise.race([outcome, Promise.resolve("pending")])).toBe("end_turn");
+          expect(p.updates[1].update).toMatchObject({ status: "completed" });
+          expect(vi.getTimerCount()).toBe(0);
+        },
+      );
+
+      it("does not close either consumer on an old attempt before settlement", async () => {
+        const { p, run, states } = await open();
+        await run([], [begin, retry, { ...retry, attempt: 2 }, { ...finish, success: false },
+          { type: "agent_end", yielded: true, messages: [] }, begin, { ...finish, attempt: 2 }]);
+        expect(states).toEqual(["running", "idle"]);
+        expect(p.updates[1].update).toMatchObject({ status: "completed" });
+      });
+
+      it.each(["session_settled", "prompt_result", "agent_end"])("ignores child or unbound %s before actual root settlement", async (type) => {
+        const { p, run, sessionId, states } = await open();
+        const invalid = [{ parentTaskId: "child" }, { parentToolCallId: "child" }, { subagentId: "child" },
+          { sessionId: null }, { sessionId: 42 }, { sessionId: "" }, { sessionId: "wrong" }, { sessionFile: "/other" },
+          { promptId: "other" }];
+        p.setPrompt((c) => {
+          p.reply(c);
+          const fake = type === "session_settled" ? settled : type === "prompt_result" ? terminal(c.id) :
+            { type, yielded: true, messages: [{ role: "assistant", stopReason: "error" }] };
+          p.emitBatch([...resume, { ...terminal(c.id), sessionSettled: false },
+            ...invalid.map((tags) => ({ ...fake, ...tags }))]);
+        });
+        const pending = p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "work" }] });
+        await vi.advanceTimersByTimeAsync(2_001);
+        expect(states).toEqual(["running"]);
+        expect(p.updates).toHaveLength(1);
+        await expect(run()).rejects.toThrow("still active");
+        p.emitBatch([{ ...settled, sessionId: p.state.sessionId, sessionFile: sessionId }, finish]);
+        await expect(pending).resolves.toEqual({ stopReason: "end_turn" });
+        expect(p.updates[1].update).toMatchObject({ status: "completed" });
+        expect(states).toEqual(["running", "idle"]);
+      });
+
+      it("does not adopt a retry from an autonomous run started before prompt admission", async () => {
+        const { p, sessionId } = await open();
+        p.setPrompt((command) => {
+          p.emit(begin);
+          p.reply(command);
+          p.emitBatch([retry, terminal(command.id), settled, finish]);
+        });
+        const pending = p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "work" }] });
+        await expect(pending).resolves.toEqual({ stopReason: "end_turn" });
+        expect(p.updates).toEqual([]);
+        expect(vi.getTimerCount()).toBe(0);
+      });
+
+      it.each(["EOF", "write", "close"])("releases the timer and fails the prompt on %s", async (cause) => {
+        const { p, run } = await open();
+        const delivery = deferred<void>();
+        if (cause === "write") p.setUpdate(() => delivery.promise);
+        const pending = run();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(vi.getTimerCount()).toBe(1);
+        if (cause === "EOF") p.close();
+        else if (cause === "close") p.connection.close();
+        else delivery.reject(new Error("private failure"));
+        await expect(pending).rejects.toThrow("closed");
+        expect(vi.getTimerCount()).toBe(0);
+        expect(p.failures).toHaveLength(1);
+      });
+
+      it.each(["aborted", "error", "autonomous", "switch"])(
+        "does not let an orphan after %s close a later prompt's retry or change the session state", async (cause) => {
+          const { p, run, states } = await open();
+          if (cause === "aborted" || cause === "error") {
+            const pending = run([], resume, cause);
+            if (cause === "aborted") await expect(pending).resolves.toEqual({ stopReason: "cancelled" });
+            else await expect(pending).rejects.toThrow("OMP prompt failed");
+            expect(p.updates[1].update).toMatchObject({ status: "failed" });
+          } else {
+            p.emitBatch([begin, retry, { type: "agent_end", yielded: true, messages: [] }]);
+            if (cause === "autonomous") p.emit(settled);
+            await vi.advanceTimersByTimeAsync(0);
+            if (cause === "switch") await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+          }
+          const baseline = p.updates.length;
+          const levels = states.length;
+          const stale = { ...finish, success: false, finalError: "Retry cancelled" };
+          await expect(run([], [begin, retry, { type: "agent_end", yielded: true, messages: [] },
+            stale, finish, retry, finish])).resolves.toEqual({ stopReason: "end_turn" });
+          expect(p.updates.slice(baseline)).toEqual([]);
+          expect(states.slice(levels)).toEqual(["running", "idle"]);
+          expect(vi.getTimerCount()).toBe(0);
+        },
+      );
+    });
+
     it("pairs overlapping compaction with one retry sequence across attempt resets, in delivery order", async () => {
       const { p, run } = await setup((id) => [
         { ...automatic, sessionId: "another" }, { ...manual, sessionFile: "/other" },
