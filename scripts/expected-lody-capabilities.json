@@ -4,6 +4,7 @@
   "forkAtTurn": { "version": 1 },
   "sessionHistory": { "version": 1 },
   "subagentEvents": { "version": 1 },
+  "steering": { "version": 1, "transport": "request", "upstreamTurn": "same", "configPolicy": "active" },
   "sessionActivity": { "version": 1 },
   "tasks": { "version": 1, "background": true },
   "subagents": { "version": 1, "lifecycle": true, "list": true, "cancel": true, "output": true },

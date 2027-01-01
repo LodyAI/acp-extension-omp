@@ -6,6 +6,7 @@ import { AgentSideConnection, RequestError, type Agent, type ClientCapabilities,
 import { LODY_EXTENSION_METHODS, supportsLodySubagentEvents, type LodyExtensionCapabilities } from "acp-extension-core";
 import { historyRequest } from "./history.js";
 import { cancelRequest, listRequest, outputRequest } from "./subagents.js";
+import { steeringCapability, steerRequest } from "./steering.js";
 import { formHost } from "./elicitation.js";
 import { goalCapability, goalRequest } from "./goals.js";
 import packageJson from "../package.json" with { type: "json" };
@@ -274,6 +275,7 @@ export function serve(stream: Stream, options: ServeOptions) {
           permission: (request, cancellationSignal) =>
             client.request("session/request_permission", request, { cancellationSignal }),
           usage: (usage) => client.extNotification(LODY_EXTENSION_METHODS.sessionUsageUpdate, usage),
+          steerApplied: (value) => client.extNotification(LODY_EXTENSION_METHODS.sessionSteerApplied, value),
           activity: (level) => client.extNotification(LODY_EXTENSION_METHODS.sessionActivityUpdate, level),
           subagentEvent: supportsLodySubagentEvents(capabilities)
             ? (event) => client.extNotification(LODY_EXTENSION_METHODS.subagentEvent, event) : undefined,
@@ -294,6 +296,7 @@ export function serve(stream: Stream, options: ServeOptions) {
             sessionCapabilities: { resume: {}, fork: {} },
             _meta: { lody: {
               usage: { version: 1 }, compaction: { version: 1 }, goal: goalCapability,
+              steering: steeringCapability,
               sessionActivity: { version: 1 }, tasks: { version: 1, background: true },
               subagents: { version: 1, lifecycle: true, list: true, cancel: true, output: true },
               subagentEvents: { version: 1 }, sessionHistory: { version: 1 }, forkAtTurn: { version: 1 },
@@ -303,6 +306,11 @@ export function serve(stream: Stream, options: ServeOptions) {
         };
       },
       extMethod: async (method, params) => {
+        if (method === LODY_EXTENSION_METHODS.sessionSteer) {
+          const request = steerRequest.safeParse(params);
+          if (!request.success || !runtime) return { outcome: "failed" };
+          return runtime.steer(request.data);
+        }
         if (method === LODY_EXTENSION_METHODS.sessionHistoryRead) {
           const request = historyRequest.safeParse(params);
           if (!request.success) throw RequestError.invalidParams();
