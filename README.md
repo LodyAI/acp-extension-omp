@@ -17,7 +17,7 @@ does not bundle OMP, inspect credentials, or persist user session data.
 发布前，必须通过稳定版本矩阵（Release 1 的平台范围只有 macOS arm64，其他系统未验证、不声称支持）、
 独立维护者审核、可复现的运行时归档、公开校验和回读以及 Lody
 端到端验收。这些门禁记录在 `TESTING.md` 和
-`RELEASE.md` 中；已宣告 Lody usage、sessionTitle、promptSuggestions、rateLimits、compaction、goal、subagents、subagentEvents、tasks.background、sessionActivity、steering、sessionHistory、forkAtTurn、可用平台上的 worktreeProject、resume、fork 和图片能力，load 能力宣告仍保持禁用。
+`RELEASE.md` 中；已宣告 Lody usage、sessionTitle、promptSuggestions、rateLimits、compaction、goal、subagents、subagentEvents、tasks.background、sessionActivity、steering、sessionHistory、forkAtTurn、可用平台上的 worktreeProject、协商后的 mcpApps、resume、fork 和图片能力，load 能力宣告仍保持禁用。
 
 改这个仓库的 agent 先读 `AGENTS.md`。能力与发布边界仍以 `README.md`、
 `COMPATIBILITY.md`、`TESTING.md`、`RELEASE.md`、`MIGRATION.md` 为准；
@@ -54,8 +54,19 @@ native session identity and Core usage accumulation.
 以单次 `get_session_stats` 核实精确原 `sessionFile`；不同或无法核实则失败并失效
 旧身份，不采用返回的新文件，其他 stats 字段不参与计量，同文件时保留原结果／错误。
 
-`newSession`、`loadSession`、`resumeSession` 和 `session/fork` 接受宿主给的 MCP
-列表（包括 `lody` stdio），但丢弃配置，不转发给 OMP、不宣告 MCP 能力，也不提供工具桥。
+客户端在首次初始化的 `_meta.lody` 中提供 `mcpApps: { version: 1 }` 时，适配器才同时返回
+Core 同名能力和 `mcpCapabilities.acp: true`。四个会话入口只使用 `type: "acp"`
+的宿主路由，通过 [ACP 草案](https://agentclientprotocol.com/rfds/mcp-over-acp)
+的无状态 `mcp/message` 请求 2026-07-28 版 MCP。忽略 stdio（包括 `lody`）、
+HTTP 和 SSE 配置。宿主管理服务器、凭据和执行策略。适配器不启动 MCP 进程。
+
+仅将模型可见并声明 `ui://` 视图的工具注册到 OMP。根提示中的单次授权调用通过
+`tool_call._meta.lody.mcpApp` 关联视图。只有当前会话的原始调用可用
+`_lody/mcp_apps/load` 取得输入和完整结果，完成前结果为 `null`。
+`_lody/mcp_apps/resource/read` 和 `_lody/mcp_apps/tool/call` 沿用原服务器，
+每次应用调用都重新检查目标工具是否对应用可见。模型只收到公开文本或固定提示。
+取消撤销未完成的调用。会话切换清空工具和缓存，旧 ID、子代理和历史重放不能打开应用。
+保留至多 128 个调用和 16 MiB 的输入及结果，空间不足时优先移除最早的已结束调用。
 
 新建、加载、恢复和分叉接受 `_meta.lody.worktreeProject: { version: 1, originProjectPath }`。
 原项目和执行目录可为同一路径或同一仓库各 Git 工作树中的对应目录。

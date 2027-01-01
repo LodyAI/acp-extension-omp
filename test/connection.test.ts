@@ -55,7 +55,7 @@ type Peer = {
   exited: Promise<void>;
 };
 
-function peer(dialogs: DialogHost & Pick<OmpHost, "activity" | "subagentEvent" | "steerApplied" | "rateLimits" | "suggestion" | "booleanConfig"> = {}): Peer {
+function peer(dialogs: DialogHost & Pick<OmpHost, "activity" | "subagentEvent" | "steerApplied" | "rateLimits" | "suggestion" | "booleanConfig" | "mcp"> = {}): Peer {
   let output!: ReadableStreamDefaultController<Uint8Array>;
   let closed = false;
   const received: Record<string, unknown>[] = [];
@@ -228,6 +228,500 @@ describe("OMP RPC connection", () => {
   afterEach(async () => {
     for (const value of peers.splice(0)) value.close();
     for (const directory of directories.splice(0)) await rm(directory, { recursive: true, force: true });
+  });
+
+  describe("038 MCP Apps", () => {
+    type Frame = Record<string, unknown>;
+    type Send = NonNullable<OmpHost["mcp"]>;
+    const alpha = { type: "acp", name: "alpha", serverId: "alpha-private" } as const;
+    const beta = { type: "acp", name: "beta", serverId: "beta-private" } as const;
+    const inputSchema = { type: "object", properties: { value: { type: "number" } } };
+    const tool = { name: "show", inputSchema, description: "Open a card", _meta: { ui: { resourceUri: "ui://card/index" } } };
+    const embedded = { name: "edit", inputSchema, _meta: { ui: { visibility: ["app"] } } };
+    const args = { value: 1 };
+    const complete = (value: Frame) => ({ result: { resultType: "complete", ...value } });
+    const done = { content: [{ type: "text", text: "success" }] };
+    const once = { outcome: { outcome: "selected", optionId: "once" } } as const;
+    const idle = { isSettled: true, isStreaming: false, isCompacting: false, hasPendingAsyncWork: false, queuedMessageCount: 0 };
+
+    function fixture(options: { send?: Send; permission?: OmpHost["permission"]; ready?: boolean } = {}) {
+      const sent: Parameters<Send>[0][] = [];
+      const activity: string[] = [];
+      const approvals: acp.RequestPermissionRequest[] = [];
+      const p = peer({
+        mcp: async (message, signal) => {
+          sent.push(message);
+          if (options.send) return options.send(message, signal);
+          return complete(message.method === "tools/list" ? { tools: [tool, embedded] } : done);
+        },
+        permission: async (request, signal) => {
+          approvals.push(request);
+          return options.permission ? options.permission(request, signal) : once;
+        },
+        activity: (level) => { activity.push(level.state); },
+      });
+      peers.push(p);
+      Object.assign(p.state, idle);
+      if (options.ready !== false) p.emit({ type: "ready" });
+      p.onCommand("set_subagent_subscription", (c) => p.reply(c, { level: c.level }));
+      const aliases: string[][] = [];
+      p.onCommand("set_host_tools", (c) => {
+        const toolNames = (c.tools as { name: string }[]).map((t) => t.name);
+        aliases.push(toolNames);
+        p.reply(c, { toolNames });
+      });
+      const open = (mcpServers: acp.McpServer[] = [alpha]) => p.connection.newSession({ cwd: "/work", mcpServers });
+      const scope = { sessionId: p.state.sessionFile, toolCallId: "call" };
+      const app = () => p.connection.mcpApps(scope.sessionId);
+      const results: Frame[] = [];
+      const turn = (frames?: (start: Frame, call: Frame) => Frame[], index = 0) => {
+        const toolName = aliases.at(-1)?.[index];
+        const start = { type: "tool_execution_start", toolName, toolCallId: scope.toolCallId, args };
+        const call = { type: "host_tool_call", toolName, id: "ticket-" + results.length,
+          toolCallId: scope.toolCallId, arguments: args };
+        p.setPrompt((command) => {
+          p.onCommand("host_tool_result", (answer) => {
+            results.push(answer);
+            p.emitBatch([
+              { type: "tool_execution_end", toolName, toolCallId: scope.toolCallId, result: answer.result, isError: answer.isError },
+              { type: "prompt_result", id: command.id, agentInvoked: true, status: "completed", sessionSettled: true },
+            ]);
+          });
+          p.reply(command);
+          p.emitBatch([{ type: "agent_start" }, ...(frames ? frames(start, call) : [start, call])]);
+        });
+        return p.connection.prompt({ sessionId: scope.sessionId, prompt: [{ type: "text", text: "show" }] });
+      };
+      const invocations = () => sent.filter((v) => v.method === "tools/call");
+      return { p, open, app, sent, invocations, aliases, approvals, activity, results, turn, scope };
+    }
+
+    it.each(["new", "load", "resume", "fork"] as const)("registers a new alias after clearing the old owner on %s", async (op) => {
+      const f = fixture();
+      const directory = await mkdtemp(join(tmpdir(), "omp-apps-"));
+      directories.push(directory);
+      const source = join(directory, "source.jsonl");
+      const target = join(directory, "target.jsonl");
+      await Promise.all([source, target].map((path) => writeFile(path, '{"type":"session"}\n')));
+      f.p.state.sessionFile = source;
+      await f.open();
+      f.p.setFork((c) => {
+        f.p.state.sessionFile = target;
+        f.p.state.sessionId = "fork";
+        f.p.reply(c, { cancelled: false });
+      });
+      const next = { cwd: directory, sessionId: source, mcpServers: [beta] };
+      const { connection } = f.p;
+      await (op === "fork" ? connection.forkSession(next) : op === "load" ? connection.loadSession(next) :
+        op === "resume" ? connection.resumeSession(next) : connection.newSession(next));
+      expect(f.aliases).toEqual([[expect.any(String)], [], [expect.any(String)]]);
+      expect(f.aliases[2]).not.toEqual(f.aliases[0]);
+      expect(f.sent.map((m) => [m.serverId, m.sessionId])).toEqual([[alpha.serverId, undefined], [beta.serverId, undefined]]);
+      const commands = f.p.received.map((c) => c.type);
+      const mutation = commands.lastIndexOf(op === "fork" ? "fork" : op === "new" ? "new_session" : "switch_session");
+      expect(commands.indexOf("set_host_tools", commands.indexOf("set_host_tools") + 1)).toBeLessThan(mutation);
+    });
+
+    it("keeps paginated same-name tools isolated, uses one fallback approval and re-reads app visibility", async () => {
+      let visible = true;
+      const f = fixture({ send: async ({ method, params, serverId }) => {
+        if (method === "tools/list") return complete(params.cursor
+          ? { tools: [visible ? embedded : { ...embedded, _meta: { ui: { visibility: ["model"] } } }] }
+          : { tools: [tool], nextCursor: "page-2" });
+        return complete({ content: [{ type: "text", text: serverId === beta.serverId ? "B" : "A" }] });
+      } });
+      await f.open([alpha, beta]);
+      expect(new Set(f.aliases[0]).size).toBe(2);
+      await f.turn(undefined, 1);
+      expect(f.approvals).toMatchObject([{ toolCall: { title: "beta · show", rawInput: args } }]);
+      expect(f.activity).toContain("requires_action");
+      expect(f.activity.at(-1)).toBe("idle");
+      expect(f.results).toMatchObject([{ isError: false, result: { content: [{ text: "B" }] } }]);
+      expect(await f.app().load(f.scope)).toMatchObject({ app: { server: "beta" }, toolInput: args });
+      await f.app().call({ ...f.scope, name: "edit" });
+      visible = false;
+      await expect(f.app().call({ ...f.scope, name: "edit" })).rejects.toThrow("unavailable");
+      expect(f.invocations().map((m) => [m.serverId, m.params.name])).toEqual([[beta.serverId, "show"], [beta.serverId, "edit"]]);
+      await f.turn();
+      expect(f.results.at(-1)).toMatchObject({ isError: true });
+      await expect(f.app().load(f.scope)).rejects.toThrow("unavailable");
+    });
+
+    it.each(["no ready", "busy", "duplicate name", "duplicate server", "repeated cursor", "duplicate tool",
+      "malformed visibility", "unknown version", "input required", "too large", "hidden tools", "bad reply", "partial install", "changed identity"] as const)(
+      "prevents unsafe registration on %s", async (problem) => {
+        const f = fixture({ ready: problem !== "no ready", send: async () => {
+          if (problem === "repeated cursor") return complete({ tools: [], nextCursor: "again" });
+          if (problem === "unknown version") return { error: { code: -32022, message: "private failure" } };
+          if (problem === "input required") return { result: { resultType: "input_required", tools: [tool] } };
+          if (problem === "duplicate tool") return complete({ tools: [tool, tool] });
+          if (problem === "too large") return complete({ tools: [tool], other: "x".repeat(1024 * 1024) });
+          if (problem === "hidden tools") return complete({ tools: [embedded, { ...tool, _meta: { ui: { visibility: ["app"] } } }] });
+          if (problem === "malformed visibility") return complete({ tools: [{ ...tool, _meta: { ui: { visibility: "app" } } }] });
+          return complete({ tools: [tool] });
+        } });
+        if (problem === "busy") Object.assign(f.p.state, { isStreaming: true });
+        if (problem === "bad reply") f.p.onCommand("set_host_tools", (c) => f.p.emit({
+          type: "response", id: c.id, success: true, data: { toolNames: (c.tools as { name: string }[]).map((t) => t.name) },
+        }));
+        if (problem === "partial install") f.p.onCommand("set_host_tools", (c) => f.p.reply(c, { toolNames: [] }));
+        if (problem === "changed identity") f.p.onCommand("set_host_tools", (c) => {
+          f.p.state.sessionId = "other";
+          f.p.reply(c, { toolNames: (c.tools as { name: string }[]).map((t) => t.name) });
+        });
+        const opened = f.open(problem === "duplicate server" ? [alpha, { ...alpha, name: "duplicate" }] :
+          problem === "duplicate name" ? [alpha, { ...beta, name: "alpha" }] : [alpha]);
+        if (problem === "hidden tools") await opened;
+        else await expect(opened).rejects.toThrow("unavailable");
+        if (["bad reply", "partial install", "changed identity"].includes(problem)) {
+          expect(f.p.failures).toHaveLength(1);
+          await expect(f.open([])).rejects.toThrow();
+        } else expect(f.p.received.some((c) => c.type === "set_host_tools")).toBe(false);
+      });
+
+    it.each(["partial uninstall", "registration reuse", "new activation fails"] as const)("does not inherit old routes after %s", async (problem) => {
+      const f = fixture();
+      await f.open();
+      await f.turn();
+      const old = f.app();
+      if (problem === "partial uninstall") f.p.onCommand("set_host_tools", (c) => f.p.reply(c, { toolNames: ["old"] }));
+      if (problem === "new activation fails") f.p.setModels((c) => f.p.reply(c, { models: [] }));
+      await expect(f.open(problem === "registration reuse" ? [{ ...alpha, name: "other" }] : [beta])).rejects.toThrow();
+      await expect(old.load(f.scope)).rejects.toThrow("unavailable");
+      expect(f.p.failures.length).toBe(problem === "registration reuse" ? 0 : 1);
+    });
+
+    it.each(["early", "child", "other file", "wrong start", "duplicate", "wrong owner", "wrong alias", "wrong args",
+      "unapproved", "retracted", "after end", "denied", "changed descriptor", "backend error", "missing result"] as const)(
+      "never exposes an app result for %s", async (problem) => {
+        let first = true;
+        const f = fixture({
+          permission: async () => problem === "denied" ? { outcome: { outcome: "cancelled" } } : once,
+          send: async ({ method }) => {
+            if (method === "tools/list") {
+              const changed = !first && problem === "changed descriptor";
+              first = false;
+              return complete({ tools: [changed ? { ...tool, description: "changed" } : tool] });
+            }
+            if (problem === "backend error") throw new Error("private failure");
+            if (problem === "missing result") return complete({ content: "private failure" });
+            return complete(done);
+          },
+        });
+        await f.open();
+        f.p.onCommand("extension_ui_response", () => {});
+        await f.turn((start, call) => {
+          const ask = { type: "extension_ui_request", id: "gate", method: "select", title: "Confirm",
+            toolCallId: "call", approval: true, options: ["Approve", "Deny"] };
+          switch (problem) {
+            case "early": return [call];
+            case "child": return [{ ...start, parentToolCallId: "outer" }, call];
+            case "other file": return [{ ...start, sessionFile: "/other.jsonl" }, call];
+            case "wrong start": return [{ ...start, toolName: "other" }, call];
+            case "duplicate": return [start, start, call];
+            case "wrong owner": return [start, { ...call, sessionId: "other" }];
+            case "wrong alias": return [start, { ...call, toolName: "other" }];
+            case "wrong args": return [start, { ...call, arguments: { value: 2 } }];
+            case "unapproved": return [start, ask, call];
+            case "retracted": return [start, ask, { type: "extension_ui_request", method: "cancel", id: "undo", targetId: "gate" }, call];
+            case "after end": return [start, { type: "agent_end", yielded: true, messages: [] }, call];
+            default: return [start, call];
+          }
+        });
+        expect(f.results).toMatchObject([{ isError: true, result: { content: [{ text: "MCP app tool failed." }] } }]);
+        expect(f.invocations()).toHaveLength(["backend error", "missing result"].includes(problem) ? 1 : 0);
+        expect(JSON.stringify(f.p.updates)).not.toContain("private failure");
+        await expect(f.app().load(f.scope)).rejects.toThrow("unavailable");
+      });
+
+    it("keeps an MCP error result for the view and ends the native call as failed", async () => {
+      const f = fixture({ send: async ({ method }) => complete(method === "tools/list" ?
+        { tools: [tool] } : { ...done, isError: true, _meta: { detail: "private" } }) });
+      await f.open();
+      await f.turn();
+      expect(f.results).toMatchObject([{ isError: true }]);
+      expect(JSON.stringify(f.results)).not.toContain("private");
+      expect(f.p.updates.at(-1)?.update).toMatchObject({ sessionUpdate: "tool_call_update", status: "failed" });
+      expect(await f.app().load(f.scope)).toMatchObject({ toolResult: { isError: true, _meta: { detail: "private" } } });
+    });
+
+    it.each(["prompt", "native", "timeout", "collision", "disconnect"] as const)("revokes an unanswered host call on %s", async (cause) => {
+      vi.useFakeTimers();
+      try {
+        const pending = deferred<unknown>();
+        const started = deferred<AbortSignal>();
+        const f = fixture({ send: async ({ method }, signal) => {
+          if (method === "tools/list") return complete({ tools: [tool] });
+          started.resolve(signal);
+          return pending.promise;
+        } });
+        await f.open();
+        const views = f.app();
+        const work = f.turn();
+        const signal = await started.promise;
+        const command = f.p.received.find((v) => v.type === "prompt")!;
+        if (cause === "native") {
+          f.p.emitBatch([{ type: "host_tool_cancel", id: "stop", targetId: "ticket-0" },
+            { type: "prompt_result", id: command.id, agentInvoked: true, status: "aborted", sessionSettled: true }]);
+        } else if (cause === "prompt") await f.p.connection.cancel({ sessionId: f.scope.sessionId });
+        else if (cause === "collision") f.p.emit({ type: "tool_execution_start", toolCallId: "call", toolName: "other", args });
+        else if (cause === "timeout") await vi.advanceTimersByTimeAsync(60_000);
+        else f.p.close();
+        if (cause === "disconnect") await expect(work).rejects.toThrow("closed");
+        else await expect(work).resolves.toEqual({ stopReason: ["timeout", "collision"].includes(cause) ? "end_turn" : "cancelled" });
+        expect(signal.aborted).toBe(true);
+        pending.resolve(complete(done));
+        await expect(views.load(f.scope)).rejects.toThrow("unavailable");
+        if (cause === "timeout" || cause === "collision") expect(f.results).toMatchObject([{ isError: true }]);
+        else expect(f.results).toEqual([]);
+        expect(f.p.updates.some((u) => u.update.sessionUpdate === "tool_call_update" && u.update.status === "completed")).toBe(false);
+      } finally { vi.useRealTimers(); }
+    });
+
+    it("revokes the fallback permission, including a late selection, without waiting for a non-cooperative peer", async () => {
+      vi.useFakeTimers();
+      try {
+        const waiting = deferred<AbortSignal>();
+        const choice = deferred<acp.RequestPermissionResponse>();
+        const f = fixture({ permission: async (_, signal) => { waiting.resolve(signal); return choice.promise; } });
+        await f.open();
+        const prompt = f.turn();
+        const signal = await waiting.promise;
+        await vi.advanceTimersByTimeAsync(120_000);
+        await prompt;
+        expect(signal.aborted).toBe(true);
+        choice.resolve(once);
+        await expect(f.app().load(f.scope)).rejects.toThrow();
+        expect(f.invocations()).toEqual([]);
+        expect(f.results).toMatchObject([{ isError: true }]);
+      } finally { vi.useRealTimers(); }
+    });
+
+    it.each(["resource", "tool"] as const)("aborts pending view %s on a same-file session change", async (kind) => {
+      const waiting = deferred<AbortSignal>();
+      const response = deferred<unknown>();
+      const f = fixture({ send: async (message, signal) => {
+        if (message.method === "tools/list") return complete({ tools: [tool, embedded] });
+        if (message.params.name === "show") return complete(done);
+        waiting.resolve(signal);
+        return response.promise;
+      } });
+      await f.open();
+      await f.turn();
+      const pending = kind === "resource" ? f.app().read({ ...f.scope, uri: "ui://card/index" })
+        : f.app().call({ ...f.scope, name: "edit" });
+      const rejected = expect(pending).rejects.toThrow("unavailable");
+      const signal = await waiting.promise;
+      await f.open([beta]);
+      expect(signal.aborted).toBe(true);
+      response.resolve(complete(kind === "resource" ? { contents: [] } : done));
+      await rejected;
+      await expect(f.app().load(f.scope)).rejects.toThrow("unavailable");
+    });
+
+    it.each(["approval", "native permission", "catalog", "execution"] as const)(
+      "withdraws %s at a matching aborted prompt result before session settlement", async (stage) => {
+        const waiting = deferred<AbortSignal>();
+        const release = deferred<void>();
+        let setup = true;
+        const f = fixture({
+          permission: async (_, signal) => {
+            if (stage === "approval" || stage === "native permission") {
+              waiting.resolve(signal);
+              await release.promise;
+            }
+            return once;
+          },
+          send: async ({ method }, signal) => {
+            if (!setup && method === (stage === "catalog" ? "tools/list" : "tools/call")) {
+              waiting.resolve(signal);
+              await release.promise;
+            }
+            return complete(method === "tools/list" ? { tools: [tool] } : done);
+          },
+        });
+        await f.open();
+        setup = false;
+        const work = f.turn((start, call) => {
+          if (stage !== "native permission") return [start, call];
+          f.p.onCommand("extension_ui_response", (command) => { if (!command.cancelled) f.p.emit(call); });
+          return [start, { type: "extension_ui_request", method: "select", title: "Approve?", id: "ui", toolCallId: "call",
+            approval: true, options: ["Approve Once", "Deny"] }];
+        });
+        const signal = await waiting.promise;
+        const command = f.p.received.find((v) => v.type === "prompt")!;
+        const cancelled = deferred<void>();
+        signal.addEventListener("abort", () => cancelled.resolve(), { once: true });
+        f.p.emit({ type: "prompt_result", id: command.id, agentInvoked: true, status: "aborted", sessionSettled: false });
+        await cancelled.promise;
+        release.resolve();
+        await expect(f.app().load(f.scope)).rejects.toThrow("unavailable");
+        f.p.emit({ type: "session_settled" });
+        await expect(work).resolves.toEqual({ stopReason: "cancelled" });
+        expect(f.invocations()).toHaveLength(stage === "execution" ? 1 : 0);
+        expect(f.results).toEqual([]);
+        expect(f.p.updates.some((u) => u.update.sessionUpdate === "tool_call_update" && u.update.status === "completed")).toBe(false);
+      });
+
+    it.each(["root replacement", "error", "completed"] as const)("drops outstanding approvals on %s, preserving unrelated events", async (cause) => {
+      const waiting = deferred<AbortSignal>();
+      const choice = deferred<acp.RequestPermissionResponse>();
+      const f = fixture({ permission: async (_, signal) => { waiting.resolve(signal); return choice.promise; } });
+      await f.open();
+      const work = f.turn();
+      const signal = await waiting.promise;
+      const prompt = f.p.received.find((v) => v.type === "prompt")!;
+      const result = { type: "prompt_result", id: prompt.id, status: cause, sessionSettled: false };
+      const cancelled = deferred<void>();
+      signal.addEventListener("abort", () => cancelled.resolve(), { once: true });
+      const observed = deferred<void>();
+      f.p.setUpdate(async (notice) => { if (notice.update.sessionUpdate === "agent_message_chunk") observed.resolve(); });
+      f.p.emitBatch([{ ...result, id: "unrelated" }, { type: "agent_start", parentToolCallId: "parent" },
+        { type: "message_update", messageId: "after-child", message: { role: "assistant" },
+          assistantMessageEvent: { type: "text_delta", delta: "progress" } }]);
+      await observed.promise;
+      expect(signal.aborted).toBe(false);
+      f.p.emit(cause === "root replacement" ? { type: "agent_start" } : result);
+      await cancelled.promise;
+      choice.resolve(once);
+      if (cause !== "root replacement") f.p.emit({ type: "session_settled" });
+      if (cause === "error") await expect(work).rejects.toThrow();
+      else await expect(work).resolves.toEqual({ stopReason: "end_turn" });
+      expect(f.invocations()).toEqual([]);
+      expect(f.results.some((v) => v.isError === false)).toBe(false);
+    });
+
+    it.each(["origin", "resource", "tool"] as const)("withholds a late %s result on native identity drift", async (kind) => {
+      const waiting = deferred<void>();
+      const response = deferred<unknown>();
+      const f = fixture({ send: async (message) => {
+        if (message.method === "tools/list") return complete({ tools: [tool, embedded] });
+        if (message.params.name === "show" && kind !== "origin") return complete(done);
+        waiting.resolve();
+        return response.promise;
+      } });
+      await f.open();
+      if (kind !== "origin") await f.turn();
+      const pending = kind === "origin" ? f.turn() : kind === "resource" ?
+        f.app().read({ ...f.scope, uri: "ui://card/index" }) : f.app().call({ ...f.scope, name: "edit" });
+      const rejected = expect(pending).rejects.toThrow();
+      await waiting.promise;
+      f.p.state.sessionFile = "/moved";
+      f.p.state.sessionId = "different";
+      response.resolve(complete(kind === "resource" ? { contents: [{ uri: "ui://card/index", text: "private" }] }
+        : { content: [{ type: "text", text: "private" }] }));
+      await rejected;
+      expect(f.p.failures).toHaveLength(1);
+      expect(JSON.stringify(f.results)).not.toContain("private");
+      if (kind === "origin") expect(f.results).toEqual([]);
+    });
+
+    it("counts uncooperative native approvals against the connection limit even after cancellation", async () => {
+      vi.useFakeTimers();
+      try {
+        const signals: AbortSignal[] = [];
+        const stalled = deferred<acp.RequestPermissionResponse>();
+        const f = fixture({ permission: async (_, signal) => { signals.push(signal); return stalled.promise; } });
+        await f.open();
+        const firstOverflow = deferred<void>();
+        const dismissed: Frame[] = [];
+        f.p.onCommand("extension_ui_response", (response) => {
+          dismissed.push(response);
+          if (response.id === "ui-16") firstOverflow.resolve();
+        });
+        const work = f.turn((start) => Array.from({ length: 20 }, (_, i) => {
+          const toolCallId = "call-" + i;
+          return [{ ...start, toolCallId }, { type: "extension_ui_request", method: "select", title: "Approve?", id: "ui-" + i,
+            toolCallId, approval: true, options: ["Approve", "Deny"] }];
+        }).flat());
+        await firstOverflow.promise;
+        await vi.advanceTimersByTimeAsync(120_000);
+        expect(signals).toHaveLength(16);
+        expect(signals.every((signal) => signal.aborted)).toBe(true);
+        expect(dismissed).toHaveLength(20);
+        expect(dismissed.every((r) => r.cancelled)).toBe(true);
+        const command = f.p.received.find((v) => v.type === "prompt")!;
+        f.p.emit({ type: "prompt_result", id: command.id, status: "completed", sessionSettled: true });
+        await work;
+        await f.turn();
+        expect(f.results).toMatchObject([{ isError: true }]);
+        expect(f.approvals).toHaveLength(16);
+        expect(f.invocations()).toEqual([]);
+        stalled.resolve(once);
+      } finally { vi.useRealTimers(); }
+    });
+
+    it("limits native approval time and rejects a late allow even if OMP requests execution", async () => {
+      vi.useFakeTimers();
+      try {
+        const waiting = deferred<AbortSignal>();
+        const choice = deferred<acp.RequestPermissionResponse>();
+        const f = fixture({ permission: async (_, signal) => { waiting.resolve(signal); return choice.promise; } });
+        await f.open();
+        const turn = f.turn((start, call) => {
+          f.p.onCommand("extension_ui_response", () => f.p.emit(call));
+          return [start, { type: "extension_ui_request", method: "select", id: "gate", toolCallId: "call",
+            title: "Approve?", approval: true, options: ["Approve", "Deny"] }];
+        });
+        const signal = await waiting.promise;
+        await vi.advanceTimersByTimeAsync(120_000);
+        expect(signal.aborted).toBe(true);
+        choice.resolve(once);
+        await turn;
+        expect(f.p.received).toContainEqual({ type: "extension_ui_response", id: "gate", cancelled: true });
+        expect(f.invocations()).toEqual([]);
+        expect(f.results).toMatchObject([{ isError: true }]);
+      } finally { vi.useRealTimers(); }
+    });
+
+    it("keeps a large result in the authorized view without overflowing an unchunked native frame", async () => {
+      const value = { content: [{ type: "text", text: "字".repeat(400_000) }] };
+      const f = fixture({ send: async ({ method }) => complete(method === "tools/list" ? { tools: [tool] } : value) });
+      await f.open();
+      await f.turn();
+      expect((await f.app().load(f.scope)).toolResult?.content).toEqual(value.content);
+      expect(f.results).toMatchObject([{ isError: false,
+        result: { content: [{ text: "The app returned a large result. Open the view for details." }] } }]);
+    });
+
+    it("fails activation when registration stalls or work arrives during the write", async () => {
+      vi.useFakeTimers();
+      try {
+        for (const start of [false, true]) {
+          const f = fixture();
+          const written = deferred<void>();
+          f.p.onCommand("set_host_tools", () => {
+            written.resolve();
+            if (start) f.p.emit({ type: "agent_start" });
+          });
+          const rejected = expect(f.open()).rejects.toThrow();
+          await written.promise;
+          if (!start) await vi.advanceTimersByTimeAsync(5_000);
+          await rejected;
+          expect(f.p.failures).toHaveLength(1);
+          expect(f.invocations()).toEqual([]);
+        }
+      } finally { vi.useRealTimers(); }
+    });
+
+    it("rechecks the native identity before handing a completed view to the client", async () => {
+      const f = fixture();
+      await f.open();
+      await f.turn();
+      f.p.state.sessionId = "other";
+      await expect(f.app().load(f.scope)).rejects.toThrow();
+      expect(f.p.failures).toHaveLength(1);
+      expect(f.invocations()).toHaveLength(1);
+    });
+
+    it("does not dispatch when publishing the originating tool call fails", async () => {
+      const f = fixture();
+      await f.open();
+      f.p.setUpdate(async () => { throw new Error("private write failure"); });
+      await expect(f.turn()).rejects.toThrow("closed");
+      expect(f.invocations()).toEqual([]);
+      expect(f.p.failures).toHaveLength(1);
+    });
   });
 
   it.each(["new", "load", "resume"] as const)("accepts non-empty lody stdio MCP for %s without forwarding it", async (operation) => {

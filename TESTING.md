@@ -506,6 +506,17 @@ macOS arm64、Node 24.22.1、官方 OMP 19.9.0、19.9.1、隔离 HOME。
 sessionSettled 为 false 的首个结果后仍有下一轮，最终的 notice 在 session_settled 前。
 其他来源、身份混淆、取消和宿主拒写使用合成 RPC。未实测桌面展示及真实存储失败。
 
+### MCP Apps 开发验证（2027-01-01）
+
+在 macOS arm64、Node 24.22.1 上使用已核对的官方 OMP 19.9.0 和 19.9.1、
+隔离 HOME、本机回环模型及只在内存内工作的合成 ACP 宿主。分别核对
+`set_host_tools` 注册与清除、单次审批和拒绝、`host_tool_cancel` 及终态。
+两版均通过协商后的模型调用、执行中和结束后的 load、读取视图、应用调用、拒绝
+仅模型可见的目标、取消与迟到回复、换会话后移除工具。回环模型输入不含路由 ID、
+视图内容、私有元数据或合成 stdio 配置。未运行外部 MCP 服务，未执行 HTML。
+合成套件另覆盖所有会话入口、同名工具、分页、重复和归属不明、超时、超限、
+半完成的注册和移除，以及通知输出失败。此记录不替代版本矩阵或 Lody 端到端验收。
+
 ## Remaining gates
 
 The OMP 18.2.8 baseline real contract passed on macOS arm64 / Node 22.22.3

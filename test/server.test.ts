@@ -80,7 +80,7 @@ const modelCatalog = [
   { provider: "org/branch", id: "leaf", name: "Branch" },
   { provider: "fixture", id: "fork-model", name: "Fork model" },
 ];
-type ModelCase = "success" | "planning" | "suggestions" | "rate-limits" | "conflict" | "empty" | "missing-current" | "malformed-catalog" | "catalog-error"
+type ModelCase = "success" | "apps" | "planning" | "suggestions" | "rate-limits" | "conflict" | "empty" | "missing-current" | "malformed-catalog" | "catalog-error"
   | "set-error" | "set-invalid" | "set-wrong-return" | "state-mismatch" | "state-error" | "state-missing"
   | "state-wrong-file" | "post-catalog-conflict" | "streaming" | "compacting" | "pending-async" | "queued" | "unsettled";
 
@@ -141,7 +141,9 @@ const models = ${JSON.stringify(modelCatalog)};
 if (${JSON.stringify(modelCase)} === "rate-limits") currentModel = models[0] = { ...models[0], provider: "anthropic" };
 const emit = (frame) => process.stdout.write(JSON.stringify(frame) + "\\n");
 let planModeEnabled = ${JSON.stringify(modelCase)} === "planning" ? false : undefined;
-if (planModeEnabled !== undefined || ${JSON.stringify(modelCase)} === "suggestions") emit({ type: "ready" });
+let hostTool;
+let hostPrompt;
+if (planModeEnabled !== undefined || ["suggestions", "apps"].includes(${JSON.stringify(modelCase)})) emit({ type: "ready" });
 const availableModels = () => {
   if (${JSON.stringify(mode)} !== "model-config") return [models[0], models[3]];
   if (${JSON.stringify(modelCase)} === "empty") return [];
@@ -212,6 +214,30 @@ input.on("line", (line) => {
   }
   if (${JSON.stringify(mode)} === "mcp-session" || ${JSON.stringify(mode)} === "fork-session" || ${JSON.stringify(mode)} === "model-config" || ${JSON.stringify(mode)} === "title-control") {
     require("node:fs").appendFileSync(require("node:path").join(__dirname, "rpc-commands.jsonl"), line + "\\n");
+  }
+  if (${JSON.stringify(modelCase)} === "apps") {
+    if (command.type === "set_host_tools") {
+      hostTool = command.tools[0]?.name;
+      return respond(command, { toolNames: command.tools.map(tool => tool.name) });
+    }
+    if (command.type === "prompt" && hostTool) {
+      hostPrompt = command.id;
+      respond(command, { agentInvoked: true });
+      emit({ type: "agent_start" });
+      emit({ type: "tool_execution_start", toolName: hostTool, toolCallId: "origin", args: { card: 1 } });
+      emit({ type: "extension_ui_request", id: "ui", method: "select", approval: true, toolCallId: "origin",
+        title: "Approve native call?", options: ["Approve Once", "Approve for session", "Deny"] });
+      return;
+    }
+    if (command.type === "extension_ui_response" && command.id === "ui" && command.value === "Approve Once") {
+      emit({ type: "host_tool_call", id: "host", toolName: hostTool, toolCallId: "origin", arguments: { card: 1 } });
+      return;
+    }
+    if (command.type === "host_tool_result" && command.id === "host") {
+      emit({ type: "tool_execution_end", toolCallId: "origin", toolName: hostTool, result: command.result, isError: command.isError });
+      emit({ type: "prompt_result", id: hostPrompt, agentInvoked: true, status: "completed", sessionSettled: true });
+      return;
+    }
   }
   if (command.type === "switch_session" && ${JSON.stringify(mode)} === "fork-session") {
     if (${JSON.stringify(forkCase)} === "hold-switch") {
@@ -398,6 +424,7 @@ type PendingRequest = Deferred<unknown>;
 type Harness = {
   request<T>(method: string, params: Record<string, unknown>): Promise<T>;
   notify(method: string, params: Record<string, unknown>): void;
+  respond(id: number, result: unknown): void;
   inputEvents: ("eof" | "error" | "cancel")[];
   endInput(): void;
   errorInput(reason: unknown): void;
@@ -426,13 +453,13 @@ function harness(
         const line = buffered.slice(0, separator);
         buffered = buffered.slice(separator + 1);
         if (!line) continue;
-        const message = JSON.parse(line) as { id?: number; method?: string; result?: unknown; params?: unknown; error?: { message?: string } };
+        const message = JSON.parse(line) as { id?: number; method?: string; result?: unknown; params?: unknown; error?: { message?: string; code?: number } };
         await onOutput(message, controller);
-        if (message.id === undefined) continue;
+        if (message.method || message.id === undefined) continue;
         const request = pending.get(message.id);
         if (!request) continue;
         pending.delete(message.id);
-        if (message.error) request.reject(new Error(message.error.message ?? "ACP request failed"));
+        if (message.error) request.reject(Object.assign(new Error(message.error.message ?? "ACP request failed"), { code: message.error.code }));
         else request.resolve(message.result);
       }
     },
@@ -466,6 +493,9 @@ function harness(
       pending.set(id, result);
       input.enqueue(encoder.encode(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`));
       return result.promise as Promise<T>;
+    },
+    respond(id: number, result: unknown) {
+      input.enqueue(encoder.encode(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`));
     },
     notify(method: string, params: Record<string, unknown>) {
       input.enqueue(encoder.encode(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`));
@@ -1137,6 +1167,122 @@ describe("OMP ACP server lifecycle", () => {
         RPC_TIMEOUT_MS
       );
       expect(session.sessionId).toBe("/tmp/fake-omp-session.jsonl");
+    } finally {
+      restorePath(previousPath);
+      await client.close();
+    }
+  });
+
+  it.each([undefined, null, 1, {}, { version: "1" }, { version: 2 }])("requires first-initialize MCP Apps v1 (%j)", async (value) => {
+    const client = harness(() => { throw new Error("unexpected OMP spawn"); });
+    try {
+      for (const mcpApps of [value, { version: 1 }]) {
+        const reply = await client.request<acp.InitializeResponse>("initialize", {
+          protocolVersion: 1, clientCapabilities: { _meta: { lody: { mcpApps } } },
+        });
+        expect(reply.agentCapabilities).not.toHaveProperty("mcpCapabilities");
+        expect(reply.agentCapabilities?._meta?.lody).toEqual(expectedLody);
+      }
+      for (const op of ["load", "resource/read", "tool/call"]) {
+        await expect(client.request("_lody/mcp_apps/" + op, {})).rejects.toMatchObject({ code: -32600 });
+      }
+    } finally { await client.close(); }
+  });
+
+  it("binds all three MCP Apps methods to the approved, model-visible call over ACP", async () => {
+    const directory = await fakeOmp("mcp-session", "success", "apps");
+    const previousPath = process.env.PATH;
+    process.env.PATH = [directory, dirname(process.execPath)].join(delimiter);
+    const server = { name: "cards", type: "acp", serverId: "opaque-registration" };
+    const sessionId = join(directory, "native-session.jsonl");
+    const scope = { sessionId, toolCallId: "origin" };
+    const resourceUri = "ui://cards/panel";
+    const inputSchema = { type: "object", properties: { card: { type: "number" } } };
+    const app = { version: 1, server: server.name, tool: "show", resourceUri, appName: "Panel" };
+    const tools = [
+      { name: "show", title: "Panel", inputSchema, _meta: { ui: { resourceUri }, private: "view-only" } },
+      { name: "save", inputSchema, _meta: { ui: { visibility: ["app"] } } },
+      { name: "background", inputSchema, _meta: { ui: { visibility: ["model"] } } },
+    ];
+    const toolResult = { resultType: "complete", _meta: { value: "view-only" }, structuredContent: { number: 1 },
+      content: [{ type: "text", text: "model info", _meta: { note: "view-only" } },
+        { type: "text", text: "view-only", annotations: { audience: ["user"] } },
+        { type: "resource", resource: { uri: resourceUri, text: "view-only" } }] };
+    const read = { resultType: "complete", contents: [{ uri: resourceUri, text: "<b>view-only</b>",
+      mimeType: "text/html;profile=mcp-app" }] };
+    const saved = { resultType: "complete", content: [{ type: "text", text: "saved" }] };
+    const original = Promise.withResolvers<number>();
+    const messages: Record<string, unknown>[] = [];
+    const approvals: unknown[] = [];
+    const notices: unknown[] = [];
+    const client = harness(process.platform === "win32" ? syntheticSpawn(directory) : undefined, undefined, (frame) => {
+      if (frame.method === "session/update") notices.push(frame.params);
+      if (frame.id === undefined) return;
+      if (frame.method === "session/request_permission") {
+        approvals.push(frame.params);
+        client.respond(frame.id, { outcome: { outcome: "selected", optionId: "once" } });
+      } else if (frame.method === "mcp/message") {
+        const message = frame.params as { method: string; params: { name?: string } };
+        messages.push(message);
+        if (message.method === "tools/call" && message.params.name === "show") original.resolve(frame.id);
+        else client.respond(frame.id, { result: message.method === "tools/list" ? { resultType: "complete", tools }
+          : message.method === "resources/read" ? read : saved });
+      }
+    });
+    try {
+      const init = await client.request<acp.InitializeResponse>("initialize", {
+        protocolVersion: 1, clientCapabilities: { _meta: { lody: { mcpApps: { version: 1 } } } },
+      });
+      expect(init.agentCapabilities?.mcpCapabilities).toEqual({ acp: true });
+      expect(init.agentCapabilities?._meta?.lody).toEqual({ ...expectedLody, mcpApps: { version: 1 } });
+      await expect(client.request("_lody/mcp_apps/load", scope)).rejects.toMatchObject({ code: -32602 });
+      await client.request("session/new", { cwd: directory, mcpServers: [
+        server, { name: "ignore", command: "not-a-process", args: [], env: [{ name: "TOKEN", value: "view-only" }] },
+      ] });
+      expect(messages).toHaveLength(1);
+      expect(messages[0]).not.toHaveProperty("sessionId");
+      const prompt = client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "show card" }] });
+      const ticket = await withTimeout(original.promise, "MCP tools/call", RPC_TIMEOUT_MS);
+      expect(approvals).toMatchObject([{ sessionId, toolCall: { toolCallId: "origin", title: "cards · show", rawInput: { card: 1 } },
+        options: [{ kind: "allow_once" }, { kind: "reject_once" }] }]);
+      expect(notices).toContainEqual({ sessionId, update: { sessionUpdate: "tool_call", toolCallId: "origin",
+        status: "in_progress", title: "cards · show", kind: "other", _meta: { is_mcp_tool_call: true, lody: { mcpApp: app } } } });
+      await expect(client.request("_lody/mcp_apps/load", scope)).resolves.toEqual({ app, toolInput: { card: 1 }, toolResult: null });
+      client.respond(ticket, { result: toolResult });
+      await expect(prompt).resolves.toEqual({ stopReason: "end_turn" });
+      expect(notices).toContainEqual({ sessionId, update: { sessionUpdate: "tool_call_update", toolCallId: "origin", status: "completed" } });
+      await expect(client.request("_lody/mcp_apps/load", scope)).resolves.toEqual({ app, toolInput: { card: 1 }, toolResult });
+      await expect(client.request("_lody/mcp_apps/resource/read", { ...scope, uri: resourceUri })).resolves.toEqual(read);
+      const invoke = "_lody/mcp_apps/tool/call";
+      await expect(client.request(invoke, { ...scope, name: "save", arguments: { card: 2 } })).resolves.toEqual(saved);
+      for (const bad of [{ name: "save", serverId: "other" }, { name: "save", sessionId: "other" },
+        { name: "save", toolCallId: "other" }, { name: "save", arguments: [] }, { name: "background" }, { name: "missing" }]) {
+        await expect(client.request(invoke, { ...scope, ...bad })).rejects.toMatchObject({ code: -32602 });
+      }
+      expect(messages.filter((m) => m.method === "tools/call")).toMatchObject([
+        { ...scope, params: { name: "show", arguments: { card: 1 } } }, { ...scope, params: { name: "save", arguments: { card: 2 } } },
+      ]);
+      expect(messages[1]).toMatchObject({ sessionId, method: "tools/list" });
+      for (const message of messages.slice(2)) expect(message).toMatchObject(scope);
+      expect(new Set(messages.map((m) => m.requestId)).size).toBe(messages.length);
+      for (const message of messages) expect(message).toMatchObject({
+        serverId: server.serverId, requestId: expect.any(String),
+        params: { _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientInfo": { name: packageJson.name, version: packageJson.version },
+          "io.modelcontextprotocol/clientCapabilities": { extensions: { "io.modelcontextprotocol/ui": {
+            mimeTypes: ["text/html;profile=mcp-app"],
+          } } } } },
+      });
+      await client.request("session/resume", { cwd: directory, sessionId, mcpServers: [] });
+      await expect(client.request("_lody/mcp_apps/load", scope)).rejects.toMatchObject({ code: -32602 });
+      const raw = await readFile(join(directory, "rpc-commands.jsonl"), "utf8");
+      expect(raw).not.toMatch(/opaque-registration|not-a-process|view-only|ui:\/\/|serverId|mcpServers/);
+      const commands = raw.trim().split("\n").map((s) => JSON.parse(s) as Record<string, unknown>);
+      expect(commands.filter((m) => m.type === "set_host_tools")).toMatchObject([
+        { tools: [{ parameters: inputSchema, label: "show", loadMode: "essential" }] }, { tools: [] },
+      ]);
+      expect(commands.find((m) => m.type === "host_tool_result")).toEqual({ type: "host_tool_result", id: "host",
+        result: { content: [{ type: "text", text: "model info" }], details: {} }, isError: false });
     } finally {
       restorePath(previousPath);
       await client.close();

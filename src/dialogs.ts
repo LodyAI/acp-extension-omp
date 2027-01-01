@@ -1,5 +1,6 @@
 import type { RequestPermissionRequest, RequestPermissionResponse } from "@agentclientprotocol/sdk";
 import { z } from "zod";
+import type { OmpApps } from "./mcp-apps.js";
 import { prepareForm, type FormHost, type FormReply } from "./elicitation.js";
 
 type Frame = Record<string, unknown>;
@@ -25,7 +26,7 @@ const blocking = new Set(["select", "confirm", "input", "editor", "form", "ask"]
 export class OmpDialogs {
   private sessionId?: string;
   askEnabled = false;
-  private readonly tools = new Set<string>();
+  private readonly tools = new Map<string, string>();
   private readonly usedTools = new Set<string>();
   private readonly reserved = new Set<string>();
   private readonly pending = new Map<string, Pending>();
@@ -34,6 +35,7 @@ export class OmpDialogs {
     private readonly host: DialogHost,
     private readonly send: (frame: Frame) => void,
     private readonly waiting: (pending: boolean) => void,
+    private readonly apps?: Pick<OmpApps, "decision" | "permissionInfo">,
   ) {}
 
   begin(sessionId: string): void {
@@ -61,7 +63,7 @@ export class OmpDialogs {
       this.usedTools.add(key);
       if (start && fresh && !("parentToolCallId" in frame) &&
         typeof frame.toolName === "string" && frame.toolName.trim()) {
-        this.tools.add(key);
+        this.tools.set(key, frame.toolName);
       } else {
         this.tools.delete(key);
         for (const [id, task] of this.pending) {
@@ -95,15 +97,17 @@ export class OmpDialogs {
       return this.reply(requestId, { cancelled: true });
     }
     const { toolCallId, title, options, timeout } = parsed.data;
+    const app = this.apps?.permissionInfo(toolCallId, this.tools.get(toolCallId)!, requestId);
     // A second prompt for the same tool is not a second independently verified call.
     this.tools.delete(toolCallId);
+    if (app === null) return this.reply(requestId, { cancelled: true });
     const once = options.filter((label) => label === "Approve" || label === "Approve Once");
     if (once.length !== 1 || options.filter((label) => label === "Deny").length !== 1) {
       return this.reply(requestId, { cancelled: true });
     }
     this.wait(requestId, toolCallId, timeout, async (signal) => {
-      const { outcome } = await ask({
-        sessionId, toolCall: { toolCallId, title, status: "pending", kind: "other" },
+      const { outcome } = await (app?.request ?? ask)({
+        sessionId, toolCall: { toolCallId, title, status: "pending", kind: "other", ...app?.info },
         options: [
           { optionId: "once", name: once[0], kind: "allow_once" },
           { optionId: "deny", name: "Deny", kind: "reject_once" },
@@ -126,6 +130,8 @@ export class OmpDialogs {
       this.pending.delete(id);
       if (!this.pending.size) this.waiting(false);
       clearTimeout(task.timer);
+      if (toolCallId) this.apps?.decision(toolCallId, id, "value" in reply &&
+        (reply.value === "Approve" || reply.value === "Approve Once"));
       this.reply(id, reply);
     };
     if (timeout !== undefined) {

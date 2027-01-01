@@ -3,6 +3,8 @@ import type * as acp from "@agentclientprotocol/sdk";
 import { basename } from "node:path";
 import { z } from "zod";
 import { createPlanModeConfigOption, LODY_PLAN_MODE_CONFIG_ID } from "acp-extension-core";
+import { OmpApps } from "./mcp-apps.js";
+import { servers, type McpRequest, type Server } from "./mcp-transport.js";
 import { rootNoticeStart, runNotice } from "./notices.js";
 import { streamPhase } from "./message-phase.js";
 import { OmpPlanMode } from "./plan-mode.js";
@@ -30,6 +32,7 @@ import { OmpRpcTransport, OmpUnsupportedCommand, type OmpStream } from "./rpc-tr
 
 export type OmpHost = DialogHost & {
   booleanConfig?: boolean;
+  mcp?: McpRequest;
   update(notification: acp.SessionNotification): Promise<void>;
   usage(usage: SessionUsageUpdate): void | Promise<void>;
   suggestion?(value: LodyPromptSuggestion): void | Promise<void>;
@@ -57,7 +60,7 @@ const startupSessionConfigSchema = z.object({
   }).optional(),
 });
 
-type Startup = { model?: string; plan?: boolean };
+type Startup = { model?: string; plan?: boolean; servers?: Server[] };
 type OmpModel = z.infer<typeof ompModelSchema>;
 
 const ompStateSchema = z.object({
@@ -278,6 +281,7 @@ function promptContent(blocks: acp.ContentBlock[]) {
 export class OmpRpcConnection {
   private readonly rpc: OmpRpcTransport;
   private readonly dialogs: OmpDialogs;
+  private readonly apps?: OmpApps;
   private readonly steering: OmpSteering;
   private readonly limits: OmpRateLimits;
   private readonly plan: OmpPlanMode;
@@ -334,9 +338,21 @@ export class OmpRpcConnection {
       this.enqueueNotification(() => this.host.steerApplied!(value));
       return this.notificationTail;
     });
+    let nativeDialog = false;
+    let appDialog = false;
+    if (host.mcp) this.apps = new OmpApps(this.rpc, host.mcp, host.permission, (notice, allow) => {
+      this.enqueueNotification(() => { if (!allow || allow()) return this.host.update(notice); });
+      return this.notificationTail;
+    }, (pending) => {
+      appDialog = pending;
+      this.activity?.dialog(nativeDialog || appDialog);
+    });
     this.dialogs = new OmpDialogs(host, (frame) => {
       void this.rpc.send(frame).catch(() => this.rpc.close());
-    }, (pending) => this.activity?.dialog(pending));
+    }, (pending) => {
+      nativeDialog = pending;
+      this.activity?.dialog(nativeDialog || appDialog);
+    }, this.apps);
   }
 
   async getRateLimits(filter: RateLimitsGetRequest): Promise<RateLimitsSnapshot> {
@@ -348,11 +364,13 @@ export class OmpRpcConnection {
   async newSession(request: acp.NewSessionRequest): Promise<acp.NewSessionResponse> {
     if (this.active || this.sessionChanging || this.goalChanging || this.cancellationInFlight) throw new Error("OMP work is still active");
     const startup = this.startupConfig(request._meta);
+    if (this.apps) startup.servers = servers(request.mcpServers);
     this.sessionChanging = true;
     try {
       const origin = requestedProject(request._meta?.lody);
       const project = origin ? await this.project(request.cwd, origin) : undefined;
       const initial = this.pristine;
+      if (this.apps) await this.apps.clear();
       this.invalidateSession("single");
       this.titleEligible = !process.env.PI_NO_TITLE;
       const result = await this.rpc.request("new_session");
@@ -434,6 +452,7 @@ export class OmpRpcConnection {
     if (!request.sessionId) throw new Error("OMP native session id is required");
     if (this.active || this.sessionChanging || this.goalChanging || this.cancellationInFlight) throw new Error("OMP work is still active");
     const startup = this.startupConfig(request._meta);
+    if (this.apps) startup.servers = servers(request.mcpServers);
     this.sessionChanging = true;
     try {
       const origin = requestedProject(request._meta?.lody);
@@ -442,6 +461,7 @@ export class OmpRpcConnection {
       const nativeId = this.nativeSessionId;
       // A cold switch can write to the source. Verify the durable cut before changing any binding.
       const expected = turnId ? throughTurn(request.sessionId, await this.snapshotHistory(request.sessionId, request.cwd), turnId) : undefined;
+      if (this.apps) await this.apps.clear();
       this.invalidateSession();
       const source = await this.forkSource(request.sessionId, owned, nativeId, !!turnId, project);
       if (
@@ -845,6 +865,7 @@ export class OmpRpcConnection {
         return;
       }
       active.abortState = "requested";
+      this.apps?.settle();
       const abort = this.steering.abort();
       this.dialogs.close({ dismissForms: true });
       await abort;
@@ -963,12 +984,14 @@ export class OmpRpcConnection {
   private async openExactSession(request: acp.ResumeSessionRequest | acp.LoadSessionRequest): Promise<acp.NewSessionResponse> {
     const nativeSession = request.sessionId;
     const startup = this.startupConfig(request._meta);
+    if (this.apps) startup.servers = servers(request.mcpServers);
     if (!nativeSession) throw new Error("OMP native session id is required");
     if (this.active || this.sessionChanging || this.goalChanging || this.cancellationInFlight) throw new Error("OMP work is still active");
     this.sessionChanging = true;
     try {
       const origin = requestedProject(request._meta?.lody);
       const project = origin ? await this.project(request.cwd, origin, nativeSession) : undefined;
+      if (this.apps) await this.apps.clear();
       this.invalidateSession("single");
       const state = await this.switchSession(nativeSession, project);
       return await this.prepareSession(state, startup, project ? state.sessionId : undefined, project);
@@ -1034,6 +1057,12 @@ export class OmpRpcConnection {
     return { model: parsed.data.modelId ?? options?.model, plan };
   }
 
+  mcpApps(sessionId: string): OmpApps {
+    this.assertSession(sessionId);
+    if (this.failure || this.sessionChanging || !this.apps) throw new Error("MCP app is unavailable");
+    return this.apps;
+  }
+
   subagentControls(sessionId: string): OmpSubagents {
     this.assertSession(sessionId);
     if (this.sessionChanging || !this.subagents) throw new Error("OMP subagent control is unavailable");
@@ -1056,7 +1085,16 @@ export class OmpRpcConnection {
     project?: ProjectBinding): Promise<acp.NewSessionResponse> {
     try {
       if (project) await project.verify(state);
+      if (startup.servers?.length) {
+        if (!this.ready || !this.apps) throw new Error("MCP app is unavailable");
+        await this.apps.prepare(startup.servers, state);
+        requiredNativeId = state.sessionId;
+      }
       return await this.bindSession(state, startup, requiredNativeId, project);
+    } catch (error) {
+      this.apps?.retire();
+      if (this.apps?.registered) this.rpc.close();
+      throw error;
     } finally {
       // Even a rejected activation may have started work with unscoped late frames.
       for (const frame of this.activationFrames ?? []) this.reserveUnownedTool(frame);
@@ -1225,6 +1263,7 @@ export class OmpRpcConnection {
   }
 
   private invalidateSession(next?: "single"): void {
+    this.apps?.retire();
     // A failed selection may have switched files. A cold fork opens more than one.
     this.titleEligible = false;
     this.acceptUnscopedUi = next === "single" && this.pristine;
@@ -1306,6 +1345,11 @@ export class OmpRpcConnection {
   private event(frame: Record<string, unknown>): void {
     this.plan.observe(frame);
     if (this.failure) return;
+    const owner = this.active;
+    this.apps?.observe(frame, !!owner?.admitted && owner.rootRun === "active" && owner.noticeRun === "open" &&
+      !owner.abortState && !owner.commandFailure && !owner.goal && !owner.terminal && !owner.completion &&
+      !this.sessionChanging && owner.sessionFile === this.sessionId);
+    if (this.failure) return;
     if (frame.type === "title_change" || frame.type === "session_title_changed" ||
       (frame.type === "session_info_update" && hasOwn(frame, "title")) ||
       (frame.type === "extension_ui_request" && frame.method === "setTitle")) this.preserveTitle();
@@ -1359,6 +1403,7 @@ export class OmpRpcConnection {
         if (frame.type === "agent_end" && frame.yielded === true && Array.isArray(frame.messages) &&
           lastAssistantMessage(frame.messages)?.stopReason === "aborted") active.noticeRun = "cancelled";
         if (frame.type === "agent_end" || frame.type === "session_settled") active.rootRun = "ended";
+        if (active.rootRun === "ended") this.apps?.settle(frame.type === "agent_start");
         if (frame.type === "session_settled" && active.noticeRun === "open") active.noticeRun = "settled";
       }
       this.steering.observe(frame, reused);
@@ -1454,6 +1499,8 @@ export class OmpRpcConnection {
     }
     if (frame.type === "prompt_result" && typeof frame.id === "string") {
       if (!active || active.id !== frame.id) return;
+      // A matching native result ends tool authority even when settlement is still pending.
+      this.apps?.settle();
       this.steering.endRun();
       if (this.failure) return;
       if (frame.agentInvoked === false) active.localHandled = true;
@@ -1630,6 +1677,7 @@ export class OmpRpcConnection {
         this.background?.settle();
         this.activity?.settle();
       }
+      this.apps?.settle();
       this.dialogs.close();
       active.activities.settle(active.outcome === "aborted");
       if (this.manualCompaction?.owner === active.id && (!active.localHandled || active.outcome !== "completed" || active.commandFailure)) {
@@ -1802,6 +1850,7 @@ export class OmpRpcConnection {
   private fail(error: Error): void {
     const safe = this.safeError(error);
     this.failure = safe;
+    this.apps?.retire();
     this.steering.close();
     this.limits.retire(false);
     this.subagents?.retire();

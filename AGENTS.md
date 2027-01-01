@@ -7,7 +7,7 @@
 - 原生会话身份必须是精确的 OMP `sessionFile`。缺失或被换成另一个身份时拒绝。不要创建空的回退会话。
 - 终端 OMP abort 映射为 ACP 取消。EOF 或子进程退出使进行中的工作失败。不要合成成功，也不要重试 prompt。
 - 用量只来自终端 assistant 的 `message.usage`，经 `SessionUsageAccumulator`。省略的 cost 仍为未知。
-- 不要宣告未实现的控制。ACP 会话入口可以收下宿主给的 MCP 列表，但绝不转发给 OMP、不宣告 MCP 能力，也不代表工具桥。在有协议证明的 host-tool 桥和已审查的 Core 能力之前，仍不做桥。
+- 不要宣告未实现的控制。仅向已协商 Core `mcpApps` v1 的客户端声明 `mcpCapabilities.acp`，通过宿主提供的 `type: "acp"` 路由和已核实的 OMP host-tool 调用提供应用。不得启动 MCP 服务、宣告其他 MCP 传输，或把服务器配置、路由 ID、凭据、视图资源和私有结果元数据送给 OMP。
 - 测试和 smoke 只用合成夹具，或隔离的 profile / 本地端点。不要捕获用户会话、凭据或付费提供商数据。
 
 文档用中文写。协议名、命令、文件路径和代码标识保持原文。
