@@ -9,8 +9,10 @@ import { ndJsonStream } from "@agentclientprotocol/sdk";
 import type * as acp from "@agentclientprotocol/sdk";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import packageJson from "../package.json" with { type: "json" };
-import expectedLody from "../scripts/expected-lody-capabilities.json" with { type: "json" };
+import commonLody from "../scripts/expected-lody-capabilities.json" with { type: "json" };
 import { closeOnSignals, serve } from "../src/server.js";
+
+const expectedLody = process.platform === "win32" ? commonLody : { ...commonLody, worktreeProject: { version: 1 } };
 
 // node:fs live bindings are not configurable, so vi.spyOn(writeSync) cannot see the diagnostic.
 const fsControl = vi.hoisted(() => ({

@@ -60,14 +60,16 @@ function unchanged(a: BigIntStats, b: BigIntStats): boolean {
     a.size === b.size && a.ctimeNs === b.ctimeNs && a.mtimeNs === b.mtimeNs;
 }
 
-async function readJournal(file: string): Promise<string> {
+// Read only a stable, owned, single-link regular file. The project check also uses
+// this for Git's bounded one-line worktree registration records.
+export async function readOwnedText(file: string, limit: number, headerOnly = false): Promise<string> {
   const before = await lstat(file, { bigint: true });
   if (!before.isFile() || before.nlink !== 1n || !process.getuid || before.uid !== BigInt(process.getuid()) ||
-    !before.size || before.size > fileLimit || !constants.O_NOFOLLOW || await realpath(file) !== file) invalid();
+    !before.size || (!headerOnly && before.size > limit) || !constants.O_NOFOLLOW || await realpath(file) !== file) invalid();
   const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     if (!unchanged(before, await handle.stat({ bigint: true }))) invalid();
-    const bytes = Buffer.alloc(Number(before.size));
+    const bytes = Buffer.alloc(Math.min(Number(before.size), limit));
     for (let offset = 0; offset < bytes.byteLength;) {
       const { bytesRead } = await handle.read(bytes, offset, bytes.byteLength - offset, offset);
       if (!bytesRead) invalid();
@@ -75,11 +77,29 @@ async function readJournal(file: string): Promise<string> {
     }
     if (!unchanged(before, await handle.stat({ bigint: true })) || await realpath(file) !== file ||
       !unchanged(before, await lstat(file, { bigint: true }))) invalid();
-    if (bytes.at(-1) !== 10) invalid();
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    const complete = headerOnly ? bytes.subarray(0, bytes.lastIndexOf(10) + 1) : bytes;
+    return new TextDecoder("utf-8", { fatal: true }).decode(complete);
   } finally {
     await handle.close();
   }
+}
+
+async function readJournal(file: string): Promise<string> {
+  const text = await readOwnedText(file, fileLimit);
+  if (!text.endsWith("\n")) invalid();
+  return text;
+}
+
+const projectHeader = header.extend({ additionalDirectories: z.tuple([]).optional() });
+
+export async function verifyProjectHeader(file: string, nativeId: string, cwd: string): Promise<void> {
+  const lines = (await readOwnedText(file, 64 * 1024, true)).split("\n", 2);
+  const first: unknown = JSON.parse(lines[0]);
+  const session = projectHeader.parse(title.safeParse(first).success ? JSON.parse(lines[1]) : first);
+  // OMP resolves the recorded cwd lexically before entering it. An alias followed
+  // by ".." could otherwise pass realpath here and execute in another directory.
+  if (session.id !== nativeId || !isAbsolute(session.cwd) || resolve(session.cwd) !== session.cwd ||
+    await realpath(session.cwd) !== cwd) invalid();
 }
 
 /** Only a never-activated native process can supply the current profile's project directory. */
@@ -95,7 +115,8 @@ export async function coldHistory(file: string, cwd: string, anchor?: string, na
     const first: unknown = JSON.parse(lines[0]);
     const slot = title.safeParse(first).success;
     const session = header.parse(slot ? JSON.parse(lines[1]) : first);
-    if (session.id !== sessionId || !isAbsolute(session.cwd) || await realpath(session.cwd) !== await realpath(cwd)) invalid();
+    if (session.id !== sessionId || !isAbsolute(session.cwd) || resolve(session.cwd) !== session.cwd ||
+      await realpath(session.cwd) !== await realpath(cwd)) invalid();
     const entries = z.array(entry).max(100_000).parse(lines.slice(slot ? 2 : 1).map((line) => JSON.parse(line)));
     const last = entries.at(-1);
     return branch(entries, last?.activeLeafId !== undefined ? last.activeLeafId : last?.id ?? null);

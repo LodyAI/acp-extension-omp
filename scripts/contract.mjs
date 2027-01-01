@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import expectedLody from "./expected-lody-capabilities.json" with { type: "json" };
+import commonLody from "./expected-lody-capabilities.json" with { type: "json" };
 import { access, copyFile, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { constants, readFileSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
@@ -8,6 +8,8 @@ import { createServer } from "node:http";
 import { createInterface } from "node:readline";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve, sep } from "node:path";
+
+const expectedLody = process.platform === "win32" ? commonLody : { ...commonLody, worktreeProject: { version: 1 } };
 
 // Real OMP, synthetic model only: no user profile, credentials, or external endpoint.
 const entry = resolve(process.argv[2] ?? "dist/index.js");

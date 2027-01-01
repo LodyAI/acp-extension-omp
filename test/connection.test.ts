@@ -726,6 +726,251 @@ describe("OMP RPC connection", () => {
     });
   });
 
+  describe.skipIf(process.platform === "win32")("worktree project", () => {
+    const anchorId = "00000000-1111-2222-3333-000000000000";
+    const firstId = "00000000-1111-2222-3333-000000000001";
+    const nextId = "00000000-1111-2222-3333-000000000002";
+    const name = (id: string) => "2026-10-11T00-00-00-123Z_" + id + ".jsonl";
+    const meta = (originProjectPath: string) => ({ lody: { worktreeProject: { version: 1, originProjectPath } } });
+
+    async function checkout(nested = false) {
+      const base = await realpath(await mkdtemp(join(tmpdir(), "omp-project-")));
+      directories.push(base);
+      const origin = join(base, "original");
+      const root = join(base, "checkout");
+      const common = join(origin, ".git");
+      const admin = join(common, "worktrees", "linked");
+      const alias = join(base, "alias");
+      const cwd = nested ? join(root, "pkg") : root;
+      const project = nested ? join(origin, "pkg") : origin;
+      const dir = join(base, "profile", "sessions", "-tmp-" + basename(base) + (nested ? "-checkout-pkg" : "-checkout"));
+      for (const d of [cwd, project, admin, join(common, "objects"), join(common, "refs"), dir]) {
+        await mkdir(d, { recursive: true });
+      }
+      await symlink(project, alias);
+      await writeFile(join(root, ".git"), "gitdir: ../original/.git/worktrees/linked\n");
+      await writeFile(join(admin, "gitdir"), "../../../../checkout/.git\n");
+      await writeFile(join(admin, "commondir"), "../..\n");
+      for (const d of [admin, common]) await writeFile(join(d, "HEAD"), "ref: refs/heads/fixture\n");
+      const source = join(dir, name(firstId));
+      const fork = join(dir, name(nextId));
+      const save = async (path: string, id: string, fields: Record<string, unknown> = {}) => {
+        const header = { type: "session", id, version: 3, cwd, ...fields };
+        await writeFile(path, '{"type":"title","v":1,"title":""}' + "\n" + JSON.stringify(header) + "\n");
+      };
+      await save(source, firstId);
+      await save(fork, nextId);
+      const p = peer();
+      peers.push(p);
+      p.state.sessionFile = join(dir, name(anchorId));
+      p.state.sessionId = anchorId;
+      p.setState((c) => p.reply(c, { ...p.state, isSettled: true }));
+      const select = (file: string, id: string) => {
+        p.state.sessionFile = file;
+        p.state.sessionId = id;
+      };
+      p.setSessionChange((c) => { select(source, firstId); p.reply(c, { cancelled: false }); });
+      p.onCommand("get_session_lease", (c) => p.reply(c, { held: [], unknown: [] }));
+      p.setFork((c) => { select(fork, nextId); p.reply(c, { cancelled: false }); });
+      const request = { cwd, sessionId: source, mcpServers: [], _meta: meta(alias) };
+      return { p, request, base, root, common, admin, origin, project, cwd, dir, alias, select, source, fork, save };
+    }
+
+    it.each([true, false])("keeps the verified cwd for each entry and never passes the project as a root (nested=%s)", async (nested) => {
+      const { p, request, source, fork, admin, root, origin } = await checkout(nested);
+      expect((await p.connection.newSession(request)).sessionId).toBe(source);
+      expect((await p.connection.forkSession(request)).sessionId).toBe(fork);
+      await writeFile(join(root, ".git"), "gitdir: " + admin + "\n");
+      await writeFile(join(admin, "gitdir"), join(root, ".git") + "\n");
+      expect((await p.connection.resumeSession(request)).sessionId).toBe(source);
+      expect((await p.connection.loadSession(request)).configOptions?.[0].id).toBe("model");
+      expect((await p.connection.prompt({ sessionId: source, prompt: [{ type: "text", text: "hello" }] })).stopReason).toBe("end_turn");
+      expect(JSON.stringify(p.received)).not.toContain(origin);
+      expect(p.received.filter((c) => c.type === "switch_session")).toEqual([
+        { type: "switch_session", id: expect.any(String), sessionPath: source },
+        { type: "switch_session", id: expect.any(String), sessionPath: source },
+      ]);
+    });
+
+    it("allows a cold fork only in the execution folder and preserves the original file", async () => {
+      const { p, request, source, fork } = await checkout();
+      const before = await readFile(source);
+      expect((await p.connection.forkSession(request)).sessionId).toBe(fork);
+      expect(await readFile(source)).toEqual(before);
+      await expect(p.connection.prompt({ sessionId: source, prompt: [] })).rejects.toThrow();
+    });
+
+    it.each(["cwd", "backlink"])("refuses a cold source changed during its lease check (%s)", async (mode) => {
+      const { p, request, source, origin, admin, save } = await checkout();
+      const checking = deferred<Record<string, unknown>>();
+      p.onCommand("get_session_lease", (command) => checking.resolve(command));
+      const pending = p.connection.forkSession(request);
+      const lease = await checking.promise;
+      if (mode === "cwd") await save(source, firstId, { cwd: origin });
+      else await rm(join(admin, "gitdir"));
+      p.reply(lease, { held: [], unknown: [] });
+      await expect(pending).rejects.toThrow("worktree project");
+      expect(p.received.some((item) => item.type === "switch_session" || item.type === "fork")).toBe(false);
+      await expect(p.connection.prompt({ sessionId: source, prompt: [] })).rejects.toThrow();
+    });
+
+    it("accepts an ordinary same-directory project and its alias without Git", async () => {
+      const { p, root, base, source, request } = await checkout();
+      await rm(join(root, ".git"));
+      await symlink(root, join(base, "here"));
+      expect((await p.connection.newSession({ ...request, _meta: meta(join(base, "here")) })).sessionId).toBe(source);
+    });
+
+    it.each(["load", "resume", "fork", "new"])("rejects a malformed project on %s before changing sessions", async (method) => {
+      const { p, request } = await checkout();
+      for (const worktreeProject of [null, {}, { version: 2, originProjectPath: request.cwd },
+        { version: 1, originProjectPath: "relative" }, { ...request._meta.lody.worktreeProject, extra: true }]) {
+        const args = { ...request, _meta: { lody: { worktreeProject } } };
+        await expect(method === "load" ? p.connection.loadSession(args)
+          : method === "resume" ? p.connection.resumeSession(args)
+          : method === "fork" ? p.connection.forkSession(args) : p.connection.newSession(args)).rejects.toThrow("worktree project");
+      }
+      expect(p.received).toEqual([]);
+    });
+
+    it.each(["wrong project", "different prefix", "missing", "marker", "backlink", "common", "link", "admin",
+      "missing HEAD", "unregistered", "oversize", "nested repo", "anchor", "bucket", "profile", "metadata link"])(
+      "requires a real registration in the same project and native managed directory (%s)", async (mode) => {
+        const { p, request, admin, root, base, origin, dir, cwd, common } = await checkout(true);
+        if (mode === "wrong project") request._meta = meta(base);
+        if (mode === "different prefix") request._meta = meta(origin);
+        if (mode === "missing") request._meta = meta(join(base, "missing"));
+        if (mode === "marker") await writeFile(join(root, ".git"), "gitdir: " + common);
+        if (mode === "backlink") await writeFile(join(admin, "gitdir"), join(base, "wrong") + "\n");
+        if (mode === "common") await writeFile(join(admin, "commondir"), "../..\nother");
+        if (mode === "link") {
+          await rename(join(admin, "gitdir"), join(admin, "moved"));
+          await symlink(join(admin, "moved"), join(admin, "gitdir"));
+        }
+        if (mode === "admin") await writeFile(join(root, ".git"), "gitdir: " + join(common, "outside", "linked"));
+        if (mode === "missing HEAD") await rm(join(admin, "HEAD"));
+        if (mode === "unregistered") await rm(join(admin, "gitdir"));
+        if (mode === "oversize") await appendFile(join(admin, "commondir"), "x".repeat(8192));
+        if (mode === "nested repo") await mkdir(join(cwd, ".git"));
+        if (mode === "anchor") p.state.sessionId = nextId;
+        if (mode === "bucket" || mode === "profile") {
+          const other = join(base, mode === "bucket" ? "sessions" : "other", mode === "bucket" ? "foreign" : basename(dir));
+          await mkdir(other, { recursive: true });
+          p.state.sessionFile = join(other, name(anchorId));
+        }
+        if (mode === "metadata link") {
+          await rename(join(root, ".git"), join(root, "saved"));
+          await symlink(join(root, "saved"), join(root, ".git"));
+        }
+        await expect(p.connection.newSession(request)).rejects.toThrow(/^OMP could not verify the worktree project$/u);
+        expect(p.received.map((item) => item.type)).toEqual(["get_state"]);
+      });
+
+    it.each(["ordinary load", "failed switch", "later switch", "later new"])(
+      "never promotes a caller-selected file into a profile anchor (%s)", async (mode) => {
+        const { p, request, base, dir, save, select } = await checkout();
+        const other = join(base, "foreign", "sessions", basename(dir));
+        await mkdir(other, { recursive: true });
+        const file = join(other, name(firstId));
+        const target = join(other, name(nextId));
+        await save(file, firstId);
+        await save(target, nextId);
+        if (mode === "later switch") await p.connection.newSession(request);
+        p.setSessionChange((c) => {
+          select(file, firstId);
+          p.reply(c, { cancelled: mode === "failed switch" });
+        });
+        const loaded = p.connection.loadSession({ ...request, _meta: undefined, sessionId: file });
+        if (mode === "failed switch") await expect(loaded).rejects.toThrow();
+        else await loaded;
+        if (mode === "later new") await p.connection.newSession({ ...request, _meta: undefined });
+        const start = p.received.length;
+        await expect(p.connection.resumeSession({ ...request, sessionId: target })).rejects.toThrow("worktree project");
+        expect(p.received.slice(start).every((item) => item.type === "get_state")).toBe(true);
+      });
+
+    it("can prove the profile from an ordinary first creation without more native work", async () => {
+      const { p, request, fork } = await checkout();
+      await p.connection.newSession({ ...request, _meta: undefined });
+      expect(p.received.map((c) => c.type)).toEqual(["new_session", "get_state", "get_available_models", "get_state"]);
+      expect((await p.connection.forkSession(request)).sessionId).toBe(fork);
+    });
+
+    it.each(["empty HEAD", "invalid HEAD", "invalid ref", "missing component"])(
+      "rejects invalid repository evidence before selecting a file (%s)", async (mode) => {
+        const { p, root, common, admin, request } = await checkout();
+        if (mode === "empty HEAD") await writeFile(join(common, "HEAD"), "");
+        if (mode === "invalid HEAD") await writeFile(join(admin, "HEAD"), "not a hash\n");
+        if (mode === "invalid ref") await writeFile(join(common, "HEAD"), "ref: refs/heads/bad..ref\n");
+        if (mode === "missing component") await writeFile(join(root, ".git"),
+          "gitdir: ../missing/../original/.git/worktrees/linked\n");
+        await expect(p.connection.resumeSession(request)).rejects.toThrow("worktree project");
+        expect(p.received.some((item) => item.type === "switch_session")).toBe(false);
+      });
+
+    it.each(["cwd", "origin", "header", "registration"])("rejects ambiguous symlink/.. paths before a native switch (%s)", async (mode) => {
+      const { p, base, root, request, origin, admin, source, save } = await checkout();
+      const child = join(mode === "origin" ? origin : root, "child");
+      await mkdir(child);
+      await symlink(child, join(base, "other"));
+      const ambiguous = join(base, "other") + "/..";
+      if (mode === "header") await save(source, firstId, { cwd: ambiguous });
+      if (mode === "cwd") request.cwd = ambiguous;
+      if (mode === "origin") request._meta = meta(ambiguous);
+      if (mode === "registration") {
+        await symlink(child, join(admin, "child"));
+        await writeFile(join(root, ".git"), "gitdir: " + join(admin, "child") + "/..\n");
+      }
+      await expect(p.connection.resumeSession(request)).rejects.toThrow("worktree project");
+      expect(p.received.some((item) => item.type === "switch_session")).toBe(false);
+    });
+
+    it.each(["cwd", "id", "version", "linked", "directory", "additional", "traversal", "broken"])(
+      "excludes unsafe source journals before load, resume or fork (%s)", async (mode) => {
+        const { p, request, base, source, dir, save, origin } = await checkout();
+        if (mode === "cwd") await save(source, firstId, { cwd: origin });
+        if (mode === "id") await save(source, nextId);
+        if (mode === "version") await save(source, firstId, { version: 2 });
+        if (mode === "linked") await link(source, join(base, "link"));
+        if (mode === "directory") {
+          request.sessionId = join(base, name(firstId));
+          await save(request.sessionId, firstId);
+        }
+        if (mode === "additional") await save(source, firstId, { additionalDirectories: [origin] });
+        if (mode === "traversal") request.sessionId = dir + "/../" + basename(dir) + "/" + name(firstId);
+        if (mode === "broken") await writeFile(source, '{"type":"session"');
+        await expect(p.connection.resumeSession(request)).rejects.toThrow("worktree project");
+        await expect(p.connection.loadSession(request)).rejects.toThrow("worktree project");
+        await expect(p.connection.forkSession(request)).rejects.toThrow("worktree project");
+        expect(p.received.every((item) => item.type === "get_state")).toBe(true);
+      });
+
+    it.each(["identity", "header", "repointed", "swapped directory", "backlink", "native ID", "fork"])(
+      "rechecks the project after native selection and does not admit a mismatched target (%s)", async (mode) => {
+        const { p, request, admin, origin, alias, cwd, source, fork, save, base } = await checkout();
+        if (mode === "identity") await save(source, nextId);
+        if (mode === "fork") await save(fork, nextId, { cwd: origin });
+        const reading = deferred<Record<string, unknown>>();
+        if (mode !== "fork" && mode !== "identity") p.setModels((c) => reading.resolve(c));
+        const pending = mode === "fork" ? p.connection.forkSession(request) : p.connection.newSession(request);
+        if (mode !== "fork" && mode !== "identity") {
+          const models = await reading.promise;
+          if (mode === "header") await save(source, firstId, { cwd: origin });
+          if (mode === "repointed") { await rm(alias); await symlink(cwd, alias); }
+          if (mode === "swapped directory") {
+            await rename(cwd, join(base, "old"));
+            await mkdir(cwd);
+          }
+          if (mode === "backlink") await rm(join(admin, "gitdir"));
+          if (mode === "native ID") p.state.sessionId = nextId;
+          p.reply(models, { models: p.models });
+        }
+        await expect(pending).rejects.toThrow();
+        await expect(p.connection.prompt({ sessionId: p.state.sessionFile, prompt: [] })).rejects.toThrow();
+        expect(p.received.some((c) => c.type === "prompt")).toBe(false);
+      });
+  });
+
   describe("Core prompt suggestions", () => {
     type Frame = Record<string, unknown>;
     const create = { cwd: "/work", mcpServers: [] };

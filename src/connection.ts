@@ -18,6 +18,7 @@ import { acceptedPrompt, OmpSteering } from "./steering.js";
 import type { RateLimitsGetRequest, RateLimitsSnapshot, RateLimitsUpdate } from "acp-extension-core";
 import { OmpRateLimits } from "./rate-limits.js";
 import { OmpSessionActivity } from "./session-activity.js";
+import { bindProject, nativeDirectory, requestedProject, type ProjectBinding } from "./project.js";
 import { generatedTitle, supportsTitle, unnamedFirstTurn } from "./titles.js";
 import { OmpBackground } from "./background.js";
 import { OmpActivities } from "./activities.js";
@@ -287,6 +288,7 @@ export class OmpRpcConnection {
   private nativeSessionId = "";
   private sessionGeneration = 0;
   private pristine = true;
+  private projectDirectory?: string;
   private interruptHistory?: () => void;
   private readonly messageGenerations = new Map<string, MessageOrigin>();
   private active: ActivePrompt | undefined;
@@ -332,23 +334,35 @@ export class OmpRpcConnection {
     const startupModel = this.startupModel(request._meta);
     this.sessionChanging = true;
     try {
+      const origin = requestedProject(request._meta?.lody);
+      const project = origin ? await this.project(request.cwd, origin) : undefined;
+      const initial = this.pristine;
       this.invalidateSession("single");
       this.titleEligible = !process.env.PI_NO_TITLE;
       const result = await this.rpc.request("new_session");
       if (this.cancelled(result)) throw new Error("OMP cancelled session creation");
-      return await this.prepareSession(await this.readState(), startupModel);
+      const state = await this.readState();
+      const response = await this.prepareSession(state, startupModel, project ? state.sessionId : undefined, project);
+      if (initial && !project && this.nativeSessionId === state.sessionId) this.projectDirectory = nativeDirectory(state);
+      return response;
     } finally {
       this.sessionChanging = false;
     }
   }
 
   async resumeSession(request: acp.ResumeSessionRequest): Promise<acp.NewSessionResponse> {
-    return this.openExactSession(request.sessionId, this.startupModel(request._meta));
+    return this.openExactSession(request);
   }
 
   async loadSession(request: acp.LoadSessionRequest): Promise<acp.LoadSessionResponse> {
-    const result = await this.openExactSession(request.sessionId, this.startupModel(request._meta));
+    const result = await this.openExactSession(request);
     return { configOptions: result.configOptions };
+  }
+
+  private async project(cwd: string, origin: string, source?: string): Promise<ProjectBinding> {
+    const anchor = await this.historyState(this.sessionId, this.nativeSessionId);
+    if (this.pristine) this.projectDirectory = nativeDirectory(anchor);
+    return bindProject(cwd, origin, anchor, source, this.pristine, this.projectDirectory);
   }
 
   private async historyState(file?: string, nativeId?: string, optional = false): Promise<OmpState> {
@@ -406,12 +420,14 @@ export class OmpRpcConnection {
     const startupModel = this.startupModel(request._meta);
     this.sessionChanging = true;
     try {
+      const origin = requestedProject(request._meta?.lody);
+      const project = origin ? await this.project(request.cwd, origin, request.sessionId) : undefined;
       const owned = request.sessionId === this.sessionId;
       const nativeId = this.nativeSessionId;
       // A cold switch can write to the source. Verify the durable cut before changing any binding.
       const expected = turnId ? throughTurn(request.sessionId, await this.snapshotHistory(request.sessionId, request.cwd), turnId) : undefined;
       this.invalidateSession();
-      const source = await this.forkSource(request.sessionId, owned, nativeId, !!turnId);
+      const source = await this.forkSource(request.sessionId, owned, nativeId, !!turnId, project);
       if (
         source.isStreaming || source.isCompacting || source.hasPendingAsyncWork ||
         (source.queuedMessageCount ?? 0) > 0 || source.isSettled === false
@@ -425,6 +441,7 @@ export class OmpRpcConnection {
         verifyForkHistory(request.sessionId, expected, throughTurn(request.sessionId, selected, turnId));
         await this.historyState(request.sessionId, source.sessionId);
       }
+      if (project) await project.verify(source);
       const result = z.object({ cancelled: z.boolean() }).safeParse(
         await this.rpc.request("fork", expected ? { entryId: expected.at(-1)!.id } : {}),
       );
@@ -439,7 +456,8 @@ export class OmpRpcConnection {
         verifyForkHistory(request.sessionId, expected, activeHistory(await this.rpc.request("get_entries")));
         await this.historyState(state.sessionFile, state.sessionId);
       }
-      return await this.prepareSession(state, startupModel, expected ? state.sessionId : undefined);
+      if (project && state.sessionId === source.sessionId) throw new Error("OMP did not provide a new fork identity");
+      return await this.prepareSession(state, startupModel, expected || project ? state.sessionId : undefined, project);
     } finally {
       this.sessionChanging = false;
     }
@@ -905,13 +923,18 @@ export class OmpRpcConnection {
     this.rpc.close();
   }
 
-  private async openExactSession(nativeSession: string, startupModel?: string): Promise<acp.NewSessionResponse> {
+  private async openExactSession(request: acp.ResumeSessionRequest | acp.LoadSessionRequest): Promise<acp.NewSessionResponse> {
+    const nativeSession = request.sessionId;
+    const startupModel = this.startupModel(request._meta);
     if (!nativeSession) throw new Error("OMP native session id is required");
     if (this.active || this.sessionChanging || this.goalChanging || this.cancellationInFlight) throw new Error("OMP work is still active");
     this.sessionChanging = true;
     try {
+      const origin = requestedProject(request._meta?.lody);
+      const project = origin ? await this.project(request.cwd, origin, nativeSession) : undefined;
       this.invalidateSession("single");
-      return await this.prepareSession(await this.switchSession(nativeSession), startupModel);
+      const state = await this.switchSession(nativeSession, project);
+      return await this.prepareSession(state, startupModel, project ? state.sessionId : undefined, project);
     } finally {
       this.sessionChanging = false;
     }
@@ -922,7 +945,8 @@ export class OmpRpcConnection {
     if (!file.isFile() || file.size === 0) throw new Error("OMP native session file is invalid");
   }
 
-  private async forkSource(sessionFile: string, owned: boolean, nativeId: string, needsLease: boolean): Promise<OmpState> {
+  private async forkSource(sessionFile: string, owned: boolean, nativeId: string, needsLease: boolean,
+    project?: ProjectBinding): Promise<OmpState> {
     if (owned) {
       // Reopening even our own journal records a new activation. Snapshot it in place.
       await this.requireSessionFile(sessionFile);
@@ -944,11 +968,15 @@ export class OmpRpcConnection {
       }
     }
     // The lease can change after the query. Always verify the file OMP actually selected.
-    return this.switchSession(sessionFile);
+    return this.switchSession(sessionFile, project);
   }
 
-  private async switchSession(nativeSession: string): Promise<OmpState> {
+  private async switchSession(nativeSession: string, project?: ProjectBinding): Promise<OmpState> {
     await this.requireSessionFile(nativeSession);
+    // Checking a lease or a historical cut can outlive the original registration.
+    if (project) await project.verify({
+      sessionFile: nativeSession, sessionId: defaultSessionName.exec(basename(nativeSession))?.[1],
+    });
     const result = await this.rpc.request("switch_session", { sessionPath: nativeSession });
     if (this.cancelled(result)) throw new Error("OMP cancelled session resume");
     const state = await this.readState();
@@ -986,16 +1014,20 @@ export class OmpRpcConnection {
     }
   }
 
-  private async prepareSession(state: OmpState, startupModel?: string, requiredNativeId?: string): Promise<acp.NewSessionResponse> {
-    try { return await this.bindSession(state, startupModel, requiredNativeId); }
-    finally {
+  private async prepareSession(state: OmpState, startupModel?: string, requiredNativeId?: string,
+    project?: ProjectBinding): Promise<acp.NewSessionResponse> {
+    try {
+      if (project) await project.verify(state);
+      return await this.bindSession(state, startupModel, requiredNativeId, project);
+    } finally {
       // Even a rejected activation may have started work with unscoped late frames.
       for (const frame of this.activationFrames ?? []) this.reserveUnownedTool(frame);
       this.activationFrames = undefined;
     }
   }
 
-  private async bindSession(state: OmpState, startupModel?: string, requiredNativeId?: string): Promise<acp.NewSessionResponse> {
+  private async bindSession(state: OmpState, startupModel?: string, requiredNativeId?: string,
+    project?: ProjectBinding): Promise<acp.NewSessionResponse> {
     if (!state.sessionFile) throw new Error("OMP did not provide a persistent native session");
     await this.subscribeSubagents();
     // Native ask always offers a free-text alternative, which needs Core's customAnswerFor.
@@ -1024,6 +1056,7 @@ export class OmpRpcConnection {
       ({ state: current, configuration } = await this.applyModel(state.sessionFile, selected, true));
       if (requiredNativeId && current.sessionId !== requiredNativeId) throw new Error("OMP selected a different session");
     } else configuration = this.modelConfiguration(current, models);
+    if (project) await project.verify(current);
     if (this.failure) throw this.failure;
     this.sessionId = state.sessionFile;
     this.nativeSessionId = current.sessionId ?? "";

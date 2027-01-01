@@ -24,7 +24,7 @@ Status: repository candidate; no production OMP version is declared supported ye
 ## Runtime and release policy
 
 Version strings record evidence; they do not prove protocol compatibility.
-The candidate advertises Lody usage, automatic titles, prompt suggestions, rate limits, compaction, goal, subagent control, negotiated subagent events, background tasks, session activity, steering, read-only history and forkAtTurn, `sessionCapabilities.resume`,
+The candidate advertises Lody usage, automatic titles, worktree projects where supported, prompt suggestions, rate limits, compaction, goal, subagent control, negotiated subagent events, background tasks, session activity, steering, read-only history and forkAtTurn, `sessionCapabilities.resume`,
 `sessionCapabilities.fork` and `promptCapabilities.image`. It withholds
 `loadSession` because that standard entry point does not replay history; explicit
 contract-runner calls still exercise that implementation path.
@@ -39,6 +39,16 @@ is a maintainer decision at the release gate.
 OMP 19.9.0、19.9.1 上的分叉有连接限制。持有源文件的连接可以直接分叉，其他连接须等源文件释放。
 原能力探针要求从另一连接对仍占用的源文件分叉，继续判为失败。当前上游 `switch_session`
 在激活时会写入记录，不能用它对正在使用的文件做只读快照。
+
+`worktreeProject` 要求可核验文件所有者且能拒绝跟随链接的本地文件后端，Windows 不宣告。
+OMP 19.9.0、19.9.1 默认按仓库显示不同工作树相同相对路径的会话。
+`session.worktreeScope: directory` 仍可只显示当前目录。会话仍存于执行目录的受管分组。
+绝对路径须已规范化，别名按真实路径匹配。异目录须有同一 Git 公共目录和双向注册关系。
+需由初始原生状态或首次原生新建证明 profile 目录。先无元数据加载或恢复的连接
+无法单凭选中的文件建立信任，需要在独立连接重新指定项目。
+只接受当前原生目录内、单链接、前 64 KiB 可读到完整 v3 头部的会话，按文件头复核真实 cwd。
+不能跨执行目录恢复或分叉，不为项目组、自定义会话目录、已移除的工作树推测归属。
+文件和 Git 注册的读回无法锁住其他进程之后的操作。
 
 自动标题依赖与按轮分叉相同的真实历史证据。已有、已取消、来源不明或无法提取主题的
 首轮不补发。标题含用户输入摘录，可能显示在共享列表，不能识别所有敏感自然语言。
