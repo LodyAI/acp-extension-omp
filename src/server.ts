@@ -300,7 +300,7 @@ export function serve(stream: Stream, options: ServeOptions) {
             sessionCapabilities: { resume: {}, fork: {} },
             _meta: { lody: {
               usage: { version: 1 }, compaction: { version: 1 }, goal: goalCapability,
-              promptSuggestions: { version: 1 }, rateLimits: { version: 1, query: true },
+              sessionTitle: { version: 1 }, promptSuggestions: { version: 1 }, rateLimits: { version: 1, query: true },
               steering: steeringCapability,
               sessionActivity: { version: 1 }, tasks: { version: 1, background: true },
               subagents: { version: 1, lifecycle: true, list: true, cancel: true, output: true },

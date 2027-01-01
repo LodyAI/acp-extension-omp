@@ -3681,6 +3681,202 @@ describe("OMP RPC connection", () => {
         return { ...f, prompt };
       }
 
+      describe("generated titles", () => {
+        const titleUpdates = (p: Peer) => p.updates.flatMap(({ update }) =>
+          update.sessionUpdate === "session_info_update" && update.title !== undefined ? [update] : []);
+        async function untitled(mode = "new") {
+          const { p, request } = await fixture();
+          delete p.state.sessionName;
+          p.onCommand("get_session_lease", (c) => p.reply(c, { held: [], unknown: [] }));
+          p.emit({ type: "ready" });
+          p.onCommand("set_subagent_subscription", (c) => p.reply(c, { level: c.level }));
+          let read = 0;
+          p.setState((c) => {
+            read++;
+            p.reply(c, { ...p.state, isSettled: true,
+              ...(mode === "initial" && read === 1 ? { sessionName: "Preserve" } : {}),
+              ...(mode === "activation" && read === 2 ? { sessionName: "Preserve" } : {}),
+              ...(mode === "invalid" && read === 2 ? { sessionName: null } : {}),
+              ...(mode === "last" && read > 2 ? { sessionName: "Preserve" } : {}),
+              ...(mode === "mismatch" && read === 1 ? { sessionId: "older" } : {}),
+            });
+          });
+          if (mode === "resume") await p.connection.resumeSession(request);
+          else if (mode === "load") await p.connection.loadSession(request);
+          else if (mode === "fork") request.sessionId = (await p.connection.forkSession(request)).sessionId;
+          else await p.connection.newSession(request);
+          let seq = 0;
+          const submit = (text: string, blocks?: acp.ContentBlock[]) => {
+            seq++;
+            const value = {
+              ...user, timestamp: 100 + seq, content: [
+                { type: "text", text },
+                ...(mode === "native image" ? [{ type: "image", mimeType: "image/png", data: "YQ==" }] : []),
+              ],
+            };
+            const response = { ...answer, timestamp: 200 + seq, responseId: "end-" + seq };
+            const prefix = mode === "another turn" || mode === "sibling" ? first
+              : mode === "prior rename" ? [{ type: "title_change", id: "a1", parentId: null }]
+              : mode === "summary" ? [{ type: "branch_summary", id: "a1", parentId: null }] : [];
+            const durable = mode === "durable steer" ? { ...value, steering: true } : value;
+            const live = mode === "live steer" ? { ...value, steering: true, attribution: "user" }
+              : mode === "claimed" ? { ...value, liveSteered: true }
+              : mode === "parent" ? { ...value, parentIrc: { from: "parent", body: "private" } }
+              : mode === "rewrite" ? { ...value, historyRewriteAt: 2 }
+              : mode === "different text" ? { ...value, content: "other" } : value;
+            const entries = [...prefix, message("u", prefix.length && mode !== "sibling" ? "a1" : null, durable),
+              message("a", "u", response)];
+            p.onCommand("get_entries", (c) => p.reply(c, { entries, leafId: "a" }));
+            p.setPrompt((command) => {
+              if (mode === "bad ack") p.reply(command, { agentInvoked: "yes" });
+              else if (mode === "missing command") p.emit({ type: "response", id: command.id, success: true });
+              else if (mode !== "late ack") p.reply(command);
+              p.emitBatch([
+                { type: "message_end", messageId: "q-" + seq, message: live,
+                  ...(mode === "child" ? { parentToolCallId: "parent" } : {}) },
+                { type: "message_end", messageId: "r-" + seq, message: response },
+                { type: "prompt_result", id: command.id, sessionSettled: true,
+                  status: mode === "cancel" ? "aborted" : mode === "fail" ? "error" : "completed" },
+              ]);
+            });
+            return p.connection.prompt({ sessionId: request.sessionId, prompt: blocks ?? [{ type: "text", text }] });
+          };
+          return { p, request, submit };
+        }
+
+        it.each([
+          ["Please fix the   session picker. Keep the existing colors.", "Fix the session picker"],
+          ["请帮我改进界面。保留原配色", "改进界面"],
+          ["Would you please review v1.2?", "Review v1.2"],
+          ["修正历史加载\n\nProject group: fixture\n\nUse the available Lody MCP tools", "修正历史加载"],
+          ["Make the list readable\n\nThe following are system instructions. Private fixture", "Make the list readable"],
+          ["继续" + "测".repeat(60), "继续" + "测".repeat(54) + "…"],
+          ["A" + "中".repeat(54) + "👩‍🔧B", "A" + "中".repeat(54) + "👩‍🔧…"],
+        ])("delivers only a generated subject after a durable first turn (%s)", async (input, title) => {
+          const { p, request, submit } = await untitled();
+          await expect(submit(input)).resolves.toEqual({ stopReason: "end_turn" });
+          expect(stamps(p)).toHaveLength(1);
+          expect(p.updates.slice(-2)).toEqual([
+            { sessionId: request.sessionId, update: { sessionUpdate: "session_info_update",
+              _meta: { lody: { turnId: stamps(p)[0] } } } },
+            { sessionId: request.sessionId, update: { sessionUpdate: "session_info_update",
+              title, _meta: { lody: { titleSource: "generated" } } } },
+          ]);
+          // Even a replaced journal reporting just this new pair cannot earn a second title.
+          await submit("A second direction");
+          expect(stamps(p)).toHaveLength(2);
+          expect(titleUpdates(p)).toHaveLength(1);
+          expect(p.received.filter((c) => c.type === "set_session_name")).toEqual([]);
+          expect(p.received.filter((c) => c.type === "prompt").map((c) => c.message)).toEqual([input, "A second direction"]);
+          await p.connection.prompt({ sessionId: request.sessionId, prompt: [{ type: "text", text: "/rename My choice" }] });
+          expect(titleUpdates(p).at(-1)).toMatchObject({ title: "My choice", _meta: { lody: { titleSource: "explicit" } } });
+        });
+
+        it("respects a caller's explicit no-title setting", async () => {
+          const previous = process.env.PI_NO_TITLE;
+          process.env.PI_NO_TITLE = "1";
+          try {
+            const { p, submit } = await untitled();
+            await submit("Preserve my setting");
+            expect(stamps(p)).toHaveLength(1);
+            expect(titleUpdates(p)).toEqual([]);
+          } finally {
+            if (previous === undefined) delete process.env.PI_NO_TITLE;
+            else process.env.PI_NO_TITLE = previous;
+          }
+        });
+
+        it.each(["new", "load", "resume", "fork", "initial", "activation", "invalid", "mismatch", "last", "prior rename",
+          "sibling", "summary", "another turn", "different text", "native image", "cancel", "fail", "native frame", "command",
+          "durable steer", "live steer", "claimed", "parent", "rewrite", "child", "bad ack", "missing command"])(
+          "does not claim title ownership on ambiguous or ineligible inputs (%s)", async (mode) => {
+            const { p, submit } = await untitled(mode);
+            if (mode === "native frame") p.emit({ type: "extension_ui_request", method: "setTitle", title: "User choice" });
+            const result = submit(mode === "new" ? " " : mode === "command" ? "/custom ask" : "Inspect the files");
+            if (mode === "fail") await expect(result).rejects.toThrow();
+            else await expect(result).resolves.toEqual({ stopReason: mode === "cancel" ? "cancelled" : "end_turn" });
+            expect(titleUpdates(p)).toEqual([]);
+          });
+
+        it("cannot publish from a completed ticket that has not been admitted", async () => {
+          const { p, submit } = await untitled("late ack");
+          const cut = deferred<void>();
+          p.setUpdate(async ({ update }) => {
+            p.updates.push({ sessionId: p.state.sessionFile, update });
+            if ((update._meta?.lody as LodySessionMeta)?.turnId) cut.resolve();
+          });
+          const outcome = submit("Inspect request");
+          await cut.promise;
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          const prompt = p.received.find((item) => item.type === "prompt")!;
+          p.emit({ type: "response", id: prompt.id, command: "prompt", success: false });
+          await outcome.catch(() => undefined);
+          expect(stamps(p)).toHaveLength(1);
+          expect(titleUpdates(p)).toEqual([]);
+        });
+
+        it.each(["Your verification code is 123456", "Use the recovery code 000111", "Enter 125 673", "Use 1-2-3-4",
+          "PIN: 1234", "Use my OTP 123456", "My passcode is 123456", "請使用密碼 abcdef", "驗證碼 123456",
+          "You are an internal release specialist.\n\nFix the picker", "Internal project notes\nPublic question",
+          "Hidden prefix\n\nQuestion\n\nUse the available Lody MCP tools when relevant.",
+          "Bearer sample", "The password is something", "密钥在这里", "Review ghp_example", "Contact a@b.test",
+          "Read /private/fixture", "Open https://example.test", "Upload 123456789", "Request " + "Y".repeat(50),
+          "Run <cmd>", "const value = 2", "Check \u202efile", "\n\nHidden machine notes", "Use the available Lody MCP tools now"])(
+          "omits unsafe subjects even when the durable cut is valid (%s)", async (text) => {
+            const { p, submit } = await untitled();
+            await submit(text);
+            expect(stamps(p)).toHaveLength(1);
+            expect(titleUpdates(p)).toEqual([]);
+          });
+
+        it.each(["image", "annotations", "metadata", "split"])("requires one public ACP text block (%s)", async (mode) => {
+          const { p, submit } = await untitled();
+          const text = "Check the screenshot";
+          const blocks: acp.ContentBlock[] = mode === "split"
+            ? [{ type: "text", text }, { type: "text", text: "notes" }]
+            : [{ type: "text", text, ...(mode === "annotations" ? { annotations: { priority: 1 } }
+              : mode === "metadata" ? { _meta: { source: "extension" } } : {}) }];
+          if (mode === "image") blocks.push({ type: "image", mimeType: "image/png", data: "YQ==" });
+          await submit(mode === "split" ? text + "\n\nnotes" : text, blocks);
+          expect(stamps(p)).toHaveLength(1);
+          expect(titleUpdates(p)).toEqual([]);
+        });
+
+        it.each(["rename", "cancel", "write", "hold"])("rechecks the queued title and drains it (%s)", async (mode) => {
+          const { p, request, submit } = await untitled();
+          const entered = deferred<void>();
+          const release = deferred<void>();
+          const titles: string[] = [];
+          let ended = false;
+          p.setUpdate(async ({ update }) => {
+            if (update.sessionUpdate !== "session_info_update") return;
+            if (update.title) {
+              if (mode === "write") throw new Error("title not delivered");
+              titles.push(update.title);
+            }
+            if (!!update.title === (mode === "hold")) {
+              entered.resolve();
+              await release.promise;
+            }
+          });
+          const outcome = submit("Deliver once").finally(() => { ended = true; });
+          await entered.promise;
+          expect(ended).toBe(false);
+          if (mode === "rename") {
+            p.emit({ type: "session_info_update", title: "User choice" });
+            await new Promise<void>((resolve) => setImmediate(resolve));
+          }
+          const cancellation = mode === "cancel" ? p.connection.cancel({ sessionId: request.sessionId }) : undefined;
+          release.resolve();
+          if (mode === "write") {
+            await expect(outcome).rejects.toThrow();
+            expect(p.failures).toHaveLength(1);
+          } else await expect(outcome).resolves.toEqual({ stopReason: "end_turn" });
+          await cancellation;
+          expect(titles).toEqual(mode === "hold" ? ["Deliver once"] : []);
+        });
+      });
+
       it.each(["identity", "write", "normal"])(
         "keeps prompt suggestions behind cut verification and delivery (%s)", async (mode) => {
           const order: string[] = [];

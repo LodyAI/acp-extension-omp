@@ -18,6 +18,7 @@ import { acceptedPrompt, OmpSteering } from "./steering.js";
 import type { RateLimitsGetRequest, RateLimitsSnapshot, RateLimitsUpdate } from "acp-extension-core";
 import { OmpRateLimits } from "./rate-limits.js";
 import { OmpSessionActivity } from "./session-activity.js";
+import { generatedTitle, supportsTitle, unnamedFirstTurn } from "./titles.js";
 import { OmpBackground } from "./background.js";
 import { OmpActivities } from "./activities.js";
 import { OmpRpcTransport, OmpUnsupportedCommand, type OmpStream } from "./rpc-transport.js";
@@ -105,6 +106,7 @@ type ActivePrompt = {
   outcome?: "completed" | "aborted" | "error";
   textMessageKey?: string;
   submittedText?: string;
+  title?: string;
   suggestion?: LodyPromptSuggestion;
   userEvidence?: string;
   assistantEvidence?: string;
@@ -278,6 +280,7 @@ export class OmpRpcConnection {
   private readonly seenTurnMessages = new Set<string>();
   private readonly seenUiIds = new Set<string>();
   private acceptUnscopedDrafts = false;
+  private titleEligible = false;
   private readonly issuedTurns = new Set<string>();
   private readonly childHistory = new SubagentHistory();
   private sessionId = "";
@@ -330,6 +333,7 @@ export class OmpRpcConnection {
     this.sessionChanging = true;
     try {
       this.invalidateSession("single");
+      this.titleEligible = !process.env.PI_NO_TITLE;
       const result = await this.rpc.request("new_session");
       if (this.cancelled(result)) throw new Error("OMP cancelled session creation");
       return await this.prepareSession(await this.readState(), startupModel);
@@ -646,6 +650,8 @@ export class OmpRpcConnection {
     if (this.active || this.sessionChanging || this.goalChanging || this.cancellationInFlight) throw new Error("OMP work is still active");
     this.assertSession(request.sessionId);
     const action = goalAction(request._meta);
+    const first = this.titleEligible;
+    this.titleEligible = false;
     if (action?.action === "pause" || action?.action === "clear") {
       return this.goalControlPrompt({ sessionId: request.sessionId, action: action.action });
     }
@@ -673,6 +679,8 @@ export class OmpRpcConnection {
     const active: ActivePrompt = {
       id: requestId,
       submittedText: content.message,
+      title: first && !action && !this.currentGoal && block?.type === "text" && !block.annotations && !block._meta
+        ? generatedTitle(block.text) : undefined,
       activities: new OmpActivities(notify),
       ...pending,
       done: pending.promise,
@@ -1019,6 +1027,8 @@ export class OmpRpcConnection {
     if (this.failure) throw this.failure;
     this.sessionId = state.sessionFile;
     this.nativeSessionId = current.sessionId ?? "";
+    this.titleEligible &&= !!this.nativeSessionId && state.sessionId === this.nativeSessionId &&
+      state.isSettled === true && current.isSettled === true && state.goal == null && current.goal == null;
     this.limits.bind(current);
     this.sessionGeneration += 1;
     this.usage = new SessionUsageAccumulator();
@@ -1128,6 +1138,7 @@ export class OmpRpcConnection {
 
   private invalidateSession(next?: "single"): void {
     // A failed selection may have switched files. A cold fork opens more than one.
+    this.titleEligible = false;
     this.acceptUnscopedDrafts = next === "single" && this.pristine;
     // A failed switch may still have selected a file. Its directory is never a cold-read anchor.
     this.pristine = false;
@@ -1147,10 +1158,17 @@ export class OmpRpcConnection {
   }
 
   private async readState(activation = false, selection = activation): Promise<OmpState> {
-    return asState(await this.rpc.request("get_state", {}, (raw) => {
+    const state = asState(await this.rpc.request("get_state", {}, (raw) => {
       if (activation && this.host.activity) this.activationFrames = [];
       if (selection && this.host.rateLimits) this.limits.prepare(raw);
     }));
+    if (state.sessionName !== undefined) this.preserveTitle();
+    return state;
+  }
+
+  private preserveTitle(): void {
+    this.titleEligible = false;
+    if (this.active) this.active.title = undefined;
   }
 
   private reserveUnownedTool(frame: Record<string, unknown>): void {
@@ -1177,6 +1195,9 @@ export class OmpRpcConnection {
   }
 
   private event(frame: Record<string, unknown>): void {
+    if (frame.type === "title_change" || frame.type === "session_title_changed" ||
+      (frame.type === "session_info_update" && hasOwn(frame, "title")) ||
+      (frame.type === "extension_ui_request" && frame.method === "setTitle")) this.preserveTitle();
     if (this.host.suggestion && frame.type === "extension_ui_request") this.prefill(frame);
     // Only the verified final state may anchor events between its reply and activation.
     if (this.activationFrames && typeof frame.type === "string" &&
@@ -1202,6 +1223,7 @@ export class OmpRpcConnection {
     const reused = frame.type === "message_start" && typeof frame.messageId === "string" &&
       this.messageGenerations.has("message:" + frame.messageId);
     if (frame.type === "message_start" || frame.type === "message_update" || frame.type === "message_end") {
+      if (this.active?.title && !supportsTitle(frame)) this.preserveTitle();
       if (!this.acceptMessage(frame, wrongSession)) return;
     } else if (wrongSession) return;
     const active = this.active;
@@ -1344,6 +1366,7 @@ export class OmpRpcConnection {
         const fresh = id && !this.seenTurnMessages.has(id);
         if (id) this.seenTurnMessages.add(id);
         if (role === "user") {
+          if (!active.admitted || !fresh || active.userEvidence) active.title = undefined;
           active.userEvidence = fresh ? messageEvidence(frame.message, active.submittedText) : undefined;
           active.assistantEvidence = undefined;
         } else if (role === "assistant" || role === "toolResult") {
@@ -1548,16 +1571,29 @@ export class OmpRpcConnection {
   private async publishCut(active: ActivePrompt, user: string, assistant: string): Promise<void> {
     try {
       const file = active.sessionFile;
-      const entries = activeHistory(await this.rpc.optionalSnapshot("get_entries"));
+      const saved = await this.rpc.optionalSnapshot("get_entries");
+      const entries = activeHistory(saved);
       const turnId = completedTurn(file, entries, user, assistant);
       if (!turnId || this.issuedTurns.has(turnId) || this.active !== active) return;
-      await this.historyState(file, this.nativeSessionId, true);
+      const state = await this.historyState(file, this.nativeSessionId, true);
       if (this.active !== active || active.abortState || active.commandFailure || active.outcome !== "completed" ||
         active.localHandled || this.sessionId !== file) return;
       this.issuedTurns.add(turnId);
       this.enqueueNotification(() => this.host.update({
         sessionId: file, update: { sessionUpdate: "session_info_update", _meta: { lody: { turnId } } },
       }));
+      if (active.title && active.admitted && state.sessionName === undefined && state.goal == null && unnamedFirstTurn(entries, saved)) {
+        this.enqueueNotification(() => {
+          if (!active.title || !active.admitted || this.failure || this.active !== active ||
+            this.cancellationInFlight === active || file !== this.sessionId ||
+            active.abortState || active.commandFailure || active.localHandled || active.outcome !== "completed" ||
+            active.terminal?.sessionSettled !== true || this.currentGoal) return;
+          return this.host.update({
+            sessionId: file, update: { sessionUpdate: "session_info_update", title: active.title,
+              _meta: { lody: { titleSource: "generated" } } },
+          });
+        });
+      }
     } catch {
       // Unsupported/oversized optional history cannot change the result of an already settled prompt.
       if (this.sessionId !== active.sessionFile) absorbPromptOutcome(active, "error");

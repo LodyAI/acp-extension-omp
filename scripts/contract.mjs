@@ -277,10 +277,20 @@ function assertPromptOrder(client, prompt) {
   const nativeText = prompt.native.filter((event) => event.type === "text").map((event) => event.text);
   const acpText = [];
   let stamped = false;
+  let titled = false;
   for (const event of prompt.notifications) {
     if (event.method !== "session/update") continue;
     const update = event.params.update;
     if (update.sessionUpdate === "session_info_update") {
+      if (update.title !== undefined) {
+        assert.equal(stamped, true, "Only a durable turn can produce an automatic title");
+        assert.equal(titled, false, "At most one generated title belongs to a session");
+        assert.equal(prompt.expectTitle, true, "Restores and synthetic fixtures cannot generate a title");
+        assert.deepEqual(update, { sessionUpdate: "session_info_update", title: "Return the synthetic response",
+          _meta: { lody: { titleSource: "generated" } } });
+        titled = true;
+        continue;
+      }
       const turnId = update._meta?.lody?.turnId;
       assert.equal(stamped, false, "Only one verified turn ID belongs to the prompt");
       assert.equal(prompt.response.result?.stopReason, "end_turn");
@@ -293,6 +303,7 @@ function assertPromptOrder(client, prompt) {
     assert.equal(update.sessionUpdate, "agent_message_chunk");
     acpText.push(update.content?.text);
   }
+  assert.equal(titled, prompt.expectTitle === true, "Verify title ownership and ordering on the initial prompt only");
   assert.deepEqual(acpText, nativeText, "Every native text delta must arrive before its prompt response");
 }
 
@@ -457,6 +468,8 @@ try {
   assert.equal((await first.request("session/prompt", promptParams(session.sessionId))).stopReason, "end_turn");
   assert.ok(requestCount > 0, "Actual OMP must call the loopback model");
   const initialPrompt = first.prompts.at(-1);
+  initialPrompt.expectTitle = true;
+  assert.equal(requestCount, 1, "Automatic naming must not prompt a model");
   const activity = first.events.filter((event) => event.method === "_lody/session/activity_update");
   assert.deepEqual(activity.map((event) => event.params), ["running", "idle"].map((state) => ({
     version: 1, sessionId: session.sessionId, state, backgroundTaskCount: 0,
