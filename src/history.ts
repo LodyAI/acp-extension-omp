@@ -12,12 +12,16 @@ import { isDeepStrictEqual } from "node:util";
 export const defaultSessionName = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})\.jsonl$/u;
 const id = z.string().refine((v) => !!v.trim());
 export const historyRequest = z.strictObject({ sessionId: id });
-const entry = z.object({ id, parentId: id.nullable(), activeLeafId: id.nullable().optional(), type: id, message: z.unknown() });
+const entry = z.object({
+  id, parentId: id.nullable(), activeLeafId: id.nullable().optional(), type: id, message: z.unknown(),
+  customType: z.unknown().optional(), data: z.unknown().optional(),
+});
 const snapshot = z.object({ entries: z.array(entry).max(100_000), leafId: id.nullable() });
 const header = z.object({ type: z.literal("session"), id, cwd: id, version: z.literal(3) });
 const title = z.object({ type: z.literal("title"), v: z.literal(1), title: z.string() });
 const fileLimit = 32 * 1024 * 1024;
 export type Entry = z.infer<typeof entry>;
+export type Journal = { active: Entry[]; all: Entry[] };
 type Update = SessionNotification["update"];
 
 function invalid(): never {
@@ -51,10 +55,15 @@ function branch(entries: Entry[], leaf: string | null): Entry[] {
   return active.reverse();
 }
 
-export function activeHistory(value: unknown): Entry[] {
+export function journal(value: unknown): Journal {
   const parsed = snapshot.safeParse(value);
   if (!parsed.success) invalid();
-  return branch(parsed.data.entries, parsed.data.leafId);
+  const { entries, leafId } = parsed.data;
+  return { active: branch(entries, leafId), all: entries };
+}
+
+export function activeHistory(value: unknown): Entry[] {
+  return journal(value).active;
 }
 
 function unchanged(a: BigIntStats, b: BigIntStats): boolean {
@@ -105,7 +114,7 @@ export async function verifyProjectHeader(file: string, nativeId: string, cwd: s
 }
 
 /** Only a never-activated native process can supply the current profile's project directory. */
-export async function coldHistory(file: string, cwd: string, anchor?: string, nativeId?: string): Promise<Entry[]> {
+export async function coldHistory(file: string, cwd: string, anchor?: string, nativeId?: string): Promise<Journal> {
   try {
     if (!anchor || !nativeId || !isAbsolute(anchor) || resolve(anchor) !== anchor ||
       defaultSessionName.exec(basename(anchor))?.[1] !== nativeId || !isAbsolute(file) ||
@@ -121,7 +130,8 @@ export async function coldHistory(file: string, cwd: string, anchor?: string, na
       await realpath(session.cwd) !== await realpath(cwd)) invalid();
     const entries = z.array(entry).max(100_000).parse(lines.slice(slot ? 2 : 1).map((line) => JSON.parse(line)));
     const last = entries.at(-1);
-    return branch(entries, last?.activeLeafId !== undefined ? last.activeLeafId : last?.id ?? null);
+    const active = branch(entries, last?.activeLeafId !== undefined ? last.activeLeafId : last?.id ?? null);
+    return { active, all: entries };
   } catch {
     // Never forward a filesystem path, validation values, or partial JSON to the ACP peer.
     invalid();

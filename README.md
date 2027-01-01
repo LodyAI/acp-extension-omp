@@ -17,7 +17,7 @@ does not bundle OMP, inspect credentials, or persist user session data.
 发布前，必须通过稳定版本矩阵（Release 1 的平台范围只有 macOS arm64，其他系统未验证、不声称支持）、
 独立维护者审核、可复现的运行时归档、公开校验和回读以及 Lody
 端到端验收。这些门禁记录在 `TESTING.md` 和
-`RELEASE.md` 中；已宣告 Lody usage、sessionTitle、promptSuggestions、rateLimits、compaction、goal、subagents、subagentEvents、tasks.background、sessionActivity、steering、sessionHistory、forkAtTurn、可用平台上的 worktreeProject、协商后的 mcpApps、resume、fork 和图片能力，load 能力宣告仍保持禁用。
+`RELEASE.md` 中；已宣告 Lody usage、sessionTitle、promptSuggestions、rateLimits、compaction、goal、subagents、subagentEvents、tasks.background、tasks.scheduled、sessionActivity、steering、sessionHistory、forkAtTurn、可用平台上的 worktreeProject、协商后的 mcpApps、resume、fork 和图片能力，load 能力宣告仍保持禁用。
 
 改这个仓库的 agent 先读 `AGENTS.md`。能力与发布边界仍以 `README.md`、
 `COMPATIBILITY.md`、`TESTING.md`、`RELEASE.md`、`MIGRATION.md` 为准；
@@ -201,7 +201,13 @@ HTML 表单、混合审批和无法完整表达的对话框会取消。此路径
 根 `bash`、`eval` 工具确认转入后台后，以 `_meta.lody.task.kind: "background"`
 发送任务，后续进度与终态复用同一 `taskId`。公开文本按最新快照替换 `summary`。
 父会话停止或结算后任务仍可能执行，本次会话激活期间继续报告原生结果。
-命令自身取消映射为 `failed` 并注明 `Cancelled`。不提供单独终端、命令控制或定时任务。
+命令自身取消映射为 `failed` 并注明 `Cancelled`。不提供单独终端或命令控制。
+
+`tasks.scheduled` 只报告 OMP 持久化的定时提示。激活时报告待发项，
+确认本地命令或完整回答后报告可核实的变化。读取历史时根据整个会话文件回放登记与移除。
+`pending` 表示仍在登记表中，标题含预定的 UTC 时间。原生快照明确移除登记后，
+以同一 ID 发送 `completed` 和移除摘要，无法区分取消和交付。提示内容不随任务发送。
+RPC 模式不会启动 OMP 交互界面的定时器，也不提供创建、取消或唤醒命令。
 
 原生自动压缩、手动压缩和自动重试通过一对标准 `tool_call` / `tool_call_update`
 通知呈现，附 `_meta.lody.activity`。同一重试过程只有一个工具 ID。原生 `/compact`

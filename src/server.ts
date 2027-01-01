@@ -311,7 +311,7 @@ export function serve(stream: Stream, options: ServeOptions) {
               usage: { version: 1 }, compaction: { version: 1 }, goal: goalCapability,
               sessionTitle: { version: 1 }, promptSuggestions: { version: 1 }, rateLimits: { version: 1, query: true },
               steering: steeringCapability,
-              sessionActivity: { version: 1 }, tasks: { version: 1, background: true },
+              sessionActivity: { version: 1 }, tasks: { version: 1, background: true, scheduled: true },
               subagents: { version: 1, lifecycle: true, list: true, cancel: true, output: true },
               subagentEvents: { version: 1 }, sessionHistory: { version: 1 }, forkAtTurn: { version: 1 },
             } satisfies LodyExtensionCapabilities },

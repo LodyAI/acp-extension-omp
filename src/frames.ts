@@ -34,6 +34,7 @@ export class RpcFrames {
 
   constructor(private readonly negotiationId: string) {}
 
+  get chunked(): boolean { return this.phase === "v2"; }
   get negotiating(): boolean { return this.phase === "negotiating"; }
   get incomplete(): boolean { return this.used !== 0 || this.parts !== undefined; }
 
