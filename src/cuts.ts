@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import { generations, hasImage, imageReference } from "./images.js";
 import type { Entry } from "./history.js";
 
 const key = z.string().min(1);
@@ -13,7 +14,6 @@ const nativeRole = z.object({ role: key });
 const nonPublic = z.object({ type: z.enum(["thinking", "redactedThinking"]) });
 const text = z.object({ type: z.literal("text"), text: z.string() });
 const image = z.object({ type: z.literal("image"), mimeType: key, data: key });
-const blob = /^blob:sha256:[a-f0-9]{64}$/u;
 const cut = z.strictObject({ version: z.literal(1), turnId: z.string().regex(/^omp-v1-[a-f0-9]{64}$/u).optional() });
 
 export function requestedCut(lody: unknown): string | undefined {
@@ -25,15 +25,6 @@ export function requestedCut(lody: unknown): string | undefined {
 
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
-// Session persistence externalizes images by SHA-256 of their decoded bytes. Never open a blob.
-function imageReference(value: string): string | undefined {
-  if (blob.test(value)) return value;
-  if (value.startsWith("blob:")) return;
-  const bytes = Buffer.from(value, "base64");
-  if (!bytes.length || bytes.toString("base64") !== value) return;
-  return "blob:sha256:" + createHash("sha256").update(bytes).digest("hex");
-}
-
 /** The transport message ID is ephemeral. Compare both public messages with their durable versions. */
 export function messageEvidence(value: unknown, submittedText?: string): string | undefined {
   const parsed = data.safeParse(value);
@@ -43,7 +34,10 @@ export function messageEvidence(value: unknown, submittedText?: string): string 
   if (m.role === "assistant" && (!m.model || !m.provider || (m.stopReason !== "stop" && m.stopReason !== "length"))) return;
   const blocks = typeof m.content === "string" ? [{ type: "text", text: m.content }] : m.content;
   const visible = [];
-  for (const block of blocks) {
+  const containsImage = m.role === "assistant" && hasImage(value);
+  const images = containsImage ? generations(value) : undefined;
+  if (containsImage && !images) return;
+  for (const [index, block] of blocks.entries()) {
     const chunk = text.safeParse(block);
     if (chunk.success) visible.push(chunk.data);
     else if (m.role === "user") {
@@ -52,6 +46,8 @@ export function messageEvidence(value: unknown, submittedText?: string): string 
       const ref = imageReference(picture.data.data);
       if (!ref) return;
       visible.push({ ...picture.data, data: ref });
+    } else if (images?.has(index)) {
+      visible.push(images.get(index)!.evidence);
     } else if (!nonPublic.safeParse(block).success) {
       return;
     }
@@ -109,12 +105,16 @@ export function throughTurn(file: string, entries: Entry[], turnId: string): Ent
 function changedMessage(left: unknown, right: unknown): boolean {
   const before = messageEvidence(left);
   if (before !== messageEvidence(right)) return true;
-  // Never discard an unverified user image from both sides of a copy comparison.
-  if (!before) {
-    for (const value of [left, right]) {
-      const item = z.object({ role: z.literal("user"), content: z.array(z.unknown()) }).safeParse(value);
-      if (item.success && item.data.content.some((block) =>
-        z.object({ type: z.literal("image") }).safeParse(block).success)) return true;
+  // An intermediate assistant tool turn has no cut of its own. Still compare every image.
+  if (!before && [left, right].some((message) => {
+    const role = nativeRole.safeParse(message).data?.role;
+    return (role === "user" || role === "assistant") && hasImage(message);
+  })) {
+    const a = generations(left);
+    const b = generations(right);
+    if (!a || !b || a.size !== b.size) return true;
+    for (const [index, picture] of a) {
+      if (hash(picture.evidence) !== hash(b.get(index)?.evidence ?? null)) return true;
     }
   }
   return false;

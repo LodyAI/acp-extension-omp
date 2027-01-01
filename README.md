@@ -139,6 +139,13 @@ Core `plan_mode`。四个入口接受 `configOptionValues.plan_mode`，运行时
 实时回复、已协商的子运行文本与历史回放只使用 `commentary` 和 `final_answer`。
 其余文本照常发送，不附加阶段或原始签名。
 
+助手生成图片时，适配器核对 Responses 或 Codex Responses 的生成记录和完成图片，
+每张通过验证的图片用一条已完成的 `tool_call` 交付，带 Core `ImageGeneration` 标识。
+只支持不超过 4 MiB 的 PNG、JPEG、GIF 或 WebP，每条消息最多 64 张。
+第一张图之后暂存同一消息的后续文字以保持顺序。超过 4096 个待发块或 1,048,576
+个 UTF-16 单元时只发文字。热历史沿用同一调用 ID。日志只有附件摘要时只核对分叉，
+不打开附件、不回放缺失的图片。普通工具截图不作为生成结果。
+
 `prompt` 已翻译内联图片：保留文字的双换行拼接，按原顺序转发图片
 `data`／`mimeType`，支持 image-only；不读取 `uri`、不添加模型／MIME／编码
 预判。`resource_link` 按块顺序翻译成一段文字 `<name>: <uri>`，和其他文字一样拼接；
