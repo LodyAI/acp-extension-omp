@@ -6,6 +6,7 @@ import { createPlanModeConfigOption, LODY_PLAN_MODE_CONFIG_ID } from "acp-extens
 import { OmpApps } from "./mcp-apps.js";
 import { servers, type McpRequest, type Server } from "./mcp-transport.js";
 import { rootNoticeStart, runNotice } from "./notices.js";
+import { ImageSequence, hasImage } from "./images.js";
 import { streamPhase } from "./message-phase.js";
 import { OmpPlanMode } from "./plan-mode.js";
 import { SessionUsageAccumulator, type LodyPromptSuggestion, type LodySessionActivityUpdate, type LodySubagentEvent, type SessionUsageUpdate } from "acp-extension-core";
@@ -118,6 +119,7 @@ type ActivePrompt = {
   commandFailure?: Error;
   outcome?: "completed" | "aborted" | "error";
   textMessageKey?: string;
+  images?: ImageSequence;
   submittedText?: string;
   planChecked?: boolean;
   title?: string;
@@ -1342,6 +1344,25 @@ export class OmpRpcConnection {
     });
   }
 
+  private imageStart(active: ActivePrompt, frame: Record<string, unknown>): ImageSequence | undefined {
+    const sessionId = active.sessionFile;
+    return ImageSequence.start(frame, (id) => this.messageGenerations.has("response:" + id), (update) => {
+      this.enqueueNotification(() => {
+        if (update.sessionUpdate === "tool_call" &&
+          (this.failure || this.active !== active || this.sessionId !== sessionId ||
+            active.generation !== this.sessionGeneration || active.abortState || active.commandFailure ||
+            active.localHandled || active.noticeRun === "cancelled")) return;
+        return this.host.update({ sessionId, update });
+      });
+    });
+  }
+
+  private flushImages(active: ActivePrompt, message?: unknown): boolean {
+    const images = active.images;
+    active.images = undefined;
+    return images?.finish(message) ?? false;
+  }
+
   private event(frame: Record<string, unknown>): void {
     this.plan.observe(frame);
     if (this.failure) return;
@@ -1376,11 +1397,27 @@ export class OmpRpcConnection {
     if (this.host.subagentEvent && (!this.subagents || unbound)) {
       this.childHistory.unowned(frame, this.subagents);
     }
+    let generated = false;
     const reused = frame.type === "message_start" && typeof frame.messageId === "string" &&
       this.messageGenerations.has("message:" + frame.messageId);
     if (frame.type === "message_start" || frame.type === "message_update" || frame.type === "message_end") {
       if (this.active?.title && !supportsTitle(frame)) this.preserveTitle();
-      if (!this.acceptMessage(frame, wrongSession)) return;
+      const eligible = owner?.admitted && this.ready && this.nativeSessionId.trim() && !unbound &&
+        owner.rootRun === "active" && owner.noticeRun === "open" && !owner.goal && !owner.localHandled &&
+        !owner.abortState && !owner.commandFailure && !owner.completion && !owner.terminal &&
+        !this.sessionChanging && owner.sessionFile === this.sessionId && owner.generation === this.sessionGeneration &&
+        !("parentToolCallId" in frame || "subagentId" in frame || "parentTaskId" in frame);
+      // Check both aliases before acceptMessage records the new native origin.
+      const start = eligible && !reused && frame.type === "message_start" ? this.imageStart(owner, frame) : undefined;
+      const matches = owner?.images?.matches(frame, (id) => this.messageGenerations.has("response:" + id));
+      const accepted = this.acceptMessage(frame, wrongSession);
+      if (owner?.images) {
+        if (!accepted || !eligible || !matches) this.flushImages(owner);
+        else if (frame.type === "message_end") generated = this.flushImages(owner, frame.message);
+        else if (!owner.images.observe(frame)) this.flushImages(owner);
+      }
+      if (!accepted) return;
+      if (owner && start) owner.images = start;
     } else if (wrongSession) return;
     const active = this.active;
     if (!this.sessionId && frame.type === "extension_ui_request" && !hasOwn(frame, "sessionId")) {
@@ -1403,7 +1440,10 @@ export class OmpRpcConnection {
         if (frame.type === "agent_end" && frame.yielded === true && Array.isArray(frame.messages) &&
           lastAssistantMessage(frame.messages)?.stopReason === "aborted") active.noticeRun = "cancelled";
         if (frame.type === "agent_end" || frame.type === "session_settled") active.rootRun = "ended";
-        if (active.rootRun === "ended") this.apps?.settle(frame.type === "agent_start");
+        if (active.rootRun === "ended") {
+          this.flushImages(active);
+          this.apps?.settle(frame.type === "agent_start");
+        }
         if (frame.type === "session_settled" && active.noticeRun === "open") active.noticeRun = "settled";
       }
       this.steering.observe(frame, reused);
@@ -1537,7 +1577,7 @@ export class OmpRpcConnection {
           active.userEvidence = fresh ? messageEvidence(frame.message, active.submittedText) : undefined;
           active.assistantEvidence = undefined;
         } else if (role === "assistant" || role === "toolResult") {
-          active.assistantEvidence = fresh ? messageEvidence(frame.message) : undefined;
+          active.assistantEvidence = fresh && (generated || !hasImage(frame.message)) ? messageEvidence(frame.message) : undefined;
         }
       }
     }
@@ -1603,16 +1643,13 @@ export class OmpRpcConnection {
         : "";
     if (messageKey !== undefined) active.textMessageKey = messageKey;
     const phase = streamPhase(frame);
-    this.enqueueNotification(() =>
-      this.host.update({
-        sessionId,
-        update: {
-          sessionUpdate: "agent_message_chunk",
-          content: { type: "text", text: separator + parsed.data.assistantMessageEvent.delta },
-          ...phase,
-        },
-      })
-    );
+    const update = {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: separator + parsed.data.assistantMessageEvent.delta },
+      ...phase,
+    } satisfies acp.SessionNotification["update"];
+    if (active.images) active.images.text(update);
+    else this.enqueueNotification(() => this.host.update({ sessionId, update }));
   }
 
   private accountUsage(frame: Record<string, unknown>): void {
@@ -1665,6 +1702,7 @@ export class OmpRpcConnection {
 
   private finishPrompt(active: ActivePrompt, frame: Record<string, unknown>): Promise<void> {
     if (this.active !== active) return Promise.resolve();
+    this.flushImages(active);
     absorbPromptOutcome(active, frame.status);
     if (frame.sessionSettled === true) active.terminal = frame;
     if (active.terminal?.sessionSettled !== false) {

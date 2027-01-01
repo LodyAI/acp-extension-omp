@@ -1544,6 +1544,234 @@ describe("OMP RPC connection", () => {
       });
   });
 
+  const png = "iVBORw0KGgo=";
+  function imageReply(data = png, api = "openai-responses") {
+    const image = { type: "image", data, mimeType: "image/png", privatePath: "not-public" };
+    const call = (id: string) => ({
+      type: "image_generation_call", id, status: "completed", result: data, revised_prompt: "not-public",
+    });
+    return {
+      role: "assistant", api, provider: "local", model: "fixture", timestamp: 2, responseId: "native-response",
+      stopReason: "stop", content: [image, phasedText("final_answer", "reply"), image],
+      providerPayload: { type: "openaiResponsesHistory", provider: "local", items: [
+        call("native-image-a"), { type: "message", id: "native-text" }, call("native-image-b"),
+      ] },
+    };
+  }
+
+  describe("Core ImageGeneration", () => {
+    type Frame = Record<string, unknown>;
+    const begin = { type: "agent_start" };
+    const terminal = (id: unknown) => ({ type: "prompt_result", id, status: "completed", sessionSettled: true });
+    const images = (p: Peer) => p.updates.flatMap(({ update }) => update.sessionUpdate === "tool_call" ? [update] : []);
+    const texts = (p: Peer) => p.updates.flatMap(({ update }) => update.sessionUpdate === "agent_message_chunk" &&
+      update.content.type === "text" ? [update.content.text] : []);
+    function parts(message = imageReply(), messageId = "reply") {
+      const { providerPayload, responseId, ...body } = message;
+      const partial = message.api === "openai-codex-responses" ? body : { ...body, responseId };
+      const item = (index: number) => ({
+        type: "message_update", messageId, message: partial,
+        assistantMessageEvent: { type: "image_end", contentIndex: index, content: partial.content[index], partial },
+      });
+      const delta = (text: string) => ({ ...phaseFrame(partial, 1, text), messageId });
+      return {
+        start: { type: "message_start", messageId, message: partial },
+        first: item(0), a: delta("re"), b: delta("ply"), last: item(2),
+        end: { type: "message_end", messageId, message },
+      };
+    }
+    async function setup(ready = true) {
+      const p = peer();
+      peers.push(p);
+      if (ready) p.emit({ type: "ready" });
+      p.onCommand("set_subagent_subscription", (c) => p.reply(c, { level: c.level }));
+      p.setState((c) => p.reply(c, { ...p.state, isSettled: true }));
+      const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+      const prompt = () => p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "paint" }] });
+      const run = (frames: Frame[], root: Frame[] = [begin]) => {
+        p.setPrompt((c) => {
+          p.reply(c, { agentInvoked: true });
+          p.emitBatch([...root, ...frames, terminal(c.id)]);
+        });
+        return prompt();
+      };
+      const read = (msg: unknown) => {
+        p.onCommand("get_entries", (c) => p.reply(c, {
+          entries: [{ id: "entry", type: "message", parentId: null, message: msg }], leafId: "entry",
+        }));
+        return p.connection.readHistory({ sessionId }, "/work");
+      };
+      return { p, sessionId, run, read, prompt };
+    }
+
+    it.each(["openai-responses", "openai-codex-responses"])("keeps native %s image identities and interleaving", async (api) => {
+      const { p, run, read } = await setup();
+      const message = imageReply(png, api);
+      const frames = Object.values(parts(message));
+      await expect(run([...frames, frames.at(-1)!])).resolves.toEqual({ stopReason: "end_turn" });
+      const live = images(p);
+      expect(live).toHaveLength(2);
+      expect(live[0].toolCallId).not.toBe(live[1].toolCallId);
+      for (const update of live) expect(update).toEqual({
+        sessionUpdate: "tool_call", toolCallId: expect.stringMatching(/^omp-image-[a-f0-9]{64}$/u),
+        title: "Image generation", status: "completed", kind: "other", _meta: { lody: { toolName: "ImageGeneration" } },
+        content: [{ type: "content", content: { type: "image", data: png, mimeType: "image/png" } }],
+      });
+      const text = (value: string) => ({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: value },
+        _meta: { lody: { messagePhase: "final_answer" } } });
+      expect(p.updates.map((n) => n.update)).toEqual([live[0], text("re"), text("ply"), live[1]]);
+      p.updates.length = 0;
+      await read(message);
+      expect(p.updates.map((n) => n.update)).toEqual([live[0], { ...text("reply"), messageId: "entry" }, live[1]]);
+      expect(p.usages).toEqual([]);
+      expect(JSON.stringify(p.updates)).not.toMatch(/not-public|native-|private-id/u);
+    });
+
+    it.each(["payload", "provider", "result", "status", "duplicate", "extra", "missing", "order",
+      "no id", "not generated", "no response", "other api", "synthetic", "failed", "aborted", "user role"])(
+      "withholds ambiguous generated output (%s)", async (mode) => {
+        const { p, run, read } = await setup();
+        const { start, first, a, b, last, end } = parts();
+        const message = structuredClone(end.message);
+        const payload = message.providerPayload;
+        const records = payload.items;
+        if (mode === "payload") payload.type = "other";
+        if (mode === "provider") payload.provider = "other";
+        if (mode === "result") Object.assign(records[0], { result: "private" });
+        if (mode === "status") Object.assign(records[2], { status: "in_progress" });
+        if (mode === "duplicate") records[2].id = records[0].id;
+        if (mode === "extra") records.push({ ...records[2], id: "extra" });
+        if (mode === "missing") records.pop();
+        if (mode === "order") {
+          Object.assign(records[0], { result: "iVBORw0KGgoA" });
+          Object.assign(message.content[2], { data: "iVBORw0KGgoA" });
+          message.content[0] = { ...end.message.content[0] };
+        }
+        if (mode === "no id") records[0].id = " ";
+        if (mode === "not generated") records[0].type = "function_call";
+        if (mode === "no response") message.responseId = " ";
+        if (mode === "other api") message.api = "openai-completions";
+        if (mode === "synthetic") Object.assign(message, { synthetic: true });
+        if (mode === "failed" || mode === "aborted") message.stopReason = mode === "failed" ? "error" : "aborted";
+        if (mode === "user role") message.role = "user";
+        await run([start, first, a, b, last, { ...end, message }]);
+        expect(texts(p)).toEqual(["re", "ply"]);
+        await read(message);
+        expect(images(p)).toEqual([]);
+      });
+
+    it.each(["no ready", "no ownership", "child", "child message", "foreign start", "foreign end", "foreign update",
+      "new root", "old message", "other id", "other response", "other provider", "no start", "duplicate start",
+      "duplicate image", "no image event", "wrong index", "wrong data", "no end", "early yield", "reordered"])(
+      "does not publish an unowned or incomplete image (%s)", async (mode) => {
+        const { p, run } = await setup(mode !== "no ready");
+        const { start, first, a, b, last, end } = parts();
+        const root = mode === "no ownership" ? [] : mode === "child" ? [{ ...begin, parentToolCallId: "foreign" }] : [begin];
+        const frames: Frame[] = [
+          ...(mode === "old message" ? [{ ...end, message: { role: "assistant", content: [] } }] : []),
+          ...(mode === "no start" ? [] : [mode === "foreign start" ? { ...start, sessionFile: "foreign" } : start]),
+          ...(mode === "duplicate start" ? [start] : []),
+          ...(mode === "no image event" ? [] : [first]),
+          ...(mode === "duplicate image" ? [first] : []),
+          a, b,
+          mode === "foreign update" ? { ...last, sessionId: "wrong" }
+            : mode === "wrong index" ? { ...last, assistantMessageEvent: { ...last.assistantMessageEvent, contentIndex: 4 } }
+            : mode === "wrong data" ? { ...last, assistantMessageEvent: { ...last.assistantMessageEvent,
+                content: { ...last.assistantMessageEvent.content, data: "iVBORw0KGgoA" } } } : last,
+          ...(mode === "new root" ? [begin] : mode === "early yield" ? [{ type: "agent_end", yielded: false }] : []),
+          ...(mode === "no end" ? [] : [mode === "foreign end" ? { ...end, sessionId: 7 }
+            : mode === "child message" ? { ...end, parentTaskId: "foreign" }
+            : mode === "other id" ? { ...end, messageId: "other" }
+            : mode === "other response" ? { ...end, message: { ...end.message, responseId: "other" } }
+            : mode === "other provider" ? { ...end, message: { ...end.message, provider: "other" } } : end]),
+        ];
+        if (mode === "reordered") frames.splice(1, 4, first, last, a, b);
+        await run(frames, root);
+        expect(images(p)).toEqual([]);
+        // A foreign start fences the entire origin, including later unscoped text.
+        expect(texts(p)).toEqual(mode === "foreign start" ? [] : ["re", "ply"]);
+      },
+    );
+
+    it.each(["openai-responses", "openai-codex-responses"])("rejects reused %s identities across prompts", async (api) => {
+      const { p, run } = await setup();
+      const msg = imageReply(png, api);
+      await run(Object.values(parts(msg)));
+      expect(images(p)).toHaveLength(2);
+      p.updates.length = 0;
+      await run(Object.values(parts(msg, "new-message")));
+      await run(Object.values(parts({ ...msg, responseId: "new-response" })));
+      expect(images(p)).toEqual([]);
+      expect(texts(p).join("")).toBe("replyreply");
+    });
+
+    it.each(["iVBORw0KGgo", "iVBORw0KGgo=\n", "R0lGODlh", "blob:sha256:fake", "file:///private", " "])(
+      "keeps text and drops invalid inline data %#", async (data) => {
+        const { p, run, read } = await setup();
+        const message = imageReply(data);
+        await run(Object.values(parts(message)));
+        await read(message);
+        expect(images(p)).toEqual([]);
+        expect(texts(p)).toEqual(["re", "ply", "reply"]);
+      },
+    );
+
+    it.each([4094, 4095])("bounds queued slots even for a trailing image after %i deltas", async (count) => {
+      const { p, run } = await setup();
+      const { start, first, a, last, end } = parts();
+      const text = { ...a, assistantMessageEvent: { ...a.assistantMessageEvent, delta: "a" } };
+      await run([start, first, ...Array<Frame>(count).fill(text), last, end]);
+      expect(texts(p).join("")).toBe("a".repeat(count));
+      expect(images(p)).toHaveLength(count === 4094 ? 2 : 0);
+    });
+
+    it("never retains unbounded text behind an unconfirmed image", async () => {
+      const { p, run } = await setup();
+      const { start, first, a, last, end } = parts();
+      const portion = "a".repeat(400_000);
+      const frame = { ...a, assistantMessageEvent: { ...a.assistantMessageEvent, delta: portion } };
+      await run([start, first, frame, frame, frame, last, end]);
+      expect(images(p)).toEqual([]);
+      expect(texts(p).map((part) => part.length)).toEqual([400_000, 400_000, 400_000]);
+    });
+
+    it("rejects oversized terminal images even in local replay", async () => {
+      const { historyUpdates } = await import("../src/history.js");
+      const data = Buffer.concat([Buffer.from(png, "base64"), Buffer.alloc(4 * 1024 * 1024 - 7)]).toString("base64");
+      const updates = historyUpdates("file", [{ type: "message", id: "entry", parentId: null, message: imageReply(data) }]);
+      expect(updates.map((u) => u.sessionUpdate)).toEqual(["agent_message_chunk"]);
+    });
+
+    it("drops queued images on cancel but drains already received public text", async () => {
+      const { p, sessionId, prompt } = await setup();
+      const waiting = deferred<void>();
+      const release = deferred<void>();
+      p.setUpdate(async (notification) => { p.updates.push(notification); waiting.resolve(); await release.promise; });
+      p.setPrompt((c) => {
+        p.reply(c);
+        p.emitBatch([begin, phaseFrame(phaseMessage([phasedText("commentary")]), 0, "first", undefined),
+          ...Object.values(parts(imageReply(), "other"))]);
+      });
+      const pending = prompt();
+      await waiting.promise;
+      const cancelled = p.connection.cancel({ sessionId });
+      release.resolve();
+      await cancelled;
+      await expect(pending).resolves.toEqual({ stopReason: "cancelled" });
+      expect(images(p)).toEqual([]);
+      expect(texts(p).join("")).toBe("first\n\nreply");
+    });
+
+    it("fails pending delivery when the host rejects a generated image", async () => {
+      const { p, run } = await setup();
+      p.setUpdate(async ({ update }) => {
+        if (update.sessionUpdate === "tool_call") throw new Error("host failure");
+      });
+      await expect(run(Object.values(parts()))).rejects.toThrow("closed");
+      expect(p.failures).toHaveLength(1);
+    });
+  });
+
   describe("Core session notices", () => {
     type Frame = Record<string, unknown>;
     const create = { cwd: "/work", mcpServers: [] };
@@ -4958,6 +5186,54 @@ describe("OMP RPC connection", () => {
         }
         expect(stamps(p)[1]).not.toBe(initialTurn);
       });
+
+      it.each(["equivalent", "changed", "moved", "wrong MIME", "id", "duplicate", "missing", "unverified",
+        "intermediate", "changed intermediate", "malformed intermediate", "record without image"])(
+        "verifies generated image evidence before switching the fork (%s)", async (mode) => {
+          const { createHash } = await import("node:crypto");
+          const { p, request, fork } = await prepared();
+          const ref = "blob:sha256:" + createHash("sha256").update(Buffer.from(png, "base64")).digest("hex");
+          const intermediate = mode.includes("intermediate");
+          const payload = (inline: boolean) => {
+            const value = imageReply(inline ? png : ref);
+            if (intermediate) value.stopReason = "toolUse";
+            if (mode === "record without image") value.content = [value.content[1]];
+            if (mode === "unverified" || mode === "malformed intermediate") value.providerPayload.provider = "other";
+            if (inline) {
+              if (mode === "id" || mode === "changed intermediate") value.providerPayload.items[0].id = "changed";
+              if (mode === "changed") {
+                for (const item of value.providerPayload.items) Object.assign(item, { result: "iVBORw0KGgoA" });
+                for (const block of value.content) if (block.type === "image") Object.assign(block, { data: "iVBORw0KGgoA" });
+              }
+              if (mode === "wrong MIME") Object.assign(value.content[0], { mimeType: "image/jpeg" });
+              if (mode === "duplicate") value.providerPayload.items[0].id = value.providerPayload.items[2].id;
+              if (mode === "moved") [value.content[0], value.content[1]] = [value.content[1], value.content[0]];
+              if (mode === "missing") value.providerPayload.items.pop();
+            }
+            return { entries: [first[0], message("a1", "u1", value), ...full.slice(2)], leafId: "a2" };
+          };
+          p.onCommand("get_entries", (c) => p.reply(c, payload(false)));
+          await p.connection.readHistory(request, request.cwd);
+          const stored = stamps(p);
+          expect(stored).toHaveLength(intermediate || mode === "unverified" || mode === "record without image" ? 1 : 2);
+          expect(p.updates.some(({ update }) => update.sessionUpdate === "tool_call")).toBe(false);
+          expect(JSON.stringify(p.updates)).not.toMatch(/blob:|native-image|not-public/u);
+          p.updates.length = 0;
+          p.onCommand("get_entries", (c) => p.reply(c, payload(true)));
+          await p.connection.readHistory(request, request.cwd);
+          const hot = stamps(p);
+          expect(hot.at(-1)).toBe(stored.at(-1));
+          if (stored.length === 2) expect(hot[0] === stored[0]).toBe(mode === "equivalent");
+          let read = 0;
+          p.onCommand("get_entries", (c) => p.reply(c, payload(++read !== 1)));
+          const result = p.connection.forkSession({ ...request, ...point(stored.at(-1)) });
+          if (mode === "equivalent" || mode === "intermediate") await expect(result).resolves.toMatchObject({ sessionId: fork });
+          else {
+            await expect(result).rejects.toThrow("boundary");
+            expect(p.received.some((c) => c.type === "fork")).toBe(false);
+          }
+        },
+      );
 
       it.each(["equivalent", "changed", "malformed"])("checks %s stored image references without reading attachments", async (mode) => {
         const { createHash } = await import("node:crypto");

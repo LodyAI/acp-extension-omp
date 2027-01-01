@@ -3,6 +3,7 @@ import { lstat, open, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, resolve } from "node:path";
 import type { SessionNotification } from "@agentclientprotocol/sdk";
 import { z } from "zod";
+import { generations, hasImage, inlineImage } from "./images.js";
 import { historyPhase } from "./message-phase.js";
 import { turns, verifyCut } from "./cuts.js";
 import { isDeepStrictEqual } from "node:util";
@@ -134,44 +135,17 @@ const text = z.object({ type: z.literal("text"), text: z.string() });
 const call = z.object({ type: z.literal("toolCall"), id, name: id });
 const result = z.object({ toolCallId: id, toolName: id, isError: z.boolean() });
 
-// Reuse the candidate's inline image boundary. Never resolve an attachment or fetch a URI.
-const maxImageBytes = 4 * 1024 * 1024;
-const image = z
-  .object({
-    type: z.literal("image"),
-    mimeType: z.enum(["image/png", "image/jpeg", "image/gif", "image/webp"]),
-    data: z
-      .string()
-      .min(1)
-      .max(4 * Math.ceil(maxImageBytes / 3)),
-  })
-  .refine(({ data, mimeType }) => {
-    if (data.length > 4 * Math.ceil(maxImageBytes / 3)) return false;
-    const bytes = Buffer.from(data, "base64");
-    if (bytes.length > maxImageBytes || bytes.toString("base64") !== data) return false;
-    switch (mimeType) {
-      case "image/png":
-        return bytes.subarray(0, 8).toString("hex") === "89504e470d0a1a0a";
-      case "image/jpeg":
-        return bytes.subarray(0, 3).toString("hex") === "ffd8ff";
-      case "image/gif":
-        return ["GIF87a", "GIF89a"].includes(bytes.toString("latin1", 0, 6));
-      case "image/webp":
-        return bytes.toString("latin1", 0, 4) === "RIFF" && bytes.toString("latin1", 8, 12) === "WEBP";
-    }
-  });
-
 export function verifyForkHistory(file: string, source: Entry[], selected: Entry[]): void {
   verifyCut(source, selected);
   // Compare the projected transcript as well as the entry chain, including intermediate tool results.
   // verifyCut has already compared image identities, including externalized representations.
-  const publicTranscript = (rows: Entry[]) => historyUpdates(file, rows).filter(
+  const publicTranscript = (rows: Entry[]) => historyUpdates(file, rows, false).filter(
     (update) => update.sessionUpdate !== "user_message_chunk" || update.content.type !== "image",
   );
   if (!isDeepStrictEqual(publicTranscript(source), publicTranscript(selected))) invalid();
 }
 
-export function historyUpdates(file: string, entries: Entry[]): Update[] {
+export function historyUpdates(file: string, entries: Entry[], includeGenerated = true): Update[] {
   const cuts = new Map(turns(file, entries).map((turn) => [entries[turn.index].id, turn.turnId]));
   const updates: Update[] = [];
   const tools = new Map<string, string>();
@@ -200,14 +174,20 @@ export function historyUpdates(file: string, entries: Entry[]): Update[] {
         status: isError ? "failed" : "completed", ...(body.length ? { content: body } : {}) });
       continue;
     }
-    for (const block of blocks) {
+    const images = role === "assistant" && hasImage(row.message) ? generations(row.message) : undefined;
+    for (const [index, block] of blocks.entries()) {
       const value = text.safeParse(block);
       if (value.success) {
         updates.push({ sessionUpdate: role === "user" ? "user_message_chunk" : "agent_message_chunk",
           content: value.data, messageId: row.id, ...historyPhase(row.message, block) });
       } else if (role === "user") {
-        const inline = image.safeParse(block);
+        const inline = inlineImage.safeParse(block);
         if (inline.success) updates.push({ sessionUpdate: "user_message_chunk", content: inline.data, messageId: row.id });
+      } else if (images?.has(index)) {
+        const { evidence, update } = images.get(index)!;
+        if (seen.has(evidence.toolCallId)) invalid();
+        seen.add(evidence.toolCallId);
+        if (includeGenerated && update) updates.push(update);
       } else {
         const tool = call.safeParse(block);
         if (!tool.success) continue;
