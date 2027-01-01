@@ -94,6 +94,12 @@ new／load／resume／fork 等待真实目录及最终同文件 state 后才交�
 时显式选择；失败不交付可用身份，不重试或回滚。此保证不等于在 OMP 进程启动或原生 new／switch
 之前原子选模，也不开放 load 能力宣告。
 
+宿主协商标准 ACP 布尔选项，原生状态和内建命令目录均可核实时，配置列表包含
+Core `plan_mode`。四个入口接受 `configOptionValues.plan_mode`，运行时使用
+`session/set_config_option`（type 为 `boolean`）。先确认模型再切换计划模式，
+固定命令在同会话本地完成并读回后才确认。直接输入 `/plan` 或计划中的回合结束时也会
+按真实状态刷新列表。此选项不修改沙箱或审批设置，不批准计划提案。
+
 显式标题 T1 入口仅为单个 text block 起首精确 `/rename` 后接空白与非空标题，内部调用现有
 `set_session_name`，不再发 native prompt、不调用原生 card 生成或 input hook。
 只有单次 stats 核实原文件、最终 `get_state` 真实读回同一精确 file／清洗后 sessionName，
@@ -195,7 +201,7 @@ The adapter launches only `omp --mode rpc`. OMP diagnostics go to stderr; ACP
 and OMP RPC traffic remain separate. Transport failure and child-process exit
 fail the ACP connection rather than synthesizing a successful prompt result.
 
-ACP 文本、用量、模型配置、标题或改名确认通知发送失败时，适配器立即关闭 RPC／ACP 连接并回收 OMP，
+ACP 文本、用量、配置、标题或改名确认通知发送失败时，适配器立即关闭 RPC／ACP 连接并回收 OMP，
 不等待 prompt ACK 或 native terminal；缓慢但成功的通知仍按顺序排空。
 
 父输入正常 EOF、显式关闭与信号关闭保持原正常／按信号退出规则。未观察到正常关闭

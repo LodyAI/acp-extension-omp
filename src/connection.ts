@@ -2,6 +2,8 @@ import { stat } from "node:fs/promises";
 import type * as acp from "@agentclientprotocol/sdk";
 import { basename } from "node:path";
 import { z } from "zod";
+import { createPlanModeConfigOption, LODY_PLAN_MODE_CONFIG_ID } from "acp-extension-core";
+import { OmpPlanMode } from "./plan-mode.js";
 import { SessionUsageAccumulator, type LodyPromptSuggestion, type LodySessionActivityUpdate, type LodySubagentEvent, type SessionUsageUpdate } from "acp-extension-core";
 
 import {
@@ -25,6 +27,7 @@ import { OmpActivities } from "./activities.js";
 import { OmpRpcTransport, OmpUnsupportedCommand, type OmpStream } from "./rpc-transport.js";
 
 export type OmpHost = DialogHost & {
+  booleanConfig?: boolean;
   update(notification: acp.SessionNotification): Promise<void>;
   usage(usage: SessionUsageUpdate): void | Promise<void>;
   suggestion?(value: LodyPromptSuggestion): void | Promise<void>;
@@ -46,10 +49,13 @@ const startupModelIdSchema = z.string().refine((value) => value.trim().length > 
 const startupSessionConfigSchema = z.object({
   version: z.literal(1),
   modelId: startupModelIdSchema.optional(),
-  configOptionValues: z.object({ model: startupModelIdSchema.optional() })
-    .catchall(z.union([z.string(), z.boolean()])).optional(),
+  configOptionValues: z.strictObject({
+    model: startupModelIdSchema.optional(),
+    [LODY_PLAN_MODE_CONFIG_ID]: z.boolean().optional(),
+  }).optional(),
 });
 
+type Startup = { model?: string; plan?: boolean };
 type OmpModel = z.infer<typeof ompModelSchema>;
 
 const ompStateSchema = z.object({
@@ -57,6 +63,7 @@ const ompStateSchema = z.object({
   sessionId: z.string().optional(),
   model: ompModelSchema.optional(),
   sessionName: z.unknown().optional(),
+  planModeEnabled: z.unknown().optional(),
   goal: z.unknown().optional(),
   usageLimit: z.unknown().optional(),
   thinkingLevel: z.string().optional(),
@@ -107,6 +114,7 @@ type ActivePrompt = {
   outcome?: "completed" | "aborted" | "error";
   textMessageKey?: string;
   submittedText?: string;
+  planChecked?: boolean;
   title?: string;
   suggestion?: LodyPromptSuggestion;
   userEvidence?: string;
@@ -268,6 +276,8 @@ export class OmpRpcConnection {
   private readonly dialogs: OmpDialogs;
   private readonly steering: OmpSteering;
   private readonly limits: OmpRateLimits;
+  private readonly plan: OmpPlanMode;
+  private displayedPlan?: boolean;
   private askNegotiated = false;
   private ready = false;
   private subagentSubscription?: boolean;
@@ -301,6 +311,7 @@ export class OmpRpcConnection {
   private lastGoal: string | undefined;
   private currentGoal?: NativeGoal;
   private goalRevision = 0;
+  private models: OmpModel[] = [];
   private modelChoices = new Map<string, OmpModel>();
   private modelChangeFailure: { reject(error: Error): void } | undefined;
   private failure: Error | undefined;
@@ -310,6 +321,7 @@ export class OmpRpcConnection {
 
   constructor(stream: OmpStream, private readonly host: OmpHost) {
     this.rpc = new OmpRpcTransport(stream, (frame) => this.event(frame), (error) => this.fail(error));
+    this.plan = new OmpPlanMode(this.rpc);
     this.limits = new OmpRateLimits(this.rpc, (value) => {
       if (this.host.rateLimits) this.enqueueNotification(() => this.host.rateLimits!(value));
     });
@@ -331,7 +343,7 @@ export class OmpRpcConnection {
 
   async newSession(request: acp.NewSessionRequest): Promise<acp.NewSessionResponse> {
     if (this.active || this.sessionChanging || this.goalChanging || this.cancellationInFlight) throw new Error("OMP work is still active");
-    const startupModel = this.startupModel(request._meta);
+    const startup = this.startupConfig(request._meta);
     this.sessionChanging = true;
     try {
       const origin = requestedProject(request._meta?.lody);
@@ -342,7 +354,7 @@ export class OmpRpcConnection {
       const result = await this.rpc.request("new_session");
       if (this.cancelled(result)) throw new Error("OMP cancelled session creation");
       const state = await this.readState();
-      const response = await this.prepareSession(state, startupModel, project ? state.sessionId : undefined, project);
+      const response = await this.prepareSession(state, startup, project ? state.sessionId : undefined, project);
       if (initial && !project && this.nativeSessionId === state.sessionId) this.projectDirectory = nativeDirectory(state);
       return response;
     } finally {
@@ -417,7 +429,7 @@ export class OmpRpcConnection {
     const turnId = requestedCut(request._meta?.lody);
     if (!request.sessionId) throw new Error("OMP native session id is required");
     if (this.active || this.sessionChanging || this.goalChanging || this.cancellationInFlight) throw new Error("OMP work is still active");
-    const startupModel = this.startupModel(request._meta);
+    const startup = this.startupConfig(request._meta);
     this.sessionChanging = true;
     try {
       const origin = requestedProject(request._meta?.lody);
@@ -457,7 +469,7 @@ export class OmpRpcConnection {
         await this.historyState(state.sessionFile, state.sessionId);
       }
       if (project && state.sessionId === source.sessionId) throw new Error("OMP did not provide a new fork identity");
-      return await this.prepareSession(state, startupModel, expected || project ? state.sessionId : undefined, project);
+      return await this.prepareSession(state, startup, expected || project ? state.sessionId : undefined, project);
     } finally {
       this.sessionChanging = false;
     }
@@ -469,7 +481,9 @@ export class OmpRpcConnection {
     const selected = request.configId === "model" && typeof request.value === "string"
       ? this.modelChoices.get(request.value)
       : undefined;
-    if (!selected) throw new Error("OMP configuration option is not available");
+    const plan = request.configId === LODY_PLAN_MODE_CONFIG_ID && this.displayedPlan !== undefined &&
+      "type" in request && request.type === "boolean" && typeof request.value === "boolean" ? request.value : undefined;
+    if (!selected && plan === undefined) throw new Error("OMP configuration option is not available");
     this.sessionChanging = true;
     const failed = deferred<never>();
     this.modelChangeFailure = failed;
@@ -477,19 +491,38 @@ export class OmpRpcConnection {
     let identityVerified = false;
     let mutationStarted = false;
     try {
-      const before = await this.readState();
-      if (before.sessionFile !== request.sessionId) throw new Error("OMP selected a different session");
+      if (plan !== undefined) await this.plan.discover();
+      const before = await this.readState(false, false, plan !== undefined);
+      if (before.sessionFile !== request.sessionId || (this.nativeSessionId && before.sessionId !== this.nativeSessionId)) {
+        throw new Error("OMP selected a different session");
+      }
       identityVerified = true;
       if (
         before.isStreaming || before.isCompacting || before.hasPendingAsyncWork ||
         (before.queuedMessageCount ?? 0) > 0 || before.isSettled === false
       ) throw new Error("OMP work is still active");
-      mutationStarted = true;
-      this.limits.retire(false);
-      const { configuration, state } = await this.applyModel(request.sessionId, selected);
-      if (this.nativeSessionId && state.sessionId !== this.nativeSessionId) throw new Error("OMP selected a different session");
+      let configuration;
+      if (selected) {
+        mutationStarted = true;
+        this.limits.retire(false);
+        const { state, models } = await this.applyModel(request.sessionId, selected);
+        if (this.nativeSessionId && state.sessionId !== this.nativeSessionId) throw new Error("OMP selected a different session");
+        configuration = this.modelConfiguration(state, models);
+        this.limits.bind(state);
+      } else {
+        this.modelConfiguration(before, this.models);
+        const state = await this.plan.apply(before, plan!, () => this.readState(false, false, true));
+        mutationStarted = true;
+        configuration = this.modelConfiguration(state, this.models);
+        if (this.failure) throw this.failure;
+        if (configuration.plan === this.displayedPlan && state === before &&
+          configuration.modelChoices.size === this.modelChoices.size) {
+          return { configOptions: configuration.configOptions };
+        }
+      }
+      this.models = configuration.models;
       this.modelChoices = configuration.modelChoices;
-      this.limits.bind(state);
+      this.displayedPlan = configuration.plan;
       this.enqueueNotification(() => {
         if (this.failure) return;
         return this.host.update({
@@ -925,7 +958,7 @@ export class OmpRpcConnection {
 
   private async openExactSession(request: acp.ResumeSessionRequest | acp.LoadSessionRequest): Promise<acp.NewSessionResponse> {
     const nativeSession = request.sessionId;
-    const startupModel = this.startupModel(request._meta);
+    const startup = this.startupConfig(request._meta);
     if (!nativeSession) throw new Error("OMP native session id is required");
     if (this.active || this.sessionChanging || this.goalChanging || this.cancellationInFlight) throw new Error("OMP work is still active");
     this.sessionChanging = true;
@@ -934,7 +967,7 @@ export class OmpRpcConnection {
       const project = origin ? await this.project(request.cwd, origin, nativeSession) : undefined;
       this.invalidateSession("single");
       const state = await this.switchSession(nativeSession, project);
-      return await this.prepareSession(state, startupModel, project ? state.sessionId : undefined, project);
+      return await this.prepareSession(state, startup, project ? state.sessionId : undefined, project);
     } finally {
       this.sessionChanging = false;
     }
@@ -984,16 +1017,17 @@ export class OmpRpcConnection {
     return state;
   }
 
-  private startupModel(metadata: acp.NewSessionRequest["_meta"]): string | undefined {
+  private startupConfig(metadata: acp.NewSessionRequest["_meta"]): Startup {
     const lody = metadata?.lody;
-    if (!lody || typeof lody !== "object" || !("sessionConfig" in lody)) return undefined;
+    if (!lody || typeof lody !== "object" || !("sessionConfig" in lody)) return {};
     const parsed = startupSessionConfigSchema.safeParse(lody.sessionConfig);
     if (!parsed.success) throw new Error("OMP startup session configuration is invalid");
     const options = parsed.data.configOptionValues;
-    if (options && Object.keys(options).some((key) => key !== "model")) {
+    const plan = options?.[LODY_PLAN_MODE_CONFIG_ID];
+    if (plan !== undefined && !this.host.booleanConfig) {
       throw new Error("OMP startup configuration option is not supported");
     }
-    return parsed.data.modelId ?? options?.model;
+    return { model: parsed.data.modelId ?? options?.model, plan };
   }
 
   subagentControls(sessionId: string): OmpSubagents {
@@ -1014,11 +1048,11 @@ export class OmpRpcConnection {
     }
   }
 
-  private async prepareSession(state: OmpState, startupModel?: string, requiredNativeId?: string,
+  private async prepareSession(state: OmpState, startup: Startup, requiredNativeId?: string,
     project?: ProjectBinding): Promise<acp.NewSessionResponse> {
     try {
       if (project) await project.verify(state);
-      return await this.bindSession(state, startupModel, requiredNativeId, project);
+      return await this.bindSession(state, startup, requiredNativeId, project);
     } finally {
       // Even a rejected activation may have started work with unscoped late frames.
       for (const frame of this.activationFrames ?? []) this.reserveUnownedTool(frame);
@@ -1026,7 +1060,7 @@ export class OmpRpcConnection {
     }
   }
 
-  private async bindSession(state: OmpState, startupModel?: string, requiredNativeId?: string,
+  private async bindSession(state: OmpState, startup: Startup, requiredNativeId?: string,
     project?: ProjectBinding): Promise<acp.NewSessionResponse> {
     if (!state.sessionFile) throw new Error("OMP did not provide a persistent native session");
     await this.subscribeSubagents();
@@ -1040,23 +1074,37 @@ export class OmpRpcConnection {
       }
       this.askNegotiated = true;
     }
-    const models = await this.readModels();
-    let current = await this.readState(startupModel === undefined);
+    let models = await this.readModels();
+    const planning = this.host.booleanConfig && this.ready && !!state.sessionId?.trim() &&
+      typeof state.planModeEnabled === "boolean";
+    if (planning) {
+      await this.plan.discover();
+      requiredNativeId = state.sessionId;
+    }
+    const choosingPlan = startup.plan !== undefined;
+    let current = await this.readState(startup.model === undefined && !choosingPlan, undefined, choosingPlan);
     if (current.sessionFile !== state.sessionFile || (requiredNativeId && current.sessionId !== requiredNativeId)) {
       throw new Error("OMP selected a different session");
     }
-    let configuration;
-    if (startupModel !== undefined) {
-      const selected = this.modelCatalog(models).get(startupModel);
+    if (choosingPlan) this.plan.assertReady(current);
+    if (startup.model !== undefined) {
+      const selected = this.modelCatalog(models).get(startup.model);
       if (!selected) throw new Error("OMP startup model is not available");
       if (
         current.isStreaming || current.isCompacting || current.hasPendingAsyncWork ||
         (current.queuedMessageCount ?? 0) > 0 || current.isSettled === false
       ) throw new Error("OMP work is still active");
-      ({ state: current, configuration } = await this.applyModel(state.sessionFile, selected, true));
+      ({ state: current, models } = await this.applyModel(state.sessionFile, selected, !choosingPlan, choosingPlan));
       if (requiredNativeId && current.sessionId !== requiredNativeId) throw new Error("OMP selected a different session");
-    } else configuration = this.modelConfiguration(current, models);
+    }
+    if (startup.plan !== undefined) {
+      // A rejected model selection must not be followed by another native mutation.
+      this.modelConfiguration(current, models);
+      current = await this.plan.apply(current, startup.plan, () => this.readState(true, true, true), true);
+    }
     if (project) await project.verify(current);
+    const configuration = this.modelConfiguration(current, models);
+    if (choosingPlan && configuration.plan !== startup.plan) throw new Error("OMP plan mode is unavailable");
     if (this.failure) throw this.failure;
     this.sessionId = state.sessionFile;
     this.nativeSessionId = current.sessionId ?? "";
@@ -1065,7 +1113,9 @@ export class OmpRpcConnection {
     this.limits.bind(current);
     this.sessionGeneration += 1;
     this.usage = new SessionUsageAccumulator();
+    this.models = configuration.models;
     this.modelChoices = configuration.modelChoices;
+    this.displayedPlan = configuration.plan;
     const jobs = new Set<string>();
     if (this.host.activity) {
       this.activity = new OmpSessionActivity(this.sessionId, this.seenActivityCalls, jobs,
@@ -1105,7 +1155,7 @@ export class OmpRpcConnection {
     return { sessionId: this.sessionId, configOptions: configuration.configOptions };
   }
 
-  private async applyModel(sessionFile: string, selected: OmpModel, activation = false) {
+  private async applyModel(sessionFile: string, selected: OmpModel, activation = false, exact = false) {
     const applied = ompModelSchema.parse(await this.rpc.request("set_model", {
       provider: selected.provider, modelId: selected.id,
     }));
@@ -1113,14 +1163,13 @@ export class OmpRpcConnection {
       throw new Error("OMP selected a different model");
     }
     const models = await this.readModels();
-    const state = await this.readState(activation, true);
+    const state = await this.readState(activation, true, exact);
     if (state.sessionFile !== sessionFile) throw new Error("OMP selected a different session");
     if (!state.model || state.model.provider !== selected.provider || state.model.id !== selected.id) {
       throw new Error("OMP selected a different model");
     }
-    const configuration = this.modelConfiguration(state, models);
     if (this.failure) throw this.failure;
-    return { state, configuration };
+    return { state, models };
   }
 
   private async readModels(): Promise<OmpModel[]> {
@@ -1144,24 +1193,26 @@ export class OmpRpcConnection {
 
   private modelConfiguration(state: OmpState, models: OmpModel[]) {
     const modelChoices = this.modelCatalog(models);
+    const plan = this.plan.value(state);
+    const configOptions: acp.SessionConfigOption[] = plan === undefined ? [] : [createPlanModeConfigOption(plan)];
     if (!state.model) {
       modelChoices.clear();
-      return { configOptions: [], modelChoices };
+      return { configOptions, modelChoices, plan, models };
     }
     const currentValue = `${state.model.provider}/${state.model.id}`;
     const current = modelChoices.get(currentValue);
     if (!current || current.provider !== state.model.provider || current.id !== state.model.id) {
       throw new Error("OMP current model is not available in the catalog");
     }
-    const configOptions: acp.SessionConfigOption[] = [{
+    configOptions.unshift({
       id: "model",
       name: "Model",
       category: "model",
       type: "select",
       currentValue,
       options: Array.from(modelChoices, ([value, model]) => ({ value, name: model.name })),
-    }];
-    return { configOptions, modelChoices };
+    });
+    return { configOptions, modelChoices, plan, models };
   }
 
   private clearManualCompaction(): void {
@@ -1187,11 +1238,16 @@ export class OmpRpcConnection {
     this.currentGoal = undefined;
     this.sessionId = "";
     this.nativeSessionId = "";
+    this.models = [];
     this.modelChoices.clear();
+    this.plan.reset();
+    this.displayedPlan = undefined;
   }
 
-  private async readState(activation = false, selection = activation): Promise<OmpState> {
-    const state = asState(await this.rpc.request("get_state", {}, (raw) => {
+  private async readState(activation = false, selection = activation, strict = false): Promise<OmpState> {
+    const state = asState(await this.rpc.request("get_state", {}, (raw, exact) => {
+      if (strict && !exact) throw new Error("OMP did not identify the state response");
+      if (strict) this.plan.markState();
       if (activation && this.host.activity) this.activationFrames = [];
       if (selection && this.host.rateLimits) this.limits.prepare(raw);
     }));
@@ -1228,6 +1284,8 @@ export class OmpRpcConnection {
   }
 
   private event(frame: Record<string, unknown>): void {
+    this.plan.observe(frame);
+    if (this.failure) return;
     if (frame.type === "title_change" || frame.type === "session_title_changed" ||
       (frame.type === "session_info_update" && hasOwn(frame, "title")) ||
       (frame.type === "extension_ui_request" && frame.method === "setTitle")) this.preserveTitle();
@@ -1633,6 +1691,31 @@ export class OmpRpcConnection {
     }
   }
 
+  private async refreshPlan(active: ActivePrompt): Promise<void> {
+    try {
+      const state = asState(await this.rpc.optionalSnapshot("get_state", (_, exact) => {
+        if (!exact) throw new Error("OMP did not identify the state response");
+      }));
+      if (this.active !== active || this.failure || active.sessionFile !== this.sessionId) return;
+      if (state.sessionId !== this.nativeSessionId || state.sessionFile !== this.sessionId) {
+        this.invalidateSession();
+        absorbPromptOutcome(active, "error");
+        return;
+      }
+      if (this.plan.value(state) === this.displayedPlan) return;
+      const configuration = this.modelConfiguration(state, this.models);
+      this.modelChoices = configuration.modelChoices;
+      this.displayedPlan = configuration.plan;
+      this.enqueueNotification(() => {
+        if (this.failure || this.active !== active || this.sessionId !== active.sessionFile) return;
+        return this.host.update({ sessionId: active.sessionFile,
+          update: { sessionUpdate: "config_option_update", configOptions: configuration.configOptions } });
+      });
+    } catch {
+      // Optional refresh cannot change a settled model outcome. A setter always probes afresh.
+    }
+  }
+
   private async completePrompt(active: ActivePrompt, frame: Record<string, unknown>): Promise<void> {
     let identityVerified = true;
     for (;;) {
@@ -1647,6 +1730,13 @@ export class OmpRpcConnection {
       if (this.notificationTail !== observed) continue;
       // A local ACK or rejection may have arrived during notification drain.
       if ((active.localHandled || active.commandFailure) && !active.identityProbe) continue;
+      if (!active.planChecked && identityVerified && !active.commandFailure && this.displayedPlan !== undefined &&
+        (this.displayedPlan || active.localHandled || /^\s*\/plan(?:\s|$)/i.test(active.submittedText ?? "")) &&
+        active.terminal?.sessionSettled !== false) {
+        active.planChecked = true;
+        await this.refreshPlan(active);
+        continue;
+      }
       if (!active.cutChecked && !active.abortState && !active.localHandled && !active.commandFailure &&
         active.outcome === "completed" && active.terminal?.sessionSettled === true && this.nativeSessionId &&
         active.userEvidence && active.assistantEvidence) {
