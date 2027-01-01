@@ -1,6 +1,8 @@
 import { realpath, stat } from "node:fs/promises";
 import type { ArchiveAction, ArchiveChannel } from "./archive.js";
 import type { LodySessionArchiveRequest, LodySessionArchiveResponse } from "acp-extension-core";
+import path from "node:path";
+import { RequestError } from "@agentclientprotocol/sdk";
 import type * as acp from "@agentclientprotocol/sdk";
 import { basename } from "node:path";
 import { z } from "zod";
@@ -67,8 +69,23 @@ const startupSessionConfigSchema = z.object({
 type Startup = { model?: string; plan?: boolean; servers?: Server[] };
 type OmpModel = z.infer<typeof ompModelSchema>;
 
+// Validate without resolving or rewriting OMP's opaque sessionFile.
+export function isAbsolutePath(value: string, paths: path.PlatformPath = path): boolean {
+  if (!paths.isAbsolute(value) || value.includes("\0")) return false;
+  if (paths.sep === "/") return true;
+  // Windows also calls drive-relative roots absolute. Inspect a copy only:
+  // accept a qualified drive, a UNC share, or their extended-length forms.
+  const windows = value.replaceAll("/", "\\");
+  const extended = windows.startsWith("\\\\?\\");
+  const root = extended ? windows.slice(4) : windows;
+  if (/^[a-z]:\\/i.test(root)) return true;
+  if (extended ? !/^UNC\\/i.test(root) : !root.startsWith("\\\\")) return false;
+  const [server, share] = root.slice(extended ? 4 : 2).split("\\");
+  return [server, share].every((part) => !!part && ![".", "..", "?"].includes(part));
+}
+
 const ompStateSchema = z.object({
-  sessionFile: z.string().optional(),
+  sessionFile: z.string().refine((file) => isAbsolutePath(file)).optional(),
   sessionId: z.string().optional(),
   model: ompModelSchema.optional(),
   sessionName: z.unknown().optional(),
@@ -156,7 +173,7 @@ type TitleControl = {
 type MessageOrigin = {
   generation: number;
   usageId: string;
-  accounted: boolean;
+  accounted?: { model: string; inclusive: boolean; tokens: TokenCounts };
   ids: string[];
 };
 
@@ -228,14 +245,53 @@ const assistantMessageSchema = z.object({
   provider: z.string().min(1),
   model: z.string().min(1),
   usage: z.object({
-    input: z.number().nonnegative(),
-    output: z.number().nonnegative(),
-    cacheRead: z.number().nonnegative(),
-    cacheWrite: z.number().nonnegative(),
-    reasoningTokens: z.number().nonnegative().optional(),
-    cost: z.object({ total: z.number().nonnegative() }).optional(),
+    input: z.number().int().nonnegative(),
+    output: z.number().int().nonnegative(),
+    cacheRead: z.number().int().nonnegative(),
+    cacheWrite: z.number().int().nonnegative(),
+    totalTokens: z.number().int().nonnegative().optional(),
+    reasoningTokens: z.number().int().nonnegative().optional(),
+    // A missing measurement is not a zero snapshot, even if OMP supplied a cost.
+    tokensMissing: z.literal(false).optional(),
+    cost: z.object({ total: z.number().nonnegative().optional() }).nullish(),
   }),
 });
+
+type TokenCounts = {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadInputTokens: number;
+  cacheCreationInputTokens: number;
+  reasoningOutputTokens: number;
+};
+
+function usageCounters(usage: z.infer<typeof assistantMessageSchema>["usage"], previous: MessageOrigin["accounted"]) {
+  const { input, output, cacheRead, cacheWrite, totalTokens, reasoningTokens = 0 } = usage;
+  const sum = input + output + cacheRead + cacheWrite;
+  // Old frames without totals used disjoint buckets. A later cost-only
+  // correction cannot erase evidence that output already includes reasoning.
+  if (totalTokens !== undefined && totalTokens !== sum && totalTokens !== sum + reasoningTokens) return;
+  // With zero reasoning the two totals coincide, so that frame cannot
+  // establish or change the layout for later corrections.
+  const inclusive = reasoningTokens > 0 && totalTokens !== undefined
+    ? totalTokens === sum
+    : previous?.inclusive ?? false;
+  if (inclusive && reasoningTokens > output) return;
+  const tokens: TokenCounts = {
+    inputTokens: input,
+    outputTokens: inclusive ? output - reasoningTokens : output,
+    reasoningOutputTokens: reasoningTokens,
+    cacheReadInputTokens: cacheRead,
+    cacheCreationInputTokens: cacheWrite,
+  };
+  // Core takes a maximum per bucket. If any bucket moves backwards,
+  // mixing both snapshots could bill a reclassification as new tokens.
+  // Retain the last representable vector but still allow a cost correction.
+  if (previous && (Object.keys(tokens) as (keyof TokenCounts)[]).some((key) => tokens[key] < previous.tokens[key])) {
+    return { inclusive, tokens: previous.tokens };
+  }
+  return { inclusive, tokens };
+}
 
 const assistantUsageFrameSchema = z.object({
   messageId: z.string().min(1),
@@ -282,7 +338,7 @@ function promptContent(blocks: acp.ContentBlock[]) {
     else if (block.type === "image") (images ??= []).push({ type: "image", data: block.data, mimeType: block.mimeType });
     // OMP's prompt has no link field; it gets the location as text and reads the file with its own tools.
     else if (block.type === "resource_link") text.push(`${block.name}: ${block.uri}`);
-    else throw new Error("OMP ACP adapter does not support this prompt content");
+    else throw RequestError.invalidParams(undefined, "OMP ACP adapter does not support this prompt content");
   }
   const message = text.join("\n\n");
   return images ? { message, images } : { message };
@@ -336,6 +392,7 @@ export class OmpRpcConnection {
   private modelChangeFailure: { reject(error: Error): void } | undefined;
   private failure: Error | undefined;
   private usage = new SessionUsageAccumulator();
+  private readonly usageModels = new Map<string, Pick<OmpModel, "provider" | "id">>();
   private notificationTail = Promise.resolve();
   private notificationFailure: Error | undefined;
 
@@ -1053,6 +1110,7 @@ export class OmpRpcConnection {
   }
 
   private async requireSessionFile(sessionFile: string): Promise<void> {
+    if (!isAbsolutePath(sessionFile)) throw new Error("OMP native session file is invalid");
     const file = await stat(sessionFile);
     if (!file.isFile() || file.size === 0) throw new Error("OMP native session file is invalid");
   }
@@ -1209,6 +1267,7 @@ export class OmpRpcConnection {
     this.limits.bind(current);
     this.sessionGeneration += 1;
     this.usage = new SessionUsageAccumulator();
+    this.usageModels.clear();
     this.models = configuration.models;
     this.modelChoices = configuration.modelChoices;
     this.displayedPlan = configuration.plan;
@@ -1670,7 +1729,7 @@ export class OmpRpcConnection {
           origin.ids.push(id);
         }
       }
-      origin ??= { generation, usageId: messageId ?? responseId!, accounted: false, ids: [] };
+      origin ??= { generation, usageId: messageId ?? responseId!, ids: [] };
       if (this.modelChangeFailure || this.titleControl) origin.generation = 0;
       if (messageId && !messageOrigin) {
         this.messageGenerations.set(messageId, origin);
@@ -1724,23 +1783,22 @@ export class OmpRpcConnection {
       messageId = `response:${legacyParsed.data.message.responseId}`;
     }
     const origin = this.messageGenerations.get(messageId);
-    if (origin) {
-      origin.accounted = true;
-      messageId = origin.usageId;
-    }
+    if (!origin) return;
+    const model = `${message.provider}/${message.model}`;
+    if (origin.accounted && origin.accounted.model !== model) return;
+    // A slash in either part can make two native pairs share one Core key.
+    const owner = this.usageModels.get(model);
+    if (owner && (owner.provider !== message.provider || owner.id !== message.model)) return;
+
+    const counts = usageCounters(message.usage, origin.accounted);
+    if (!counts) return;
+    if (!owner) this.usageModels.set(model, { provider: message.provider, id: message.model });
+    origin.accounted = { model, ...counts };
     const row = {
-      inputTokens: message.usage.input,
-      outputTokens: message.usage.output,
-      cacheReadInputTokens: message.usage.cacheRead,
-      cacheCreationInputTokens: message.usage.cacheWrite,
-      ...(message.usage.reasoningTokens === undefined
-        ? {}
-        : { reasoningOutputTokens: message.usage.reasoningTokens }),
+      ...counts.tokens,
       ...(message.usage.cost?.total === undefined ? {} : { costUSD: message.usage.cost.total }),
     };
-    const usage = this.usage.update(sessionId, messageId, {
-      [`${message.provider}/${message.model}`]: row,
-    });
+    const usage = this.usage.update(sessionId, origin.usageId, { [model]: row });
     if (usage) this.enqueueNotification(() => this.host.usage(usage));
   }
 
