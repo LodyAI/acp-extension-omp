@@ -8,7 +8,7 @@ export class OmpUnsupportedCommand extends Error {}
 
 const requireCommand = new Set([
   "abort_and_restore_queue", "get_session_lease", "set_ask_dialog", "set_subagent_subscription", "get_subagents",
-  "get_subagent_messages", "cancel_subagent", "get_entries",
+  "get_subagent_messages", "cancel_subagent", "get_entries", "get_available_commands",
 ]);
 
 type Pending = {
@@ -33,15 +33,16 @@ export class OmpRpcTransport {
     void this.read(stream.readable);
   }
 
-  request(type: string, fields: Record<string, unknown> = {}, onResponse?: (data: unknown) => void): Promise<unknown> {
+  request(type: string, fields: Record<string, unknown> = {}, onResponse?: (data: unknown, exact: boolean) => void): Promise<unknown> {
     const id = `omp-${++this.sequence}`;
     return this.requestWithId(id, type, fields, undefined, onResponse);
   }
 
   // Optional turn correlation must not hold an already settled prompt on an older runtime.
-  async optionalSnapshot(command: "get_entries" | "get_state"): Promise<unknown> {
+  async optionalSnapshot(command: "get_entries" | "get_state" | "get_available_commands",
+    onResponse?: (data: unknown, exact: boolean) => void): Promise<unknown> {
     const id = `omp-${++this.sequence}`;
-    const pending = this.requestWithId(id, command);
+    const pending = this.requestWithId(id, command, {}, undefined, onResponse);
     const timer = setTimeout(() => {
       const record = this.pending.get(id);
       if (!record) return;

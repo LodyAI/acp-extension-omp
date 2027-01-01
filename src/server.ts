@@ -272,6 +272,7 @@ export function serve(stream: Stream, options: ServeOptions) {
         },
         {
           update: (notification) => client.sessionUpdate(notification),
+          booleanConfig: capabilities?.session?.configOptions?.boolean != null,
           forms: formHost(capabilities, (request, cancellationSignal) =>
             client.request("elicitation/create", request, { cancellationSignal })),
           permission: (request, cancellationSignal) =>

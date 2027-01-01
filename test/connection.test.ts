@@ -6,7 +6,7 @@ import type { DialogHost } from "../src/dialogs.js";
 import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type * as acp from "@agentclientprotocol/sdk";
 import type { SessionUsageUpdate } from "acp-extension-core";
 import { OmpRpcConnection } from "../src/connection.js";
@@ -31,6 +31,7 @@ type Peer = {
     thinkingLevel: string;
     model: { provider: string; id: string; name: string };
     sessionName?: string;
+    planModeEnabled?: boolean;
   };
   models: { provider: string; id: string; name: string }[];
   received: Record<string, unknown>[];
@@ -54,7 +55,7 @@ type Peer = {
   exited: Promise<void>;
 };
 
-function peer(dialogs: DialogHost & Pick<OmpHost, "activity" | "subagentEvent" | "steerApplied" | "rateLimits" | "suggestion"> = {}): Peer {
+function peer(dialogs: DialogHost & Pick<OmpHost, "activity" | "subagentEvent" | "steerApplied" | "rateLimits" | "suggestion" | "booleanConfig"> = {}): Peer {
   let output!: ReadableStreamDefaultController<Uint8Array>;
   let closed = false;
   const received: Record<string, unknown>[] = [];
@@ -6965,8 +6966,8 @@ describe("018 startup session model", () => {
     for (const directory of directories.splice(0)) await rm(directory, { recursive: true, force: true });
   });
 
-  async function setup(operation: Operation) {
-    const p = peer();
+  async function setup(operation: Operation, booleanConfig = false) {
+    const p = peer({ booleanConfig });
     peers.push(p);
     const directory = await mkdtemp(join(tmpdir(), "omp-startup-model-"));
     directories.push(directory);
@@ -6989,6 +6990,234 @@ describe("018 startup session model", () => {
     }
     return { p, source, target, start };
   }
+
+  describe("035 independent plan mode", () => {
+    const command = { name: "plan", source: "builtin" };
+    const idle = { isSettled: true, isStreaming: false, isCompacting: false, hasPendingAsyncWork: false, queuedMessageCount: 0 };
+    const config = (plan_mode: unknown) => ({ version: 1, configOptionValues: { plan_mode } });
+
+    async function fixture(operation: Operation = "new", enabled = true, ready = true) {
+      const base = await setup(operation, enabled);
+      const { p, target } = base;
+      Object.assign(p.state, idle, { planModeEnabled: false });
+      if (ready) p.emit({ type: "ready" });
+      p.onCommand("set_subagent_subscription", (c) => p.reply(c, { level: c.level }));
+      p.onCommand("get_available_commands", (c) => p.reply(c, { commands: [command] }));
+      const toggle = (c: Record<string, unknown>) => {
+        p.state.planModeEnabled = c.message === "/plan on";
+        p.reply(c, { agentInvoked: false });
+      };
+      p.setPrompt(toggle);
+      const choose = (value: boolean) => p.connection.setSessionConfigOption({
+        sessionId: target, configId: "plan_mode", type: "boolean", value,
+      });
+      return { ...base, choose, toggle };
+    }
+
+    it.each(operations)("combines %s model and boolean selections before delivery", async (operation) => {
+      const { p, start, choose, target } = await fixture(operation);
+      const result = await start({ ...config(true), modelId: "org/branch/leaf" });
+      expect(result.configOptions).toMatchObject([
+        { id: "model", currentValue: "org/branch/leaf" }, { id: "plan_mode", type: "boolean", currentValue: true },
+      ]);
+      expect(p.state.planModeEnabled).toBe(true);
+      expect((await choose(true)).configOptions).toEqual(result.configOptions);
+      expect(p.updates).toEqual([]);
+      const changed = await choose(false);
+      expect(changed.configOptions).toMatchObject([
+        { id: "model", currentValue: "org/branch/leaf" }, { id: "plan_mode", currentValue: false },
+      ]);
+      expect(p.updates).toEqual([{ sessionId: target,
+        update: { sessionUpdate: "config_option_update", configOptions: changed.configOptions } }]);
+      const selected = await p.connection.setSessionConfigOption({ sessionId: target, configId: "model", value: "other/family/x" });
+      expect(selected.configOptions).toMatchObject([
+        { id: "model", currentValue: "other/family/x" }, { id: "plan_mode", currentValue: false },
+      ]);
+      expect(p.received.filter((c) => c.type === "prompt").map((c) => c.message)).toEqual(["/plan on", "/plan off"]);
+      expect(p.usages).toEqual([]);
+    });
+
+    it.each(["missing capability", "missing ready", "no id", "no state", "absent command", "shadow", "alias", "duplicate", "unsupported"])(
+      "omits an unproven boolean option (%s)", async (reason) => {
+        const { p, start, choose } = await fixture("new", reason !== "missing capability", reason !== "missing ready");
+        if (reason === "no id") delete p.state.sessionId;
+        if (reason === "no state") delete p.state.planModeEnabled;
+        if (reason === "absent command") p.onCommand("get_available_commands", (c) => p.reply(c, { commands: [] }));
+        if (reason === "shadow") p.onCommand("get_available_commands", (c) => p.reply(c, { commands: [{ ...command, source: "extension" }] }));
+        if (reason === "alias" || reason === "duplicate") p.onCommand("get_available_commands", (c) =>
+          p.reply(c, { commands: [command, reason === "alias" ? { name: "p", source: "extension", aliases: ["plan"] } : command] }));
+        if (reason === "unsupported") p.onCommand("get_available_commands", (c) =>
+          p.emit({ type: "response", id: c.id, command: c.type, success: false, error: "Unknown command: get_available_commands" }));
+        expect((await start()).configOptions).toMatchObject([{ id: "model" }]);
+        await expect(choose(true)).rejects.toThrow();
+        await expect(start(config(true))).rejects.toThrow();
+        expect(p.received.some((c) => c.type === "prompt")).toBe(false);
+      },
+    );
+
+    it("rejects malformed booleans before selecting a session or invoking a command", async () => {
+      const { p, target, start } = await fixture();
+      for (const value of ["true", null, 1, {}, "/plan on"]) await expect(start(config(value))).rejects.toThrow();
+      expect(p.received).toEqual([]);
+      await start(config(false));
+      await expect(p.connection.setSessionConfigOption({ sessionId: target, configId: "plan_mode", value: "true" })).rejects.toThrow();
+      expect(p.received.some((c) => c.type === "prompt")).toBe(false);
+    });
+
+    it("supports plan mode without a default model and discards it on session switch", async () => {
+      const { p, start } = await fixture();
+      p.setState((c) => p.reply(c, { ...p.state, model: undefined }));
+      expect((await start(config(true))).configOptions).toMatchObject([{ id: "plan_mode", currentValue: true }]);
+      delete p.state.planModeEnabled;
+      p.state.sessionFile = join(tmpdir(), "next-plan-session.jsonl");
+      expect((await start()).configOptions).toEqual([]);
+    });
+
+    it.each(["missing", "ambiguous", "unexpected"])("validates the model catalog before a plan change (%s)", async (reason) => {
+      const { p, start, choose } = await fixture();
+      if (reason === "unexpected") {
+        await start();
+        p.state.model = { provider: "removed", id: "x", name: "Unavailable" };
+        await expect(choose(true)).rejects.toThrow();
+      } else {
+        p.setModels((c) => {
+          const models = p.state.model !== p.models[1] ? p.models : reason === "missing" ? [p.models[0]] :
+            [...p.models, { provider: "other/family", id: "x", name: "Conflict" }];
+          p.reply(c, { models });
+        });
+        await expect(start({ ...config(true), modelId: "other/family/x" })).rejects.toThrow();
+      }
+      expect(p.received.some((c) => c.type === "prompt")).toBe(false);
+    });
+
+    it("retains the full catalog until a native model becomes active", async () => {
+      const { p, start, choose, target } = await fixture();
+      p.setState((c) => p.reply(c, { ...p.state, model: undefined }));
+      expect((await start()).configOptions).toMatchObject([{ id: "plan_mode" }]);
+      p.setState((c) => p.reply(c, p.state));
+      await p.connection.prompt({ sessionId: target, prompt: [{ type: "text", text: "/plan on" }] });
+      expect(p.updates.at(-1)?.update).toMatchObject({ sessionUpdate: "config_option_update", configOptions: [
+        { id: "model", currentValue: "fixture/model" }, { id: "plan_mode", currentValue: true },
+      ] });
+      expect((await choose(false)).configOptions).toMatchObject([{ id: "model" }, { id: "plan_mode", currentValue: false }]);
+    });
+
+    it.each(["revoked", "overtaken", "busy", "queued", "incomplete", "changed id", "changed file", "missing command on state"])(
+      "refuses stale plan controls before writing (%s)", async (reason) => {
+        const { p, start, choose } = await fixture();
+        await start();
+        if (reason === "overtaken") p.onCommand("get_available_commands", (c) => {
+          p.emit({ type: "available_commands_update", commands: [{ ...command, source: "extension" }] });
+          p.reply(c, { commands: [command] });
+        });
+        if (reason === "revoked") p.onCommand("get_available_commands", (c) => p.emitBatch([
+          { type: "response", command: c.type, id: c.id, success: true, data: { commands: [command] } },
+          { type: "available_commands_update", commands: [] },
+        ]));
+        if (reason === "busy") Object.assign(p.state, { isSettled: false });
+        if (reason === "queued") Object.assign(p.state, { queuedMessageCount: 1 });
+        if (reason === "incomplete") Object.assign(p.state, { isStreaming: undefined });
+        if (reason === "changed id") p.state.sessionId = "foreign";
+        if (reason === "changed file") p.state.sessionFile = "other";
+        if (reason === "missing command on state") p.setState((c) => p.emit({ type: "response", id: c.id, success: true, data: p.state }));
+        await expect(choose(true)).rejects.toThrow();
+        expect(p.received.some((c) => c.type === "prompt")).toBe(false);
+      },
+    );
+
+    it.each(["agent_start", "manual_compaction_start", "auto_compaction_start", "tool_execution_start"])(
+      "rejects a stale idle snapshot followed by %s before dispatch", async (type) => {
+        for (const path of ["setter", "startup", "before-model", "model"]) {
+          const { p, start, choose } = await fixture();
+          if (path === "setter") await start();
+          let catalog = path === "setter";
+          p.onCommand("get_available_commands", (c) => { catalog = true; p.reply(c, { commands: [command] }); });
+          p.setState((c) => {
+            if (!catalog || (path === "model" && p.state.model !== p.models[1])) return p.reply(c, p.state);
+            p.emitBatch([{ type: "response", id: c.id, command: c.type, success: true, data: p.state }, { type }]);
+          });
+          const result = path === "setter" ? choose(true) : start({
+            ...config(true), ...(path.endsWith("model") ? { modelId: "other/family/x" } : {}),
+          });
+          await expect(result).rejects.toThrow();
+          if (path === "before-model") expect(p.state.model).toBe(p.models[0]);
+          expect(p.received.some((c) => c.type === "prompt")).toBe(false);
+        }
+      },
+    );
+
+    it.each(["not local", "rejected", "wrong ticket", "unknown fields", "missing command", "model changed", "wrong id",
+      "wrong file", "wrong mode", "busy", "work", "UI", "catalog", "EOF"])(
+      "retires the connection after an uncertain command (%s)", async (reason) => {
+        const { p, start, choose } = await fixture();
+        await start();
+        p.setPrompt((c) => {
+          if (reason === "EOF") return p.close();
+          p.state.planModeEnabled = reason !== "wrong mode";
+          if (reason === "model changed") p.state.model = p.models[1];
+          if (reason === "wrong id") p.state.sessionId = "foreign";
+          if (reason === "wrong file") p.state.sessionFile = "other";
+          if (reason === "busy") Object.assign(p.state, { isStreaming: true });
+          const ack = { type: "response", command: reason === "missing command" ? undefined : c.type, id: c.id,
+            success: reason !== "rejected", data: { agentInvoked: reason === "not local",
+              ...(reason === "unknown fields" ? { queued: true } : {}) } };
+          if (reason === "wrong ticket") return p.emitBatch([{ ...ack, id: "foreign" }, { ...ack, success: false }]);
+          if (reason === "work") return p.emitBatch([ack, { type: "agent_start" }]);
+          if (reason === "UI") return p.emitBatch([ack, { type: "extension_ui_request", method: "confirm" }]);
+          if (reason === "catalog") return p.emitBatch([ack, { type: "available_commands_update", commands: [] }]);
+          p.emit(ack);
+        });
+        await expect(choose(true)).rejects.toThrow();
+        expect(p.failures).toHaveLength(1);
+        await expect(start()).rejects.toThrow();
+        expect(p.updates).toEqual([]);
+      },
+    );
+
+    it("bounds a missing local ACK and blocks other commands until retirement", async () => {
+      const { p, start, choose, target } = await fixture();
+      await start();
+      const started = deferred<void>();
+      p.setPrompt(() => started.resolve());
+      vi.useFakeTimers();
+      try {
+        const pending = expect(choose(true)).rejects.toThrow();
+        await started.promise;
+        await expect(choose(false)).rejects.toThrow();
+        await expect(start()).rejects.toThrow();
+        await expect(p.connection.prompt({ sessionId: target, prompt: [{ type: "text", text: "concurrent" }] })).rejects.toThrow();
+        await vi.advanceTimersByTimeAsync(5000);
+        await pending;
+        expect(p.failures).toHaveLength(1);
+      } finally { vi.useRealTimers(); }
+    });
+
+    it("refreshes local slash commands once and detects a native exit after a model turn", async () => {
+      const { p, start, target } = await fixture();
+      await start();
+      const prompt = (text: string) => p.connection.prompt({ sessionId: target, prompt: [{ type: "text", text }] });
+      await prompt("/plan on");
+      await prompt("/plan on");
+      p.setPrompt((c) => {
+        p.state.planModeEnabled = false;
+        p.reply(c, { agentInvoked: true });
+        p.emit({ type: "prompt_result", id: c.id, status: "completed", sessionSettled: true, agentInvoked: true });
+      });
+      await expect(prompt("next")).resolves.toEqual({ stopReason: "end_turn" });
+      expect(p.updates.map(({ update }) => update)).toMatchObject([true, false].map((currentValue) => ({
+        sessionUpdate: "config_option_update", configOptions: [{ id: "model" }, { id: "plan_mode", currentValue }],
+      })));
+    });
+
+    it.each(["setter", "slash"])("rejects a failed %s configuration notification", async (reason) => {
+      const { p, start, choose, target } = await fixture();
+      await start();
+      p.setUpdate(async () => { throw new Error("fixture"); });
+      await expect(reason === "setter" ? choose(true) :
+        p.connection.prompt({ sessionId: target, prompt: [{ type: "text", text: "/plan on" }] })).rejects.toThrow();
+      expect(p.failures).toHaveLength(1);
+    });
+  });
 
   async function firstPrompt(p: Peer, sessionId: string, expectedModel: string) {
     p.setPrompt((command) => {

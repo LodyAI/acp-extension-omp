@@ -80,7 +80,7 @@ const modelCatalog = [
   { provider: "org/branch", id: "leaf", name: "Branch" },
   { provider: "fixture", id: "fork-model", name: "Fork model" },
 ];
-type ModelCase = "success" | "suggestions" | "rate-limits" | "conflict" | "empty" | "missing-current" | "malformed-catalog" | "catalog-error"
+type ModelCase = "success" | "planning" | "suggestions" | "rate-limits" | "conflict" | "empty" | "missing-current" | "malformed-catalog" | "catalog-error"
   | "set-error" | "set-invalid" | "set-wrong-return" | "state-mismatch" | "state-error" | "state-missing"
   | "state-wrong-file" | "post-catalog-conflict" | "streaming" | "compacting" | "pending-async" | "queued" | "unsettled";
 
@@ -140,7 +140,8 @@ let heldModelResponse;
 const models = ${JSON.stringify(modelCatalog)};
 if (${JSON.stringify(modelCase)} === "rate-limits") currentModel = models[0] = { ...models[0], provider: "anthropic" };
 const emit = (frame) => process.stdout.write(JSON.stringify(frame) + "\\n");
-if (${JSON.stringify(modelCase)} === "suggestions") emit({ type: "ready" });
+let planModeEnabled = ${JSON.stringify(modelCase)} === "planning" ? false : undefined;
+if (planModeEnabled !== undefined || ${JSON.stringify(modelCase)} === "suggestions") emit({ type: "ready" });
 const availableModels = () => {
   if (${JSON.stringify(mode)} !== "model-config") return [models[0], models[3]];
   if (${JSON.stringify(modelCase)} === "empty") return [];
@@ -171,6 +172,13 @@ input.on("line", (line) => {
   if (!["serve", "mcp-session", "fork-session", "model-config", "title-control", "notify", "ignore-eof", "abort-rejected"].includes(${JSON.stringify(mode)})) return;
   const command = JSON.parse(line);
   if (command.type === "set_subagent_subscription") return respond(command, { level: command.level });
+  if (planModeEnabled !== undefined) {
+    if (command.type === "get_available_commands") return respond(command, { commands: [{ name: "plan", source: "builtin" }] });
+    if (command.type === "prompt" && ["/plan on", "/plan off"].includes(command.message)) {
+      planModeEnabled = command.message === "/plan on";
+      return respond(command, { agentInvoked: false });
+    }
+  }
   if (command.type === "prompt" && ${JSON.stringify(modelCase)} === "suggestions") {
     emit({ type: "extension_ui_request", id: "prefill", method: "set_editor_text", text: "  local draft  " });
     return respond(command, { agentInvoked: false });
@@ -281,6 +289,7 @@ input.on("line", (line) => {
         : modelMutation && !modelRecovered && ${JSON.stringify(modelCase)} === "state-wrong-file"
           ? require("node:path").join(__dirname, "other-session.jsonl") : currentSession,
       sessionId: forked ? "native-fork-id" : "native-source-id",
+      planModeEnabled,
       goal: goal && { goal },
       usageLimit: currentModel.provider === "anthropic"
         ? { stage: "low_priority", resetsAtSec: 2000000000, allowanceLeftPercent: 24, internal: "private" } : undefined,
@@ -831,6 +840,36 @@ describe("015 model config ACP consumer", () => {
           { value: "fixture/fork-model", name: "Fork model" },
         ],
       }]);
+    } finally {
+      restorePath(previousPath);
+      await client.close();
+    }
+  });
+
+  it.each([
+    { clientCapabilities: {}, supported: false },
+    { clientCapabilities: { plan: {} }, supported: false },
+    { clientCapabilities: { session: { configOptions: { boolean: null } } }, supported: false },
+    { clientCapabilities: { session: { configOptions: { boolean: {} } } }, supported: true },
+  ])("negotiates boolean plan_mode with $clientCapabilities", async ({ clientCapabilities, supported }) => {
+    const directory = await fakeOmp("model-config", "success", "planning");
+    const previousPath = process.env.PATH;
+    process.env.PATH = [directory, dirname(process.execPath)].join(delimiter);
+    const client = harness(syntheticSpawn(directory));
+    try {
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities });
+      const session = await client.request<acp.NewSessionResponse>("session/new", { cwd: directory, mcpServers: [] });
+      const plan = session.configOptions?.find((option) => option.id === "plan_mode");
+      const choice = client.request<acp.SetSessionConfigOptionResponse>("session/set_config_option", {
+        sessionId: session.sessionId, configId: "plan_mode", type: "boolean", value: true,
+      });
+      if (supported) {
+        expect(plan).toMatchObject({ type: "boolean", currentValue: false });
+        expect((await choice).configOptions).toMatchObject([{ id: "model" }, { id: "plan_mode", currentValue: true }]);
+      } else {
+        expect(plan).toBeUndefined();
+        await expect(choice).rejects.toThrow();
+      }
     } finally {
       restorePath(previousPath);
       await client.close();
