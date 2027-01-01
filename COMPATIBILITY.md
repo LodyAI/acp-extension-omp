@@ -14,7 +14,7 @@ Status: repository candidate; no production OMP version is declared supported ye
 | 能力 | 行为和前提 | PR |
 | --- | --- | --- |
 | `usage` | 终端助手消息，按 Core 记账范围累计和修正。缺失的费用保持未知 | [#47](https://github.com/LodyAI/acp-extension-omp/pull/47)、[#50](https://github.com/LodyAI/acp-extension-omp/pull/50) |
-| `compaction` | 原生压缩和自动重试生命周期 | [#52](https://github.com/LodyAI/acp-extension-omp/pull/52) |
+| `compaction` | 原生压缩和自动重试，保留迟到的明确结果 | [#52](https://github.com/LodyAI/acp-extension-omp/pull/52)、[#75](https://github.com/LodyAI/acp-extension-omp/pull/75) |
 | `goal` | 设置和继续经提示启动工作。暂停和清除也可在运行中控制 | [#53](https://github.com/LodyAI/acp-extension-omp/pull/53) |
 | `subagents` | 原生名单和运行身份经核对后，支持列出、取消和读取输出 | [#56](https://github.com/LodyAI/acp-extension-omp/pull/56) |
 | `subagentEvents` | 双端协商后订阅子运行的快照、进度和输出 | [#57](https://github.com/LodyAI/acp-extension-omp/pull/57) |

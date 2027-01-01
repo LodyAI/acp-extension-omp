@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| **状态** | 已核对 |
+| **状态** | 已实现 |
 | **锚点日期** | 2027-01-01 |
 | **规格核对** | 2027-01-01，独立 reviewer `contract_review` 两轮核对，允许实现 043。 |
 | **相关** | [原版 RPC](../022-acp-v2-only/000-plan.md)、[Core 0.4.0](https://github.com/LodyAI/acp-extension-core/tree/9fc8d81d3bcda55a731d8ceea297b195f09b3109)、[协作分支](../../README.md)、[归档](../042-session-archive/000-plan.md) |
