@@ -3,6 +3,7 @@ import type * as acp from "@agentclientprotocol/sdk";
 import { basename } from "node:path";
 import { z } from "zod";
 import { createPlanModeConfigOption, LODY_PLAN_MODE_CONFIG_ID } from "acp-extension-core";
+import { rootNoticeStart, runNotice } from "./notices.js";
 import { streamPhase } from "./message-phase.js";
 import { OmpPlanMode } from "./plan-mode.js";
 import { SessionUsageAccumulator, type LodyPromptSuggestion, type LodySessionActivityUpdate, type LodySubagentEvent, type SessionUsageUpdate } from "acp-extension-core";
@@ -124,6 +125,7 @@ type ActivePrompt = {
   activityReleased?: boolean;
   admitted?: boolean;
   rootRun?: "active" | "ended";
+  noticeRun?: "open" | "settled" | "cancelled";
 };
 
 type TitleControl = {
@@ -169,6 +171,7 @@ function lastAssistantMessage(messages: readonly unknown[]): Record<string, unkn
 }
 
 function absorbPromptOutcome(active: ActivePrompt, status: unknown): void {
+  if (status === "aborted") active.noticeRun = "cancelled";
   if (
     status === "error" ||
     (status === "aborted" && active.outcome !== "error") ||
@@ -291,7 +294,7 @@ export class OmpRpcConnection {
   private readonly seenTaskCalls = new Set<string>();
   private readonly seenTurnMessages = new Set<string>();
   private readonly seenUiIds = new Set<string>();
-  private acceptUnscopedDrafts = false;
+  private acceptUnscopedUi = false;
   private titleEligible = false;
   private readonly issuedTurns = new Set<string>();
   private readonly childHistory = new SubagentHistory();
@@ -1224,7 +1227,7 @@ export class OmpRpcConnection {
   private invalidateSession(next?: "single"): void {
     // A failed selection may have switched files. A cold fork opens more than one.
     this.titleEligible = false;
-    this.acceptUnscopedDrafts = next === "single" && this.pristine;
+    this.acceptUnscopedUi = next === "single" && this.pristine;
     // A failed switch may still have selected a file. Its directory is never a cold-read anchor.
     this.pristine = false;
     this.limits.retire();
@@ -1278,10 +1281,26 @@ export class OmpRpcConnection {
     const hint = editorPrefill.safeParse(frame).data;
     if (!hint || (hint.sessionFile !== undefined && hint.sessionFile !== this.sessionId) ||
       (hint.sessionId !== undefined && hint.sessionId !== this.nativeSessionId && hint.sessionId !== this.sessionId) ||
-      (!hint.sessionFile && !hint.sessionId && !this.acceptUnscopedDrafts)) return;
+      (!hint.sessionFile && !hint.sessionId && !this.acceptUnscopedUi)) return;
     active.suggestion = {
       sessionId: this.sessionId, suggestionId: hint.id, result: { type: "completed", text: hint.text },
     };
+  }
+
+  private publishNotice(frame: Record<string, unknown>): void {
+    const active = this.active;
+    const sessionId = this.sessionId;
+    if (!this.ready || !this.nativeSessionId?.trim() || !sessionId || this.sessionChanging ||
+      !active?.admitted || active.noticeRun !== "open" || active.goal || active.localHandled ||
+      active.sessionFile !== sessionId || active.generation !== this.sessionGeneration ||
+      active.abortState || active.commandFailure || active.completion || active.terminal?.sessionSettled === true) return;
+    const notice = runNotice(frame, sessionId, this.nativeSessionId, this.acceptUnscopedUi);
+    if (!notice) return;
+    this.enqueueNotification(() => {
+      if (this.failure || this.active !== active || this.sessionId !== sessionId || active.abortState ||
+        active.commandFailure || active.localHandled || active.noticeRun === "cancelled") return;
+      return this.host.update({ sessionId, update: { sessionUpdate: "session_info_update", _meta: { lody: { notice } } } });
+    });
   }
 
   private event(frame: Record<string, unknown>): void {
@@ -1302,6 +1321,7 @@ export class OmpRpcConnection {
       return;
     }
     if (this.host.rateLimits) this.limits.event(frame, this.active?.id);
+    if (frame.type === "notice") return this.publishNotice(frame);
     const wrongSession =
       (typeof frame.sessionId === "string" && !!this.nativeSessionId &&
         frame.sessionId !== this.nativeSessionId && frame.sessionId !== this.sessionId) ||
@@ -1330,8 +1350,16 @@ export class OmpRpcConnection {
         // A run starting before admission may belong to an autonomous continuation.
         if (frame.type === "agent_start") {
           active.rootRun = active.admitted && !active.rootRun && !this.activity?.running ? "active" : "ended";
+          // The final loop notice follows agent_end but still precedes session_settled.
+          if (active.rootRun === "active" && !active.noticeRun && rootNoticeStart.safeParse(frame).success) {
+            active.noticeRun = "open";
+          }
         }
+        // A yielded abort can precede the corresponding terminal response.
+        if (frame.type === "agent_end" && frame.yielded === true && Array.isArray(frame.messages) &&
+          lastAssistantMessage(frame.messages)?.stopReason === "aborted") active.noticeRun = "cancelled";
         if (frame.type === "agent_end" || frame.type === "session_settled") active.rootRun = "ended";
+        if (frame.type === "session_settled" && active.noticeRun === "open") active.noticeRun = "settled";
       }
       this.steering.observe(frame, reused);
       if (this.failure) return;

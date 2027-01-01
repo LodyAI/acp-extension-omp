@@ -1050,6 +1050,190 @@ describe("OMP RPC connection", () => {
       });
   });
 
+  describe("Core session notices", () => {
+    type Frame = Record<string, unknown>;
+    const create = { cwd: "/work", mcpServers: [] };
+    const limit = { type: "notice", source: "loop", level: "info", message: "Loop limit reached. Loop mode disabled." };
+    const saving = { type: "notice", source: "session-persistence", level: "error", message: "private path and args" };
+    const begin = { type: "agent_start" };
+    const completed = (id: unknown, sessionSettled = true) => ({
+      type: "prompt_result", id, agentInvoked: true, status: "completed", sessionSettled,
+    });
+    const update = (source: string, level: string, message: string) => ({
+      sessionUpdate: "session_info_update", _meta: { lody: { notice: { source, level, message } } },
+    });
+    async function setup(ready = true) {
+      const p = peer();
+      peers.push(p);
+      if (ready) p.emit({ type: "ready" });
+      p.onCommand("set_subagent_subscription", (c) => p.reply(c, { level: c.level }));
+      await p.connection.newSession(create);
+      const prompt = () => p.connection.prompt({ sessionId: p.state.sessionFile, prompt: [{ type: "text", text: "one" }] });
+      const run = (frames: Frame[]) => {
+        p.setPrompt((c) => {
+          p.reply(c, { agentInvoked: true });
+          p.emitBatch([begin, ...frames, completed(c.id)]);
+        });
+        return prompt();
+      };
+      return { p, run, prompt };
+    }
+
+    it("publishes only known sources and levels with fixed public text", async () => {
+      const { p, run } = await setup();
+      const known = [
+        ["loop", "warning", "OMP reported a problem with the current loop."],
+        ["session-persistence", "warning", "OMP reported a change to session storage."],
+        ["session-persistence", "error", "OMP could not save the session."],
+        ["btw-history", "error", "OMP could not save the side conversation."],
+        ["text-tool-calls", "warning", "OMP reported a problem interpreting a tool call."],
+        ["media", "warning", "OMP skipped media in this session."],
+        ["agent-end", "warning", "OMP reported a problem with post-turn maintenance."],
+      ] as const;
+      const frames = known.map(([source, level]) => ({ ...saving, source, level }));
+      const timed = { ...limit, message: "Loop time limit reached. Loop mode disabled." };
+      await expect(run([...frames, ...frames.map((f) => ({ ...f, level: "info" })), timed,
+        { ...limit, message: limit.message + " private" }, { ...limit, source: "unknown" },
+        { ...saving, source: "agent-end" }, { ...saving, message: " " }, { ...saving, level: "debug" },
+        { ...saving, message: "a".repeat(16_385) }, { ...saving, source: "media" }, { ...saving, source: 0 },
+        { ...saving, type: "extension_ui_request", method: "notify", id: "ui" },
+        { ...saving, type: "command_output" }])).resolves.toEqual({ stopReason: "end_turn" });
+      expect(p.updates.map((n) => n.update)).toEqual([
+        ...known.map(([source, level, text]) => update(source, level, text)), update("loop", "info", timed.message),
+      ]);
+      expect(p.usages).toEqual([]);
+    });
+
+    it("keeps the post-yield notice in order through final settlement and host drain", async () => {
+      const { p, prompt } = await setup();
+      const waiting = deferred<void>();
+      const release = deferred<void>();
+      const text = (delta: string) => ({ type: "message_update", messageId: "m",
+        message: { role: "assistant" }, assistantMessageEvent: { type: "text_delta", delta } });
+      p.setPrompt((c) => {
+        p.reply(c);
+        p.emitBatch([begin, text("first"), completed(c.id, false), begin, text("second"),
+          { type: "agent_end", yielded: false }, limit, { type: "session_settled" }, saving]);
+      });
+      p.setUpdate(async (n) => {
+        p.updates.push(n);
+        if (n.update.sessionUpdate === "session_info_update") { waiting.resolve(); await release.promise; }
+      });
+      const pending = prompt();
+      await waiting.promise;
+      await expect(p.connection.newSession(create)).rejects.toThrow("active");
+      release.resolve();
+      await expect(pending).resolves.toEqual({ stopReason: "end_turn" });
+      expect(p.updates.map((n) => n.update)).toEqual([
+        { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "first" } },
+        { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "second" } },
+        update("loop", "info", limit.message),
+      ]);
+    });
+
+    it("discards child, ambiguous, foreign and unbound notices after selection", async () => {
+      const { p, run } = await setup();
+      const old = { ...saving, sessionFile: p.state.sessionFile, sessionId: p.state.sessionId };
+      p.state.sessionFile = join(tmpdir(), "fresh-notice.jsonl");
+      p.state.sessionId = "fresh";
+      p.emit(saving);
+      await p.connection.newSession(create);
+      const current = { ...limit, sessionId: p.state.sessionId, sessionFile: p.state.sessionFile };
+      await run([old, saving, ...["parentToolCallId", "parentTaskId", "subagentId", "toolCallId", "requestId"]
+        .map((key) => ({ ...current, [key]: "foreign" })),
+        { ...current, sessionId: null }, { ...current, sessionFile: null }, { ...current, sessionId: old.sessionId },
+        { ...current, sessionFile: old.sessionFile }, { type: "subagent_event", payload: { id: "child", event: current } },
+        current, { ...saving, sessionFile: p.state.sessionFile }]);
+      expect(p.updates).toEqual([update("loop", "info", limit.message),
+        update("session-persistence", "error", "OMP could not save the session.")].map((value) =>
+          ({ sessionId: p.state.sessionFile, update: value })));
+    });
+
+    it.each(["not ready", "before ack", "early start", "local", "legacy ack", "no start", "child start", "tool start", "request start", "settled", "late"])(
+      "does not accept notices without a live admitted root (%s)", async (mode) => {
+        const { p, prompt } = await setup(mode !== "not ready");
+        p.setPrompt((c) => {
+          const ack = { type: "response", id: c.id, command: mode === "legacy ack" ? undefined : c.type,
+            success: true, data: { agentInvoked: mode !== "local" } };
+          if (mode === "before ack") return p.emitBatch([saving, ack, begin, completed(c.id)]);
+          if (mode === "early start") return p.emitBatch([begin, ack, saving, completed(c.id)]);
+          if (mode === "no start") return p.emitBatch([ack, saving, completed(c.id)]);
+          if (mode === "request start") return p.emitBatch([ack, { ...begin, requestId: "other" }, saving, completed(c.id)]);
+          if (mode === "tool start") return p.emitBatch([ack, { ...begin, toolCallId: "other" }, saving, completed(c.id)]);
+          if (mode === "child start") return p.emitBatch([ack, { ...begin, parentTaskId: "child" }, saving, completed(c.id)]);
+          if (mode === "late") return p.emitBatch([ack, begin, completed(c.id), saving]);
+          if (mode === "local") return p.emitBatch([ack, begin, saving]);
+          p.emitBatch([ack, begin, ...(mode === "settled" ? [{ type: "session_settled" }] : []), saving, completed(c.id)]);
+        });
+        await prompt();
+        expect(p.updates).toEqual([]);
+      },
+    );
+
+    it("revokes notifications at the native abort yield before a delayed result", async () => {
+      const { p, prompt } = await setup();
+      p.setPrompt((c) => {
+        p.setUpdate(async (notification) => {
+          if (notification.update.sessionUpdate === "session_info_update") throw new Error("unexpected notice");
+          p.updates.push(notification);
+          p.emit({ ...completed(c.id), status: "aborted" });
+        });
+        p.reply(c);
+        p.emitBatch([begin, { type: "agent_end", yielded: true, messages: [{ role: "assistant", stopReason: "aborted" }] },
+          saving, { type: "message_update", message: { role: "assistant" },
+            assistantMessageEvent: { type: "text_delta", delta: "barrier" } }]);
+      });
+      await expect(prompt()).resolves.toEqual({ stopReason: "cancelled" });
+      expect(p.failures).toEqual([]);
+    });
+
+    it.each(["result", "yield"])("revokes queued and later notices after a native aborted %s", async (mode) => {
+      const { p, prompt } = await setup();
+      const waiting = deferred<void>();
+      const release = deferred<void>();
+      let id: unknown;
+      p.setUpdate(async (n) => { p.updates.push(n); waiting.resolve(); await release.promise; });
+      p.setPrompt((c) => {
+        id = c.id;
+        p.reply(c);
+        p.emitBatch([{ ...begin, resumedToolCallIds: ["tail"] }, limit, saving]);
+      });
+      const pending = prompt();
+      await waiting.promise;
+      p.emitBatch([
+        { ...completed(id, false), status: mode === "result" ? "aborted" : "completed" },
+        ...(mode === "yield" ? [{ type: "agent_end", yielded: true, messages: [{ role: "assistant", stopReason: "aborted" }] }] : []),
+        saving, { type: "session_settled" },
+      ]);
+      release.resolve();
+      await expect(pending).resolves.toEqual({ stopReason: "cancelled" });
+      expect(p.updates.map((n) => n.update)).toEqual([update("loop", "info", limit.message)]);
+    });
+
+    it("drops queued notices on cancellation and ignores events from the abort path", async () => {
+      const { p } = await setup();
+      const waiting = deferred<void>();
+      const release = deferred<void>();
+      p.setUpdate(async (n) => { p.updates.push(n); waiting.resolve(); await release.promise; });
+      p.setPrompt((c) => { p.reply(c); p.emitBatch([begin, limit, saving]); });
+      const pending = p.connection.prompt({ sessionId: p.state.sessionFile, prompt: [{ type: "text", text: "one" }] });
+      await waiting.promise;
+      const cancelled = p.connection.cancel({ sessionId: p.state.sessionFile });
+      p.emit(saving);
+      release.resolve();
+      await cancelled;
+      await expect(pending).resolves.toEqual({ stopReason: "cancelled" });
+      expect(p.updates.map(({ update }) => update)).toEqual([update("loop", "info", limit.message)]);
+    });
+
+    it("fails pending work when the host refuses a notice", async () => {
+      const { p, run } = await setup();
+      p.setUpdate(async () => { throw new Error("private host error"); });
+      await expect(run([limit])).rejects.toThrow("closed");
+      expect(p.failures).toHaveLength(1);
+    });
+  });
+
   describe("Core prompt suggestions", () => {
     type Frame = Record<string, unknown>;
     const create = { cwd: "/work", mcpServers: [] };
