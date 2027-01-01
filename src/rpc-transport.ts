@@ -33,7 +33,7 @@ export class OmpRpcTransport {
     void this.read(stream.readable);
   }
 
-  request(type: string, fields: Record<string, unknown> = {}, onResponse?: () => void): Promise<unknown> {
+  request(type: string, fields: Record<string, unknown> = {}, onResponse?: (data: unknown) => void): Promise<unknown> {
     const id = `omp-${++this.sequence}`;
     return this.requestWithId(id, type, fields, undefined, onResponse);
   }

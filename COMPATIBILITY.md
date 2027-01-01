@@ -24,7 +24,7 @@ Status: repository candidate; no production OMP version is declared supported ye
 ## Runtime and release policy
 
 Version strings record evidence; they do not prove protocol compatibility.
-The candidate advertises Lody usage, compaction, goal, subagent control, negotiated subagent events, background tasks, session activity, steering, read-only history and forkAtTurn, `sessionCapabilities.resume`,
+The candidate advertises Lody usage, rate limits, compaction, goal, subagent control, negotiated subagent events, background tasks, session activity, steering, read-only history and forkAtTurn, `sessionCapabilities.resume`,
 `sessionCapabilities.fork` and `promptCapabilities.image`. It withholds
 `loadSession` because that standard entry point does not replay history; explicit
 contract-runner calls still exercise that implementation path.
@@ -48,6 +48,13 @@ OMP 19.9.0、19.9.1 上的分叉有连接限制。持有源文件的连接可以
 Windows 不提供该文件路径。只接受当前 profile 和项目下、标准命名的单链接 v3 文件。
 上限为 32 MiB、十万条记录。遇到未完整落盘、读取中变动、目录别名或分支损坏时拒绝。
 热连接依赖空闲状态、精确原生 ID 和完整 `get_entries`，受原生 RPC 帧大小限制。
+
+原生限额只反映当前进程 `get_state.usageLimit` 可见的 Anthropic 订阅窗口。
+达到主限额后仍可能享有收尾或低优先级额度。低优先级剩余百分比单独换算，
+没有该额度的重置时间。无信号、未选择会话或无匹配的过滤器均可能返回空集合。
+会话激活、选模、相关原生通知和回合结束时刷新，空闲期间无轮询。
+独立查询进程不能读取已有进程的窗口。当前 Lody 宿主不会把空列表写入机器额度缓存，
+因此适配器发出清空快照后界面仍可能暂时显示上次数据。
 
 运行时插入要求 OMP 的实时队列、liveSteered 和带身份的用户消息事件。
 根运行开始前以及插入消息记录完成前，分别需要同票的非本地 ACK。

@@ -17,7 +17,7 @@ does not bundle OMP, inspect credentials, or persist user session data.
 发布前，必须通过稳定版本矩阵（Release 1 的平台范围只有 macOS arm64，其他系统未验证、不声称支持）、
 独立维护者审核、可复现的运行时归档、公开校验和回读以及 Lody
 端到端验收。这些门禁记录在 `TESTING.md` 和
-`RELEASE.md` 中；已宣告 Lody usage、compaction、goal、subagents、subagentEvents、tasks.background、sessionActivity、steering、sessionHistory、forkAtTurn、resume、fork 和图片能力，load 能力宣告仍保持禁用。
+`RELEASE.md` 中；已宣告 Lody usage、rateLimits、compaction、goal、subagents、subagentEvents、tasks.background、sessionActivity、steering、sessionHistory、forkAtTurn、resume、fork 和图片能力，load 能力宣告仍保持禁用。
 
 改这个仓库的 agent 先读 `AGENTS.md`。能力与发布边界仍以 `README.md`、
 `COMPATIBILITY.md`、`TESTING.md`、`RELEASE.md`、`MIGRATION.md` 为准；
@@ -159,6 +159,11 @@ HTML 表单、混合审批和无法完整表达的对话框会取消。此路径
 可能在本地确认后才异步执行，适配器继续接收该次手动事件，不阻塞下一轮。
 活动不会触发新请求或重复计量，也不转发压缩摘要、重试诊断或原始错误。
 活动或目标通知发送失败会关闭连接。
+
+限额与用量分开。`_lody/rate_limits/get` 查询当前连接可见的额度窗口，
+`_lody/rate_limits/update` 推送完整变化。尚无原生信号时列表为空。
+会话过滤器按精确文件匹配，模型过滤器按当前 `provider/id` 匹配。
+OMP 不提供可供核对的账号 ID，指定账号时无匹配。查询不会打开会话或发起模型请求。
 
 ACP initialize advertises `_meta.lody.usage: { version: 1 }`, `_meta.lody.compaction: { version: 1 }`, `_meta.lody.goal`,
 `_meta.lody.subagents`, `_meta.lody.subagentEvents`, `_meta.lody.sessionHistory`, `_meta.lody.forkAtTurn`, `sessionCapabilities.resume`, `sessionCapabilities.fork` and

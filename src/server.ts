@@ -4,6 +4,7 @@ import { constants } from "node:os";
 import { Readable, Writable } from "node:stream";
 import { AgentSideConnection, RequestError, type Agent, type ClientCapabilities, type Stream } from "@agentclientprotocol/sdk";
 import { LODY_EXTENSION_METHODS, supportsLodySubagentEvents, type LodyExtensionCapabilities } from "acp-extension-core";
+import { limitsRequest } from "./rate-limits.js";
 import { historyRequest } from "./history.js";
 import { cancelRequest, listRequest, outputRequest } from "./subagents.js";
 import { steeringCapability, steerRequest } from "./steering.js";
@@ -275,6 +276,7 @@ export function serve(stream: Stream, options: ServeOptions) {
           permission: (request, cancellationSignal) =>
             client.request("session/request_permission", request, { cancellationSignal }),
           usage: (usage) => client.extNotification(LODY_EXTENSION_METHODS.sessionUsageUpdate, usage),
+          rateLimits: (value) => client.extNotification(LODY_EXTENSION_METHODS.rateLimitsUpdate, value),
           steerApplied: (value) => client.extNotification(LODY_EXTENSION_METHODS.sessionSteerApplied, value),
           activity: (level) => client.extNotification(LODY_EXTENSION_METHODS.sessionActivityUpdate, level),
           subagentEvent: supportsLodySubagentEvents(capabilities)
@@ -296,6 +298,7 @@ export function serve(stream: Stream, options: ServeOptions) {
             sessionCapabilities: { resume: {}, fork: {} },
             _meta: { lody: {
               usage: { version: 1 }, compaction: { version: 1 }, goal: goalCapability,
+              rateLimits: { version: 1, query: true },
               steering: steeringCapability,
               sessionActivity: { version: 1 }, tasks: { version: 1, background: true },
               subagents: { version: 1, lifecycle: true, list: true, cancel: true, output: true },
@@ -306,6 +309,12 @@ export function serve(stream: Stream, options: ServeOptions) {
         };
       },
       extMethod: async (method, params) => {
+        if (method === LODY_EXTENSION_METHODS.rateLimitsGet) {
+          const request = limitsRequest.safeParse(params);
+          if (!request.success) throw RequestError.invalidParams();
+          // Without an observed OMP lane there is nothing to query. Do not pin cwd.
+          return runtime ? runtime.getRateLimits(request.data) : { rateLimits: [] };
+        }
         if (method === LODY_EXTENSION_METHODS.sessionSteer) {
           const request = steerRequest.safeParse(params);
           if (!request.success || !runtime) return { outcome: "failed" };

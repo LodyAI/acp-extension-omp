@@ -15,6 +15,8 @@ import { OmpSubagents, SubagentHistory } from "./subagents.js";
 import { OmpDialogs, type DialogHost } from "./dialogs.js";
 import type { LodySteerApplied, LodySteerRequest, LodySteerResponse } from "acp-extension-core";
 import { acceptedPrompt, OmpSteering } from "./steering.js";
+import type { RateLimitsGetRequest, RateLimitsSnapshot, RateLimitsUpdate } from "acp-extension-core";
+import { OmpRateLimits } from "./rate-limits.js";
 import { OmpSessionActivity } from "./session-activity.js";
 import { OmpBackground } from "./background.js";
 import { OmpActivities } from "./activities.js";
@@ -23,6 +25,7 @@ import { OmpRpcTransport, OmpUnsupportedCommand, type OmpStream } from "./rpc-tr
 export type OmpHost = DialogHost & {
   update(notification: acp.SessionNotification): Promise<void>;
   usage(usage: SessionUsageUpdate): void | Promise<void>;
+  rateLimits?(value: RateLimitsUpdate): void | Promise<void>;
   steerApplied?(value: LodySteerApplied): void | Promise<void>;
   activity?(level: LodySessionActivityUpdate): void | Promise<void>;
   subagentEvent?(event: LodySubagentEvent): void | Promise<void>;
@@ -52,6 +55,7 @@ const ompStateSchema = z.object({
   model: ompModelSchema.optional(),
   sessionName: z.unknown().optional(),
   goal: z.unknown().optional(),
+  usageLimit: z.unknown().optional(),
   thinkingLevel: z.string().optional(),
   isStreaming: z.boolean().optional(),
   isCompacting: z.boolean().optional(),
@@ -253,6 +257,7 @@ export class OmpRpcConnection {
   private readonly rpc: OmpRpcTransport;
   private readonly dialogs: OmpDialogs;
   private readonly steering: OmpSteering;
+  private readonly limits: OmpRateLimits;
   private askNegotiated = false;
   private ready = false;
   private subagentSubscription?: boolean;
@@ -291,6 +296,9 @@ export class OmpRpcConnection {
 
   constructor(stream: OmpStream, private readonly host: OmpHost) {
     this.rpc = new OmpRpcTransport(stream, (frame) => this.event(frame), (error) => this.fail(error));
+    this.limits = new OmpRateLimits(this.rpc, (value) => {
+      if (this.host.rateLimits) this.enqueueNotification(() => this.host.rateLimits!(value));
+    });
     this.steering = new OmpSteering(this.rpc, (value) => {
       if (this.active) this.active.cutChecked = true;
       this.enqueueNotification(() => this.host.steerApplied!(value));
@@ -301,6 +309,11 @@ export class OmpRpcConnection {
     }, (pending) => this.activity?.dialog(pending));
   }
 
+  async getRateLimits(filter: RateLimitsGetRequest): Promise<RateLimitsSnapshot> {
+    if (this.failure) throw this.failure;
+    if (this.sessionChanging) throw new Error("OMP session change in progress");
+    return this.limits.query(filter);
+  }
 
   async newSession(request: acp.NewSessionRequest): Promise<acp.NewSessionResponse> {
     if (this.active || this.sessionChanging || this.goalChanging || this.cancellationInFlight) throw new Error("OMP work is still active");
@@ -441,8 +454,11 @@ export class OmpRpcConnection {
         (before.queuedMessageCount ?? 0) > 0 || before.isSettled === false
       ) throw new Error("OMP work is still active");
       mutationStarted = true;
-      const { configuration } = await this.applyModel(request.sessionId, selected);
+      this.limits.retire(false);
+      const { configuration, state } = await this.applyModel(request.sessionId, selected);
+      if (this.nativeSessionId && state.sessionId !== this.nativeSessionId) throw new Error("OMP selected a different session");
       this.modelChoices = configuration.modelChoices;
+      this.limits.bind(state);
       this.enqueueNotification(() => {
         if (this.failure) return;
         return this.host.update({
@@ -993,6 +1009,7 @@ export class OmpRpcConnection {
     if (this.failure) throw this.failure;
     this.sessionId = state.sessionFile;
     this.nativeSessionId = current.sessionId ?? "";
+    this.limits.bind(current);
     this.sessionGeneration += 1;
     this.usage = new SessionUsageAccumulator();
     this.modelChoices = configuration.modelChoices;
@@ -1028,7 +1045,7 @@ export class OmpRpcConnection {
     for (const frame of buffered ?? []) this.event(frame);
     const restored = readGoal(current.goal);
     if (restored) this.publishGoal(restored);
-    if (restored || this.activity) {
+    if (restored || this.activity || this.host.rateLimits) {
       await this.notificationTail;
       if (this.failure) throw this.failure;
     }
@@ -1043,7 +1060,7 @@ export class OmpRpcConnection {
       throw new Error("OMP selected a different model");
     }
     const models = await this.readModels();
-    const state = await this.readState(activation);
+    const state = await this.readState(activation, true);
     if (state.sessionFile !== sessionFile) throw new Error("OMP selected a different session");
     if (!state.model || state.model.provider !== selected.provider || state.model.id !== selected.id) {
       throw new Error("OMP selected a different model");
@@ -1102,6 +1119,7 @@ export class OmpRpcConnection {
   private invalidateSession(): void {
     // A failed switch may still have selected a file. Its directory is never a cold-read anchor.
     this.pristine = false;
+    this.limits.retire();
     this.subagents?.retire();
     this.subagents = undefined;
     this.background = undefined;
@@ -1116,9 +1134,11 @@ export class OmpRpcConnection {
     this.modelChoices.clear();
   }
 
-  private async readState(activation = false): Promise<OmpState> {
-    const atSnapshot = activation && this.host.activity ? () => { this.activationFrames = []; } : undefined;
-    return asState(await this.rpc.request("get_state", {}, atSnapshot));
+  private async readState(activation = false, selection = activation): Promise<OmpState> {
+    return asState(await this.rpc.request("get_state", {}, (raw) => {
+      if (activation && this.host.activity) this.activationFrames = [];
+      if (selection && this.host.rateLimits) this.limits.prepare(raw);
+    }));
   }
 
   private reserveUnownedTool(frame: Record<string, unknown>): void {
@@ -1139,6 +1159,7 @@ export class OmpRpcConnection {
       this.ready = true;
       return;
     }
+    if (this.host.rateLimits) this.limits.event(frame, this.active?.id);
     const wrongSession =
       (typeof frame.sessionId === "string" && !!this.nativeSessionId &&
         frame.sessionId !== this.nativeSessionId && frame.sessionId !== this.sessionId) ||
@@ -1532,6 +1553,7 @@ export class OmpRpcConnection {
     const safe = this.safeError(error);
     this.failure = safe;
     this.steering.close();
+    this.limits.retire(false);
     this.subagents?.retire();
     this.subagents = undefined;
     this.background = undefined;

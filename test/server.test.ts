@@ -78,7 +78,7 @@ const modelCatalog = [
   { provider: "org/branch", id: "leaf", name: "Branch" },
   { provider: "fixture", id: "fork-model", name: "Fork model" },
 ];
-type ModelCase = "success" | "conflict" | "empty" | "missing-current" | "malformed-catalog" | "catalog-error"
+type ModelCase = "success" | "rate-limits" | "conflict" | "empty" | "missing-current" | "malformed-catalog" | "catalog-error"
   | "set-error" | "set-invalid" | "set-wrong-return" | "state-mismatch" | "state-error" | "state-missing"
   | "state-wrong-file" | "post-catalog-conflict" | "streaming" | "compacting" | "pending-async" | "queued" | "unsettled";
 
@@ -136,6 +136,7 @@ let goal = null;
 let holdModelType;
 let heldModelResponse;
 const models = ${JSON.stringify(modelCatalog)};
+if (${JSON.stringify(modelCase)} === "rate-limits") currentModel = models[0] = { ...models[0], provider: "anthropic" };
 const emit = (frame) => process.stdout.write(JSON.stringify(frame) + "\\n");
 const availableModels = () => {
   if (${JSON.stringify(mode)} !== "model-config") return [models[0], models[3]];
@@ -273,6 +274,8 @@ input.on("line", (line) => {
           ? require("node:path").join(__dirname, "other-session.jsonl") : currentSession,
       sessionId: forked ? "native-fork-id" : "native-source-id",
       goal: goal && { goal },
+      usageLimit: currentModel.provider === "anthropic"
+        ? { stage: "low_priority", resetsAtSec: 2000000000, allowanceLeftPercent: 24, internal: "private" } : undefined,
       sessionName: ${JSON.stringify(mode)} === "title-control" ? currentTitle : undefined,
       isStreaming: !fixtureReleased && ((currentSession === ${JSON.stringify(sessionFile)} && ${JSON.stringify(forkCase)} === "streaming") || ${JSON.stringify(modelCase)} === "streaming"),
       isCompacting: !fixtureReleased && ((currentSession === ${JSON.stringify(sessionFile)} && ${JSON.stringify(forkCase)} === "compacting") || ${JSON.stringify(modelCase)} === "compacting"),
@@ -672,6 +675,46 @@ afterEach(async () => {
 });
 
 describe("Core extensions over ACP", () => {
+  it("queries rate limits before and after selection and clears the full snapshot on a model change", async () => {
+    const directory = await fakeOmp("model-config", "success", "rate-limits");
+    const previousPath = process.env.PATH;
+    process.env.PATH = [directory, dirname(process.execPath)].join(delimiter);
+    let child: ChildProcess | undefined;
+    const updates: unknown[] = [];
+    const client = harness(syntheticSpawn(directory, (value) => { child = value; }), undefined, (frame) => {
+      if (frame.method === "_lody/rate_limits/update") updates.push(frame.params);
+    });
+    const query = (filter: Record<string, unknown>) => client.request("_lody/rate_limits/get", filter);
+    try {
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+      await expect(query({})).resolves.toEqual({ rateLimits: [] });
+      for (const filter of [{ sessionId: " " }, { accountId: 42 }, { modelId: null }, { provider: "other" }]) {
+        await expect(query(filter)).rejects.toThrow();
+      }
+      expect(child).toBeUndefined();
+      const { sessionId } = await client.request<acp.NewSessionResponse>("session/new", { cwd: directory, mcpServers: [] });
+      const full = {
+        fetchedAtEpochSeconds: expect.any(Number),
+        rateLimits: [{ limitId: "omp:anthropic:subscription", scope: { providerId: "anthropic" }, windows: [
+          { usedPercent: 100, windowDurationSeconds: null, resetsAtEpochSeconds: 2000000000 },
+          { label: "low_priority", usedPercent: 76, windowDurationSeconds: null, resetsAtEpochSeconds: null },
+        ] }],
+      };
+      expect(updates).toEqual([full]);
+      await expect(query({ sessionId, modelId: "anthropic/model" })).resolves.toEqual(full);
+      for (const filter of [{ sessionId: "unknown" }, { accountId: "unverified" }, { modelId: "other/family/x" }]) {
+        await expect(query(filter)).resolves.toEqual({ rateLimits: [] });
+      }
+      expect(updates).toEqual([full]);
+      await client.request("session/set_config_option", { sessionId, configId: "model", value: "other/family/x" });
+      await expect(query({})).resolves.toEqual({ rateLimits: [] });
+      expect(updates).toEqual([full, { rateLimits: [] }]);
+    } finally {
+      restorePath(previousPath);
+      await client.close();
+    }
+  });
+
   it("returns an empty history result after delivering only the selected branch", async () => {
     const directory = await fakeOmp("model-config");
     const previousPath = process.env.PATH;
