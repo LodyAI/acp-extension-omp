@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { constants, type BigIntStats } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, resolve } from "node:path";
@@ -114,14 +115,15 @@ export async function verifyProjectHeader(file: string, nativeId: string, cwd: s
 }
 
 /** Only a never-activated native process can supply the current profile's project directory. */
-export async function coldHistory(file: string, cwd: string, anchor?: string, nativeId?: string): Promise<Journal> {
+async function coldRecord(file: string, cwd: string, anchor?: string, nativeId?: string) {
   try {
     if (!anchor || !nativeId || !isAbsolute(anchor) || resolve(anchor) !== anchor ||
       defaultSessionName.exec(basename(anchor))?.[1] !== nativeId || !isAbsolute(file) ||
       resolve(file) !== file || dirname(file) !== dirname(anchor)) invalid();
     const sessionId = defaultSessionName.exec(basename(file))?.[1];
     if (!sessionId) invalid();
-    const lines = (await readJournal(file)).slice(0, -1).split("\n", 100_003);
+    const text = await readJournal(file);
+    const lines = text.slice(0, -1).split("\n", 100_003);
     if (lines.length > 100_002) invalid();
     const first: unknown = JSON.parse(lines[0]);
     const slot = title.safeParse(first).success;
@@ -131,11 +133,21 @@ export async function coldHistory(file: string, cwd: string, anchor?: string, na
     const entries = z.array(entry).max(100_000).parse(lines.slice(slot ? 2 : 1).map((line) => JSON.parse(line)));
     const last = entries.at(-1);
     const active = branch(entries, last?.activeLeafId !== undefined ? last.activeLeafId : last?.id ?? null);
-    return { active, all: entries };
+    return { journal: { active, all: entries }, text };
   } catch {
     // Never forward a filesystem path, validation values, or partial JSON to the ACP peer.
     invalid();
   }
+}
+
+export async function coldHistory(file: string, cwd: string, anchor?: string, nativeId?: string): Promise<Journal> {
+  return (await coldRecord(file, cwd, anchor, nativeId)).journal;
+}
+
+// Bind the native mutation to the exact bytes validated here, including the selected leaf.
+export async function archiveDigest(file: string, cwd: string, anchor: string, nativeId: string): Promise<string> {
+  const { text } = await coldRecord(file, cwd, anchor, nativeId);
+  return createHash("sha256").update(text).digest("hex");
 }
 
 const message = z.object({
