@@ -24,7 +24,7 @@ Status: repository candidate; no production OMP version is declared supported ye
 ## Runtime and release policy
 
 Version strings record evidence; they do not prove protocol compatibility.
-The candidate advertises Lody usage, automatic titles, worktree projects where supported, prompt suggestions, rate limits, compaction, goal, subagent control, negotiated subagent events, background tasks, session activity, steering, read-only history and forkAtTurn, `sessionCapabilities.resume`,
+The candidate advertises Lody usage, automatic titles, worktree projects where supported, prompt suggestions, rate limits, compaction, goal, subagent control, negotiated subagent events, background and scheduled tasks, session activity, steering, read-only history and forkAtTurn, `sessionCapabilities.resume`,
 `sessionCapabilities.fork` and `promptCapabilities.image`. It withholds
 `loadSession` because that standard entry point does not replay history; explicit
 contract-runner calls still exercise that implementation path.
@@ -110,7 +110,13 @@ Windows 不提供该文件路径。只接受当前 profile 和项目下、标准
 后台任务要求根工具开始、返回时的 `details.async` 和可关联的原生进度。首次见到的
 调用 ID 只授予一次归属。重用或冲突时不把输出归给新调用。会话切换和进程退出后
 不恢复任务，不猜测终态。父 Stop 不保证终止命令。旧面板可能折叠含有任务描述的实际输出。
-本次只宣告 Core 后台报告，未验证 Release 1 的桌面任务面板或完整终端体验。
+未验证 Release 1 的桌面任务面板或完整终端体验。
+
+定时提示依据 19.9.0、19.9.1 的 `scheduled_prompts` 全量快照。
+热读和主动报告依赖原生分帧协商、可核实的空闲会话与完整 `get_entries`。
+冷读遵守 v3 历史文件约束。每份快照最多 1024 项，每文件至多 4096 份、
+累计 65,536 项。失效、回退或改写的记录不再用来推断变化。
+没有轮询或新增调度。登记的消失不证明模型启动或完成。
 
 子代理管理依赖原生 ready、订阅、实时名单以及子文件归属。旧运行时不具备这些协议时，
 即使初始化列出了适配器接口，控制请求仍会失败。旧任务面板对同名后续执行的终态合并

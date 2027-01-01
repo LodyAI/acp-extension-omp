@@ -41,6 +41,8 @@ export class OmpRpcTransport {
     void this.read(stream.readable);
   }
 
+  get chunked(): boolean { return this.frames.chunked; }
+
   request(type: string, fields: Record<string, unknown> = {}, onResponse?: (data: unknown, exact: boolean) => void): Promise<unknown> {
     const id = `omp-${++this.sequence}`;
     return this.requestWithId(id, type, fields, undefined, onResponse);

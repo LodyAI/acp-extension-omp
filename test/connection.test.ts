@@ -1086,6 +1086,241 @@ describe("OMP RPC connection", () => {
       return { p, sessionId, read };
     }
 
+    const scheduled = (id: number, dueAt = 1_700_000_000_000 - 1000 * id) => ({
+      id, text: "private schedule " + id, dueAt, createdAt: 1_600_000_000_000 + id,
+    });
+    const registration = (id: string, nextId: number, ...prompts: unknown[]) => ({
+      id, parentId: "other", type: "custom", customType: "scheduled_prompts", data: { nextId, prompts },
+    });
+    const added = registration("s1", 2, scheduled(1));
+    const earlier = registration("s2", 3, scheduled(2), scheduled(1));
+    const removed = registration("s3", 3, scheduled(2));
+    function taskRows(p: Peer) {
+      return p.updates.flatMap(({ update }) => {
+        const task = (update._meta?.lody as LodySessionMeta | undefined)?.task;
+        if (task?.kind !== "scheduled") return [];
+        if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") throw new Error();
+        expect(update.toolCallId).toBe(task.taskId);
+        expect(update.status).toBe(task.status);
+        expect(update.sessionUpdate).toBe(task.status === "pending" ? "tool_call" : "tool_call_update");
+        expect(update._meta).toEqual({ lody: { task } });
+        return [task];
+      });
+    }
+
+    describe("Core scheduled prompts", () => {
+      const request = { cwd: "/work", mcpServers: [] };
+      function fixture(rows: unknown[] = [], legacy = false) {
+        const levels: LodySessionActivityUpdate[] = [];
+        const p = peer({ activity: (level) => { levels.push(level); } });
+        peers.push(p);
+        p.setState((c) => p.reply(c, { ...p.state, isSettled: true }));
+        p.onCommand("set_subagent_subscription", (c) => p.reply(c, { level: c.level }));
+        p.onCommand("negotiate_protocol", (c) => p.reply(c, { protocolVersion: 2 }));
+        p.emit(legacy ? { type: "ready" } : { type: "ready", protocolVersion: 1, supportedProtocolVersions: [1, 2],
+          maxFrameBytes: 1 << 20, maxReassembledFrameBytes: 64 << 20 });
+        const snapshot = () => ({ ...valid, entries: [...valid.entries, ...rows] });
+        p.onCommand("get_entries", (c) => p.reply(c, snapshot()));
+        const open = () => p.connection.newSession(request);
+        const read = () => p.connection.readHistory({ sessionId: p.state.sessionFile }, "/work");
+        const prompt = () => p.connection.prompt({ sessionId: p.state.sessionFile, prompt: [{ type: "text", text: "/fixture" }] });
+        p.setPrompt((c) => p.reply(c, { agentInvoked: false, status: "completed", sessionSettled: true }));
+        return { p, open, read, prompt, levels, rows, snapshot };
+      }
+
+      it("tracks native changes across branches and replays them without revealing the prompt", async () => {
+        const { p, open, prompt, read, levels, rows } = fixture();
+        await open();
+        rows.push(added);
+        await prompt();
+        rows.push(earlier);
+        await prompt();
+        rows.push(removed);
+        await prompt();
+        await prompt();
+        const tasks = taskRows(p);
+        expect(tasks.map((row) => row.status)).toEqual(["pending", "pending", "completed"]);
+        expect(tasks[0]).toEqual({ taskId: expect.stringMatching(/^omp-scheduled-[a-f0-9]{64}$/u),
+          version: 1, kind: "scheduled", status: "pending",
+          description: "Scheduled prompt · " + new Date(scheduled(1).dueAt).toISOString() });
+        expect(tasks[1].taskId).not.toBe(tasks[0].taskId);
+        expect(tasks[2]).toEqual({ ...tasks[0], status: "completed", summary: "Removed from the OMP schedule." });
+        p.updates.length = 0;
+        const before = [...levels];
+        await read();
+        expect(taskRows(p)).toEqual(tasks);
+        expect(p.updates.slice(0, 2).map((u) => u.update)).toEqual(visible);
+        expect(JSON.stringify(p.updates)).not.toMatch(/private|scheduled_prompts|\bnextId\b/u);
+        expect(levels).toEqual(before);
+        expect(levels.every((level) => level.backgroundTaskCount === 0)).toBe(true);
+        expect(p.usages).toEqual([]);
+        const prompts = p.received.filter((c) => c.type === "prompt").map((c) => c.message);
+        expect(prompts).toEqual(Array(4).fill("/fixture"));
+      });
+
+      it("restores only pending schedules, with stable file-scoped IDs across activations", async () => {
+        const { p, open, prompt, rows } = fixture([added, earlier, removed]);
+        const { sessionId } = await open();
+        const [only] = taskRows(p);
+        expect(taskRows(p)).toHaveLength(1);
+        expect(only.description).toContain(new Date(scheduled(2).dueAt).toISOString());
+        await prompt();
+        expect(taskRows(p)).toHaveLength(1);
+        await open();
+        expect(taskRows(p)).toEqual([only, only]);
+        p.state.sessionFile = "/tmp/other.jsonl";
+        p.state.sessionId = "other";
+        await open();
+        const next = taskRows(p)[2];
+        expect(next.taskId).not.toBe(only.taskId);
+        rows.push(registration("clear", 3));
+        await prompt();
+        expect(taskRows(p)[3]).toMatchObject({ status: "completed", taskId: next.taskId });
+        expect(p.updates.map((n) => n.sessionId)).toEqual([sessionId, sessionId, p.state.sessionFile, p.state.sessionFile]);
+      });
+
+      it.each(["gap", "reused", "duplicate", "rollback", "changed", "identity", "date", "clock", "due",
+        "missing", "empty", "wrong type", "unknown field", "noninteger", "bad next", "excess", "extra text"])(
+        "discards the complete ambiguous schedule projection but keeps ordinary history (%s)", async (mode) => {
+          const item = scheduled(1);
+          const bad: Record<string, unknown> = { ...item };
+          let next = registration("corrupt", 2, bad);
+          if (mode === "gap") next = registration("corrupt", 4, scheduled(2));
+          if (mode === "duplicate") next.data.prompts.push(item);
+          if (mode === "rollback") next = registration("corrupt", 1);
+          if (mode === "changed") bad.text = "private changed";
+          if (mode === "identity") bad.createdAt = 50;
+          if (mode === "date") bad.dueAt = 8_640_000_000_000_001;
+          if (mode === "clock") bad.createdAt = -1;
+          if (mode === "due") bad.dueAt = item.createdAt - 1;
+          if (mode === "missing") delete bad.id;
+          if (mode === "empty") bad.text = " ";
+          if (mode === "wrong type") Object.assign(next, { data: null });
+          if (mode === "unknown field") bad.private = true;
+          if (mode === "noninteger") bad.id = 1.1;
+          if (mode === "bad next") next.data.nextId = 0;
+          if (mode === "excess") next = registration("corrupt", 1026, ...Array.from({ length: 1025 }, (_, i) => scheduled(i + 1)));
+          if (mode === "extra text") bad.text = "x".repeat(65_537);
+          const { p, open, read } = fixture([added, ...(mode === "reused" ? [registration("clear", 2)] : []), next]);
+          await open();
+          await read();
+          expect(p.updates.map(({ update }) => update)).toEqual(visible);
+        },
+      );
+
+      it.each(["truncate", "replace", "temporary invalid", "refusal", "busy", "unsettled"])(
+        "retains a live registration on %s until the full prefix returns", async (mode) => {
+          const { p, rows, open, prompt, snapshot } = fixture([added]);
+          await open();
+          rows.splice(0, 1, ...(mode === "truncate" ? [] : mode === "replace" ?
+            [registration("changed", 2), registration("added-new", 3, scheduled(2))] : mode === "temporary invalid" ?
+            [added, registration("corrupt", 1)] : [added, registration("clear", 2)]));
+          if (mode === "refusal") p.onCommand("get_entries", (c) => p.emit({
+            type: "response", id: c.id, command: c.type, success: false, error: "private failure",
+          }));
+          p.setState((c) => p.reply(c, { ...p.state, isSettled: mode !== "unsettled", isStreaming: mode === "busy" }));
+          await expect(prompt()).resolves.toEqual({ stopReason: "end_turn" });
+          expect(taskRows(p).map((row) => row.status)).toEqual(["pending"]);
+          p.setState((c) => p.reply(c, { ...p.state, isSettled: true }));
+          p.onCommand("get_entries", (c) => p.reply(c, snapshot()));
+          rows.splice(0, rows.length, added, registration("clear", 2));
+          await prompt();
+          expect(taskRows(p).map((row) => row.status)).toEqual(["pending", "completed"]);
+        },
+      );
+
+      it("reuses a settled turn snapshot and keeps the turn cut separate", async () => {
+        const { p, open, rows, snapshot } = fixture();
+        await open();
+        const ask = { role: "user", content: "first", timestamp: 1 };
+        const answer = { role: "assistant", content: "done", timestamp: 2, model: "model", provider: "fixture",
+          stopReason: "stop", responseId: "fixture-result" };
+        rows.push(added, { type: "message", id: "first", parentId: null, message: ask },
+          { type: "message", id: "done", parentId: "first", message: answer });
+        p.onCommand("get_entries", (c) => p.reply(c, { ...snapshot(), leafId: "done" }));
+        p.setPrompt((c) => {
+          p.reply(c);
+          p.emitBatch([{ type: "message_end", messageId: "q", message: ask },
+            { type: "message_end", messageId: "a", message: answer },
+            { type: "prompt_result", id: c.id, status: "completed", sessionSettled: true }]);
+        });
+        const from = p.received.length;
+        await p.connection.prompt({ sessionId: p.state.sessionFile, prompt: [{ type: "text", text: "first" }] });
+        expect(p.updates.map((n) => n.update.sessionUpdate)).toEqual(["tool_call", "session_info_update"]);
+        expect(taskRows(p).map((item) => item.status)).toEqual(["pending"]);
+        expect(p.received.slice(from).map((c) => c.type)).toEqual(["prompt", "get_entries", "get_state"]);
+      });
+
+      it.each(["legacy", "no native ID", "busy", "malformed tree", "unbound"])(
+        "skips unverified activation snapshots (%s)", async (mode) => {
+          const { p, open, snapshot } = fixture([added], mode === "legacy");
+          if (mode === "no native ID") delete p.state.sessionId;
+          if (mode === "busy") p.setState((c) => p.reply(c, { ...p.state, isSettled: true, hasPendingAsyncWork: true }));
+          if (mode === "malformed tree") p.onCommand("get_entries", (c) => p.reply(c, { ...snapshot(), leafId: "gone" }));
+          if (mode === "unbound") p.onCommand("get_entries", (c) => { p.state.sessionId = "other"; p.reply(c, snapshot()); });
+          await open();
+          expect(taskRows(p)).toEqual([]);
+          if (mode === "legacy") expect(p.received.some((c) => c.type === "get_entries")).toBe(false);
+        },
+      );
+
+      it("rejects work instead of attributing changes to a replacement native ID", async () => {
+        const { p, open, prompt, snapshot } = fixture();
+        await open();
+        p.onCommand("get_entries", (c) => {
+          p.state.sessionId = "other";
+          p.reply(c, { ...snapshot(), entries: [...valid.entries, added] });
+        });
+        await expect(prompt()).rejects.toThrow();
+        expect(taskRows(p)).toEqual([]);
+        await expect(prompt()).rejects.toThrow("identity");
+      });
+
+      it("rejects activation on EOF while delivery is blocked and retires the rest of the batch", async () => {
+        const { p, open } = fixture([added, earlier]);
+        const entered = deferred<void>();
+        const release = deferred<void>();
+        p.setUpdate(async (item) => {
+          p.updates.push(item);
+          entered.resolve();
+          await release.promise;
+        });
+        const pending = open();
+        await entered.promise;
+        p.close();
+        try {
+          await expect(pending).rejects.toThrow("stream closed");
+          expect(p.failures).toHaveLength(1);
+        } finally {
+          release.resolve();
+        }
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(taskRows(p)).toHaveLength(1);
+      });
+
+      it.each(["activation", "local", "read"])("drains writes and closes on delivery failure at %s", async (mode) => {
+        const { p, open, rows, prompt, read } = fixture();
+        if (mode !== "activation") await open();
+        const entered = deferred<void>();
+        const release = deferred<void>();
+        rows.push(added, earlier);
+        p.setUpdate(async (item) => {
+          if (item.update.sessionUpdate !== "tool_call") return;
+          p.updates.push(item);
+          entered.resolve();
+          await release.promise;
+          throw new Error("private");
+        });
+        const pending = mode === "activation" ? open() : mode === "read" ? read() : prompt();
+        await entered.promise;
+        await expect(open()).rejects.toThrow("active");
+        release.resolve();
+        await expect(pending).rejects.toThrow();
+        expect(taskRows(p)).toHaveLength(1);
+        expect(p.failures.map((e) => e.message)).toEqual(["OMP RPC connection closed"]);
+      });
+    });
+
     it("reads the selected chain in order, never submits historical commands or repeats accounting", async () => {
       const { p, read, sessionId } = await active();
       const from = p.received.length;
@@ -1253,6 +1488,20 @@ describe("OMP RPC connection", () => {
         const read = (path = sessionId) => p.connection.readHistory({ sessionId: path }, cwd);
         return { p, cwd, sessionId, header, read, save };
       }
+      it("replays file-wide scheduled registrations without following inactive message branches", async () => {
+        const { p, read, save, sessionId, header } = await fixture();
+        const content = await save(header, user, response, other, added, earlier, { ...removed, activeLeafId: "a" });
+        await read();
+        const tasks = taskRows(p);
+        expect(tasks.map((row) => row.status)).toEqual(["pending", "pending", "completed"]);
+        expect(tasks[2].taskId).toBe(tasks[0].taskId);
+        expect(p.updates.slice(0, 2).map((n) => n.update)).toEqual(visible);
+        expect(p.updates.every((n) => n.sessionId === sessionId)).toBe(true);
+        expect(JSON.stringify(p.updates.map((n) => n.update))).not.toMatch(/private|scheduled_prompts/u);
+        expect(await readFile(sessionId, "utf8")).toBe(content);
+        expect(p.received.map((c) => c.type)).toEqual(["get_state", "get_state"]);
+      });
+
       it.each(["slot", "header", "null"])("replays the durable active leaf with %s and never activates the file", async (mode) => {
         const { p, read, save, sessionId, header } = await fixture();
         const content = await save(...mode === "slot" ? [{ type: "title", v: 1, title: "synthetic" }] : [],

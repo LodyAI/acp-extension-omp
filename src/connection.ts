@@ -16,7 +16,8 @@ import {
   type GoalAction, type GoalRequest, type NativeGoal,
 } from "./goals.js";
 import { completedTurn, messageEvidence, requestedCut, throughTurn } from "./cuts.js";
-import { activeHistory, coldHistory, defaultSessionName, historyUpdates, verifyForkHistory, type Entry } from "./history.js";
+import { activeHistory, coldHistory, defaultSessionName, historyUpdates, journal, verifyForkHistory, type Journal } from "./history.js";
+import { ScheduleCursor, schedules, type Schedules } from "./scheduled.js";
 import type { LodySessionHistoryReadRequest, LodySessionHistoryReadResponse } from "acp-extension-core";
 import { OmpSubagents, SubagentHistory } from "./subagents.js";
 import { OmpDialogs, type DialogHost } from "./dialogs.js";
@@ -94,6 +95,11 @@ const nativeTitleSpaces = / +/g;
 
 type OmpState = z.infer<typeof ompStateSchema>;
 
+function idle(state: OmpState): boolean {
+  return state.isSettled === true && !state.isStreaming && !state.isCompacting &&
+    !state.hasPendingAsyncWork && (state.queuedMessageCount ?? 0) <= 0;
+}
+
 type ActivePrompt = {
   id: string;
   activities: OmpActivities;
@@ -122,6 +128,7 @@ type ActivePrompt = {
   images?: ImageSequence;
   submittedText?: string;
   planChecked?: boolean;
+  schedulesChecked?: boolean;
   title?: string;
   suggestion?: LodyPromptSuggestion;
   userEvidence?: string;
@@ -293,6 +300,7 @@ export class OmpRpcConnection {
   private subagentSubscription?: boolean;
   private subagents?: OmpSubagents;
   private background?: OmpBackground;
+  private schedules?: ScheduleCursor;
   private activity?: OmpSessionActivity;
   private activationFrames?: Record<string, unknown>[];
   private readonly seenActivityCalls = new Set<string>();
@@ -309,7 +317,7 @@ export class OmpRpcConnection {
   private sessionGeneration = 0;
   private pristine = true;
   private projectDirectory?: string;
-  private interruptHistory?: () => void;
+  private interruptSessionDrain?: () => void;
   private readonly messageGenerations = new Map<string, MessageOrigin>();
   private active: ActivePrompt | undefined;
   private manualCompaction?: { owner: string; activity: OmpActivities };
@@ -408,17 +416,16 @@ export class OmpRpcConnection {
       throw new Error("OMP selected a different session");
     }
     if (file && !nativeId) throw new Error("OMP session history requires a native ID");
-    if (state.isSettled !== true || state.isStreaming || state.isCompacting ||
-      state.hasPendingAsyncWork || (state.queuedMessageCount ?? 0) > 0) throw new Error("OMP session is not idle");
+    if (!idle(state)) throw new Error("OMP session is not idle");
     return state;
   }
 
-  private async snapshotHistory(file: string, cwd: string): Promise<Entry[]> {
+  private async snapshotHistory(file: string, cwd: string): Promise<Journal> {
     if (!this.pristine) this.assertSession(file);
     const before = await this.historyState(this.sessionId, this.nativeSessionId);
     const entries = this.pristine
       ? await coldHistory(file, cwd, before.sessionFile, before.sessionId)
-      : activeHistory(await this.rpc.request("get_entries"));
+      : journal(await this.rpc.request("get_entries"));
     await this.historyState(before.sessionFile, before.sessionId);
     return entries;
   }
@@ -429,21 +436,26 @@ export class OmpRpcConnection {
     }
     this.sessionChanging = true;
     try {
-      const updates = historyUpdates(sessionId, await this.snapshotHistory(sessionId, cwd));
+      const snapshot = await this.snapshotHistory(sessionId, cwd);
+      const updates = historyUpdates(sessionId, snapshot.active);
+      if (this.pristine || this.rpc.chunked) {
+        const tasks = schedules(sessionId, snapshot.all);
+        if (tasks) for (const change of tasks.changes) {
+          updates.push(...change.updates);
+          if (updates.length > 100_000) throw new Error("OMP session history is unavailable");
+        }
+      }
       if (this.failure) throw this.failure;
-      const failed = deferred<void>();
-      this.interruptHistory = () => failed.resolve();
       this.enqueueNotification(async () => {
         for (const update of updates) {
           if (this.failure) return;
           await this.host.update({ sessionId, update });
         }
       });
-      await Promise.race([this.notificationTail, failed.promise]);
+      await this.drainSessionNotifications();
       if (this.failure || this.notificationFailure) throw new Error("OMP history delivery failed");
       return {};
     } finally {
-      this.interruptHistory = undefined;
       this.sessionChanging = false;
     }
   }
@@ -462,7 +474,7 @@ export class OmpRpcConnection {
       const owned = request.sessionId === this.sessionId;
       const nativeId = this.nativeSessionId;
       // A cold switch can write to the source. Verify the durable cut before changing any binding.
-      const expected = turnId ? throughTurn(request.sessionId, await this.snapshotHistory(request.sessionId, request.cwd), turnId) : undefined;
+      const expected = turnId ? throughTurn(request.sessionId, (await this.snapshotHistory(request.sessionId, request.cwd)).active, turnId) : undefined;
       if (this.apps) await this.apps.clear();
       this.invalidateSession();
       const source = await this.forkSource(request.sessionId, owned, nativeId, !!turnId, project);
@@ -1126,6 +1138,8 @@ export class OmpRpcConnection {
       requiredNativeId = state.sessionId;
     }
     const choosingPlan = startup.plan !== undefined;
+    const registrations = this.rpc.chunked && state.sessionId?.trim() && idle(state)
+      ? await this.readSchedules(state.sessionFile) : undefined;
     let current = await this.readState(startup.model === undefined && !choosingPlan, undefined, choosingPlan);
     if (current.sessionFile !== state.sessionFile || (requiredNativeId && current.sessionId !== requiredNativeId)) {
       throw new Error("OMP selected a different session");
@@ -1160,6 +1174,10 @@ export class OmpRpcConnection {
     this.models = configuration.models;
     this.modelChoices = configuration.modelChoices;
     this.displayedPlan = configuration.plan;
+    if (this.rpc.chunked && this.nativeSessionId.trim()) {
+      this.schedules = new ScheduleCursor();
+      if (registrations && state.sessionId === current.sessionId && idle(current)) this.reportSchedules(registrations);
+    }
     const jobs = new Set<string>();
     if (this.host.activity) {
       this.activity = new OmpSessionActivity(this.sessionId, this.seenActivityCalls, jobs,
@@ -1192,8 +1210,8 @@ export class OmpRpcConnection {
     for (const frame of buffered ?? []) this.event(frame);
     const restored = readGoal(current.goal);
     if (restored) this.publishGoal(restored);
-    if (restored || this.activity || this.host.rateLimits) {
-      await this.notificationTail;
+    if (restored || this.activity || this.host.rateLimits || registrations?.pending.length) {
+      await this.drainSessionNotifications();
       if (this.failure) throw this.failure;
     }
     return { sessionId: this.sessionId, configOptions: configuration.configOptions };
@@ -1275,6 +1293,7 @@ export class OmpRpcConnection {
     this.subagents?.retire();
     this.subagents = undefined;
     this.background = undefined;
+    this.schedules = undefined;
     this.activity?.retire();
     this.activity = undefined;
     this.dialogs.close();
@@ -1687,6 +1706,19 @@ export class OmpRpcConnection {
     if (usage) this.enqueueNotification(() => this.host.usage(usage));
   }
 
+  // Activation and history reads hold sessionChanging exclusively. A stalled client write
+  // must not hide a native stream failure from the request that owns the session.
+  private async drainSessionNotifications(): Promise<void> {
+    if (this.failure) return;
+    const failed = deferred<void>();
+    this.interruptSessionDrain = () => failed.resolve();
+    try {
+      await Promise.race([this.notificationTail, failed.promise]);
+    } finally {
+      this.interruptSessionDrain = undefined;
+    }
+  }
+
   private enqueueNotification(task: () => void | Promise<void>): void {
     const run = this.notificationTail.then(async () => {
       if (this.notificationFailure) return;
@@ -1776,16 +1808,50 @@ export class OmpRpcConnection {
     });
   }
 
+  private async readSchedules(file: string): Promise<Schedules | undefined> {
+    try {
+      return schedules(file, journal(await this.rpc.optionalSnapshot("get_entries")).all);
+    } catch {
+      // Unsupported, oversized or incomplete history gives no scheduling evidence.
+      return;
+    }
+  }
+
+  private reportSchedules(snapshot: Schedules): void {
+    const sessionId = this.sessionId;
+    const generation = this.sessionGeneration;
+    for (const update of this.schedules?.observe(snapshot) ?? []) {
+      this.enqueueNotification(() => {
+        if (this.failure || this.sessionId !== sessionId || this.sessionGeneration !== generation) return;
+        return this.host.update({ sessionId, update });
+      });
+    }
+  }
+
+  private async refreshSchedules(active: ActivePrompt): Promise<void> {
+    try {
+      const snapshot = await this.readSchedules(active.sessionFile);
+      if (!snapshot?.changes.length || this.active !== active) return;
+      await this.historyState(active.sessionFile, this.nativeSessionId, true);
+      if (this.active === active && !active.abortState && !active.commandFailure &&
+        active.generation === this.sessionGeneration && active.outcome === "completed") this.reportSchedules(snapshot);
+    } catch {
+      if (this.sessionId !== active.sessionFile) absorbPromptOutcome(active, "error");
+    }
+  }
+
   private async publishCut(active: ActivePrompt, user: string, assistant: string): Promise<void> {
     try {
       const file = active.sessionFile;
       const saved = await this.rpc.optionalSnapshot("get_entries");
-      const entries = activeHistory(saved);
+      const { active: entries, all } = journal(saved);
       const turnId = completedTurn(file, entries, user, assistant);
       if (!turnId || this.issuedTurns.has(turnId) || this.active !== active) return;
       const state = await this.historyState(file, this.nativeSessionId, true);
       if (this.active !== active || active.abortState || active.commandFailure || active.outcome !== "completed" ||
         active.localHandled || this.sessionId !== file) return;
+      const scheduled = this.schedules && schedules(file, all);
+      if (scheduled) this.reportSchedules(scheduled);
       this.issuedTurns.add(turnId);
       this.enqueueNotification(() => this.host.update({
         sessionId: file, update: { sessionUpdate: "session_info_update", _meta: { lody: { turnId } } },
@@ -1854,6 +1920,12 @@ export class OmpRpcConnection {
         await this.refreshPlan(active);
         continue;
       }
+      if (this.schedules && active.localHandled && !active.schedulesChecked && identityVerified && !active.abortState &&
+        !active.commandFailure && active.outcome === "completed" && active.terminal?.sessionSettled === true) {
+        active.schedulesChecked = true;
+        await this.refreshSchedules(active);
+        continue;
+      }
       if (!active.cutChecked && !active.abortState && !active.localHandled && !active.commandFailure &&
         active.outcome === "completed" && active.terminal?.sessionSettled === true && this.nativeSessionId &&
         active.userEvidence && active.assistantEvidence) {
@@ -1894,9 +1966,10 @@ export class OmpRpcConnection {
     this.subagents?.retire();
     this.subagents = undefined;
     this.background = undefined;
+    this.schedules = undefined;
     this.activity = undefined;
     this.dialogs.close();
-    this.interruptHistory?.();
+    this.interruptSessionDrain?.();
     this.modelChangeFailure?.reject(safe);
     this.titleControl?.reject(safe);
     const active = this.active;
