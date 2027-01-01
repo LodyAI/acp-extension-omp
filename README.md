@@ -58,7 +58,7 @@ native session identity and Core usage accumulation.
 OMP 在 `ready` 中明确支持 RPC 协议 2、1 MiB 物理行与 64 MiB 逻辑帧上限时，
 适配器协商分块输出。收到准确回执后重组大消息和历史。旧端点保留普通 JSONL，
 大帧可能被原生端缩减。握手失败或数据损坏时中断连接，未完成的工作不会自动重试。
-外层 ACP 版本及 `omp --mode rpc` 启动方式保持不变。
+外层使用 ACP v1，原生进程使用 `omp --mode rpc`。
 
 明确 `agentInvoked:false` 的本地完成或原生 prompt command 拒绝，在原完成边界
 以单次 `get_session_stats` 核实精确原 `sessionFile`；不同或无法核实则失败并失效
@@ -103,16 +103,20 @@ OMP profile，只读公开的 v3 日志，不切换会话。支持用户文字�
 
 完整分叉优先在持有源会话的空闲 ACP 连接上执行。适配器核实当前文件与原生 ID 后直接调用
 `fork`，避免重复激活源会话。分叉后该连接只接收新身份，原会话可以由另一连接精确恢复。
-非当前会话仍要求精确打开。对于标准文件名，先通过 `get_session_lease` 排除占用或所有权未知的源。
-旧版明确不认识该命令时仍逐字核实切换后的文件。不能把 OMP 写入冲突时创建的续接文件当作分叉。
-两条路径都要求不同且非空的新文件。
-仍不支持非空 `additionalDirectories`。原生准备或变更后失败须重新准备会话。
+其他连接对标准文件名先查询 `get_session_lease`。源已释放或旧版明确不认识该命令时，
+仍须逐字核实切换后的文件。租约不明、额外工作目录或续接文件均拒绝。
+
+要让原连接继续使用源会话，可在同一项目另开一条尚未激活过会话的连接发起分叉。
+确认源由其他进程持有、已完整落盘且只有一条活动链后，适配器先回收空闲进程，
+再通过原生 `--fork <file> --session-id <uuid>` 启动独立分支。返回前核实父子身份、
+完整记录、活动分支和源文件未变。适用范围见 [兼容条件](COMPATIBILITY.md)。
+失败时不自动重试，也不删除 OMP 已经创建的文件。
 
 可核实的已完成轮通过 `session_info_update._meta.lody.turnId` 给出不透明标识，
 只读历史也返回同一标识。在 `session/fork` 传 `_meta.lody.forkAtTurn: { version: 1, turnId }`
 可保留到该轮为止的活动分支。指定标识失效时不做全量分叉。普通 `_meta.lody.turnId`
-不选择切点。新连接按轮分叉须先能只读源文件、核对租约并精确激活。原连接持有时仅可
-在原连接空闲后直接分叉。
+不选择切点。源由其他进程持有时，新连接只接受完整分叉或最后一个已落盘的切点。
+分叉到更早轮次须使用空闲的原连接，或等它释放源文件。
 
 模型目录与选择走标准 `session/set_config_option`、`category:'model'`。
 new／load／resume／fork 等待真实目录及最终同文件 state 后才交付配置；value 按当次
@@ -255,7 +259,7 @@ the macOS arm64 rows recorded in `TESTING.md`; it is not a production support
 promise until the release gates in `RELEASE.md` pass. Future OMP versions are not assumed compatible from their
 version alone.
 
-The adapter launches only `omp --mode rpc`. OMP diagnostics go to stderr; ACP
+The adapter runs OMP in RPC mode. OMP diagnostics go to stderr; ACP
 and OMP RPC traffic remain separate. Transport failure and child-process exit
 fail the ACP connection rather than synthesizing a successful prompt result.
 

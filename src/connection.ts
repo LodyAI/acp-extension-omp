@@ -20,7 +20,7 @@ import {
   type GoalAction, type GoalRequest, type NativeGoal,
 } from "./goals.js";
 import { completedTurn, messageEvidence, requestedCut, throughTurn } from "./cuts.js";
-import { activeHistory, archiveDigest, coldHistory, defaultSessionName, historyUpdates, journal, verifyForkHistory, type Journal } from "./history.js";
+import { activeHistory, archiveDigest, coldHistory, defaultSessionName, historyUpdates, journal, startupSnapshot, verifyForkHistory, type Journal } from "./history.js";
 import { ScheduleCursor, schedules, type Schedules } from "./scheduled.js";
 import type { LodySessionHistoryReadRequest, LodySessionHistoryReadResponse } from "acp-extension-core";
 import { OmpSubagents, SubagentHistory } from "./subagents.js";
@@ -67,6 +67,11 @@ const startupSessionConfigSchema = z.object({
 });
 
 type Startup = { model?: string; plan?: boolean; servers?: Server[] };
+export type StartupFork = {
+  snapshot: Awaited<ReturnType<typeof startupSnapshot>>;
+  startup: Startup;
+  project?: ProjectBinding;
+};
 type OmpModel = z.infer<typeof ompModelSchema>;
 
 // Validate without resolving or rewriting OMP's opaque sessionFile.
@@ -100,7 +105,7 @@ const ompStateSchema = z.object({
   isSettled: z.boolean().optional(),
 });
 
-const leaseReport = z.object({ held: z.array(z.string()), unknown: z.array(z.string()) });
+const leaseReport = z.strictObject({ held: z.array(z.string()), unknown: z.array(z.string()) });
 const sessionIdentitySchema = z.object({ sessionFile: z.string().min(1) });
 const sessionTitleSchema = z.object({ sessionName: z.string().min(1) });
 const editorPrefill = z.strictObject({
@@ -472,7 +477,8 @@ export class OmpRpcConnection {
   }
 
   private async historyState(file?: string, nativeId?: string, optional = false): Promise<OmpState> {
-    const state = optional ? asState(await this.rpc.optionalSnapshot("get_state")) : await this.readState();
+    const state = optional ? asState(await this.rpc.optionalSnapshot("get_state"))
+      : this.pristine ? asState(await this.rpc.startupProbe("get_state")) : await this.readState();
     if (file && (state.sessionFile !== file || (nativeId && state.sessionId !== nativeId))) {
       this.invalidateSession();
       throw new Error("OMP selected a different session");
@@ -558,7 +564,8 @@ export class OmpRpcConnection {
     }
   }
 
-  async forkSession(request: acp.ForkSessionRequest): Promise<acp.ForkSessionResponse> {
+  async forkSession(request: acp.ForkSessionRequest,
+    launch?: (plan: StartupFork) => Promise<acp.ForkSessionResponse>): Promise<acp.ForkSessionResponse> {
     if (request.additionalDirectories?.length) throw new Error("OMP additional workspace roots are not supported");
     const turnId = requestedCut(request._meta?.lody);
     if (!request.sessionId) throw new Error("OMP native session id is required");
@@ -569,13 +576,27 @@ export class OmpRpcConnection {
     try {
       const origin = requestedProject(request._meta?.lody);
       const project = origin ? await this.project(request.cwd, origin, request.sessionId) : undefined;
+      const initial = this.pristine;
       const owned = request.sessionId === this.sessionId;
       const nativeId = this.nativeSessionId;
       // A cold switch can write to the source. Verify the durable cut before changing any binding.
       const expected = turnId ? throughTurn(request.sessionId, (await this.snapshotHistory(request.sessionId, request.cwd)).active, turnId) : undefined;
       if (this.apps) await this.apps.clear();
-      this.invalidateSession();
+      // A lease lookup or a rejected cold cut selects nothing. A pristine
+      // worker remains a valid history anchor until we actually try to switch.
+      if (!initial) this.invalidateSession();
       const source = await this.forkSource(request.sessionId, owned, nativeId, !!turnId, project);
+      if (source === "held") {
+        if (!initial || !launch) throw new Error("OMP fork source ownership is unavailable");
+        const anchor = await this.startupState();
+        const snapshot = await startupSnapshot(request.sessionId, request.cwd, anchor.sessionFile,
+          anchor.sessionId, turnId, expected);
+        const current = await this.startupState();
+        if (current.sessionFile !== anchor.sessionFile || current.sessionId !== anchor.sessionId) {
+          throw new Error("OMP fork anchor changed");
+        }
+        return await launch({ snapshot, startup, project });
+      }
       if (
         source.isStreaming || source.isCompacting || source.hasPendingAsyncWork ||
         (source.queuedMessageCount ?? 0) > 0 || source.isSettled === false
@@ -1118,8 +1139,52 @@ export class OmpRpcConnection {
     if (!file.isFile() || file.size === 0) throw new Error("OMP native session file is invalid");
   }
 
+  private async startupState() {
+    const read = async () => {
+      const state = asState(await this.rpc.startupProbe("get_state", {}, (_, exact) => {
+        if (!exact) throw new Error("OMP did not identify the state response");
+      }));
+      if (!this.ready || !state.sessionFile || !state.sessionId || state.isSettled !== true ||
+        state.queuedMessageCount !== 0 || state.hasPendingAsyncWork !== false ||
+        state.isStreaming !== false || state.isCompacting !== false || state.goal != null) {
+        throw new Error("OMP could not confirm an idle native session");
+      }
+      return { ...state, sessionFile: state.sessionFile, sessionId: state.sessionId };
+    };
+    const state = await read();
+    // A command sent before ready can finish before the protocol ACK. A subsequent
+    // read waits behind negotiation and must still identify the same session.
+    if (this.rpc.chunked) return state;
+    const confirmed = await read();
+    if (!this.rpc.chunked || confirmed.sessionId !== state.sessionId || confirmed.sessionFile !== state.sessionFile) {
+      throw new Error("OMP fork identity changed during startup");
+    }
+    return confirmed;
+  }
+
+  /** Called only for a new, unpublished RPC worker started with the native --fork flag. */
+  async adoptStartupFork({ snapshot, startup, project }: StartupFork): Promise<acp.ForkSessionResponse> {
+    if (!this.pristine || this.sessionChanging) throw new Error("OMP session already selected");
+    this.sessionChanging = true;
+    this.invalidateSession();
+    try {
+      const state = await this.startupState();
+      if (state.sessionId !== snapshot.targetId) throw new Error("OMP did not start the requested fork");
+      await snapshot.verifyCopy(state.sessionFile, await this.rpc.request("get_entries"));
+      const verified = await this.startupState();
+      if (verified.sessionFile !== state.sessionFile || verified.sessionId !== state.sessionId) {
+        throw new Error("OMP fork identity changed");
+      }
+      const response = await this.prepareSession(verified, startup, snapshot.targetId, project);
+      this.projectDirectory = nativeDirectory(verified);
+      return response;
+    } finally {
+      this.sessionChanging = false;
+    }
+  }
+
   private async forkSource(sessionFile: string, owned: boolean, nativeId: string, needsLease: boolean,
-    project?: ProjectBinding): Promise<OmpState> {
+    project?: ProjectBinding): Promise<OmpState | "held"> {
     if (owned) {
       // Reopening even our own journal records a new activation. Snapshot it in place.
       await this.requireSessionFile(sessionFile);
@@ -1132,7 +1197,10 @@ export class OmpRpcConnection {
     const id = defaultSessionName.exec(basename(sessionFile))?.[1];
     if (id) {
       try {
-        const report = leaseReport.safeParse(await this.rpc.request("get_session_lease", { sessionIds: [id] }));
+        const report = leaseReport.safeParse(await this.rpc.startupProbe("get_session_lease", { sessionIds: [id] }));
+        if (report.success && !report.data.unknown.length && report.data.held.length === 1 && report.data.held[0] === id) {
+          return "held";
+        }
         if (!report.success || report.data.held.length || report.data.unknown.length) {
           throw new Error("OMP fork source is busy or its ownership is unknown");
         }
@@ -1150,6 +1218,7 @@ export class OmpRpcConnection {
     if (project) await project.verify({
       sessionFile: nativeSession, sessionId: defaultSessionName.exec(basename(nativeSession))?.[1],
     });
+    if (this.pristine) this.invalidateSession();
     const result = await this.rpc.request("switch_session", { sessionPath: nativeSession });
     if (this.cancelled(result)) throw new Error("OMP cancelled session resume");
     const state = await this.readState();

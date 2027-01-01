@@ -2,7 +2,8 @@
 
 独立的 Apache-2.0 ACP 适配器，对接用户本机已安装的 Oh My Pi。适配器只拥有 ACP 边界并启动 OMP。OMP 可执行文件和它的凭据不得进入本包，也不得进入 Lody 的配置。
 
-- 只启动 `omp --mode rpc`。不要用 `omp acp`，也不要加未支持的参数。
+- 只启动 `omp --mode rpc`。已核实的跨进程分叉可追加原生 `--fork <file> --session-id <uuid>`。不要用 `omp acp`，也不要加未支持的参数。
+- 每个 ACP 连接同一时间至多持有一组 OMP 进程。分叉必须核实租约、源历史和子身份，交接前确认旧进程组已退出。不能为取得更早的切点而先复制后续对话。
 - stdout 只走 ACP/RPC。OMP 诊断走 stderr。
 - 原生会话身份必须是精确的 OMP `sessionFile`。缺失或被换成另一个身份时拒绝。不要创建空的回退会话。
 - 终端 OMP abort 映射为 ACP 取消。EOF 或子进程退出使进行中的工作失败。不要合成成功，也不要重试 prompt。

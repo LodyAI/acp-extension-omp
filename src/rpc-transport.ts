@@ -49,16 +49,28 @@ export class OmpRpcTransport {
   }
 
   // Optional turn correlation must not hold an already settled prompt on an older runtime.
-  async optionalSnapshot(command: "get_entries" | "get_state" | "get_available_commands",
+  optionalSnapshot(command: "get_entries" | "get_state" | "get_available_commands",
+    onResponse?: (data: unknown, exact: boolean) => void): Promise<unknown> {
+    return this.timedRead(command, {}, 2_000, onResponse);
+  }
+
+  // A fresh worker may still be starting. Only expire side-effect-free probes,
+  // never abandon an in-flight mutation and silently reuse its worker.
+  startupProbe(command: "get_state" | "get_session_lease", fields: Record<string, unknown> = {},
+    onResponse?: (data: unknown, exact: boolean) => void): Promise<unknown> {
+    return this.timedRead(command, fields, 30_000, onResponse);
+  }
+
+  private async timedRead(command: string, fields: Record<string, unknown>, timeout: number,
     onResponse?: (data: unknown, exact: boolean) => void): Promise<unknown> {
     const id = `omp-${++this.sequence}`;
-    const pending = this.requestWithId(id, command, {}, undefined, onResponse);
+    const pending = this.requestWithId(id, command, fields, undefined, onResponse);
     const timer = setTimeout(() => {
       const record = this.pending.get(id);
       if (!record) return;
       this.pending.delete(id);
-      record.reject(new Error("OMP optional snapshot timed out"));
-    }, 2_000);
+      record.reject(new Error("OMP snapshot timed out"));
+    }, timeout);
     try { return await pending; }
     finally { clearTimeout(timer); }
   }

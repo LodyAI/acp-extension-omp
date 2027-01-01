@@ -937,6 +937,325 @@ describe.skipIf(process.platform === "win32")("Core title-marker archive over AC
   });
 });
 
+describe.skipIf(process.platform === "win32")("native startup fork over ACP", () => {
+  const parent = "01a2d0f9-dffa-756f-9056-4b14be4cb151";
+  const anchor = "01a2d0f9-ebc6-75c8-b059-c5e99912660b";
+  const name = (id: string) => "2027-01-01T00-00-00-000Z_" + id + ".jsonl";
+  const line = (row: unknown) => JSON.stringify(row) + "\n";
+  const user = { type: "message", id: "u", parentId: null, message: { role: "user", content: "hello", timestamp: 1 } };
+  const answer = { type: "message", id: "a", parentId: "u",
+    message: { role: "assistant", content: "response", provider: "fixture", model: "model", timestamp: 2, stopReason: "stop" } };
+  const activation = { type: "custom", id: "c", parentId: "a", customType: "session_activation" };
+
+  afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); vi.unstubAllEnvs(); });
+
+  async function fixture(problem = "") {
+    vi.stubEnv("ACP_OMP_ARCHIVE", "0");
+    const cwd = await realpath(await mkdtemp(join(tmpdir(), "omp held source ")));
+    tempDirectories.push(cwd);
+    const source = join(cwd, name(parent));
+    const project = problem === "cut" || problem === "earlier" ? process.cwd() : cwd;
+    const original = { type: "session", version: 3, id: parent, cwd: project };
+    const header = problem === "extra root" ? { ...original, additionalDirectories: [cwd] }
+      : problem === "wrong project" ? { ...original, cwd: dirname(cwd) } : original;
+    const png = Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), Buffer.alloc(1024)]);
+    const picture = (data: string) => ({ ...user, message: { ...user.message,
+      content: [{ type: "text", text: "hello" }, { type: "image", mimeType: "image/png", data }] } });
+    const scheduled = { type: "custom", customType: "scheduled_prompts", id: "s", parentId: null,
+      data: { nextId: 2, prompts: [{ id: 1, createdAt: 10, dueAt: 100, text: "later" }] } };
+    const rows = problem === "partial" ? [user] : problem === "sibling" ? [user, { ...answer, id: "old" }, answer]
+      : problem === "goal" ? [user, { type: "mode_change", id: "mode", parentId: "u", mode: "goal" }, { ...answer, parentId: "mode" }]
+      : problem === "scheduled" ? [scheduled, { ...user, parentId: "s" }, answer]
+      : problem.startsWith("image") ? [picture("blob:sha256:" + createHash("sha256").update(png).digest("hex")), answer]
+      : problem === "earlier" ? [user, answer, { ...user, id: "u2", parentId: "a", message: { ...user.message, timestamp: 3 } },
+        { ...answer, id: "a2", parentId: "u2", message: { ...answer.message, timestamp: 4 } }]
+      : [user, answer];
+    const bytes = [header, ...rows].map(line).join("");
+    await writeFile(source, bytes);
+    const processes: ChildProcess[] = [];
+    const commands: string[] = [];
+    const launched: string[][] = [];
+    const errors: Error[] = [];
+    const draining = Promise.withResolvers<void>();
+    const drained = Promise.withResolvers<void>();
+    const checking = Promise.withResolvers<void>();
+    const stalled = Promise.withResolvers<void>();
+    const cuts: string[] = [];
+    const output: unknown[] = [];
+    let target = "";
+    const start: SyntheticSpawn = (file, args, options) => {
+      const isFork = args.includes("--fork");
+      if (processes.some((p) => p.exitCode === null)) throw new Error("overlapping processes");
+      launched.push([file, ...args]);
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      const child = Object.assign(new EventEmitter(), {
+        pid: 931000 + launched.length, exitCode: null, signalCode: null, stdin, stdout, stderr,
+        stdio: [stdin, stdout, stderr], unref() {},
+      }) as unknown as ChildProcess;
+      processes.push(child);
+      const next = isFork ? args.at(-1)! : anchor;
+      const sessionFile = join(cwd, name(next));
+      const state = { sessionId: next, sessionFile, isSettled: true, isStreaming: false, isCompacting: false,
+        queuedMessageCount: 0, hasPendingAsyncWork: false, model: modelCatalog[0] };
+      const copy = { ...original, id: next, parentSession: problem === "parent" ? anchor : parent, forkTrigger: "fork" };
+      const records = [...rows, { ...activation, parentId: rows.at(-1)!.id }];
+      const send = (value: unknown) => stdout.write(line(value));
+      if (isFork) target = sessionFile;
+      const stored = problem === "storage" ? [user, { ...answer, message: { ...answer.message, content: "changed" } }, activation]
+        : records;
+      const prepared = isFork ? writeFile(sessionFile, [copy, ...stored].map(line).join("")) : undefined;
+      let early = isFork && problem === "early state";
+      const ready = () => send({ type: "ready", protocolVersion: 1, supportedProtocolVersions: [1, 2],
+        maxFrameBytes: 1 << 20, maxReassembledFrameBytes: 64 << 20 });
+      if (!early) ready();
+      stdin.on("data", async (chunk) => {
+        const command = JSON.parse(chunk);
+        commands.push(command.type);
+        const reply = (data: unknown) => send({ id: command.id, type: "response", command: command.type, success: true, data });
+        if (command.type === "negotiate_protocol") return reply({ protocolVersion: 2 });
+        if (command.type === "get_session_lease") {
+          if (problem === "lease timeout") { stalled.resolve(); await drained.promise; }
+          return reply({
+            held: problem === "other lease" ? [anchor] : problem === "multiple" ? [anchor, parent] : [parent],
+            unknown: problem === "unknown" ? [parent] : [], ...(problem === "ambiguous" ? { error: true } : {}),
+          });
+        }
+        if (command.type === "get_state") {
+          if (isFork) {
+            await prepared;
+            checking.resolve();
+            if (early) { early = false; ready(); }
+            if (problem === "stall") return;
+            if (problem === "exit") { child.emit("exit", 2, null); return; }
+            if (problem === "child") return reply({ ...state, sessionId: anchor });
+            if (problem === "busy") return reply({ ...state, isStreaming: true });
+          }
+          return reply(state);
+        }
+        if (command.type === "get_entries") {
+          if (problem === "copy timeout") { stalled.resolve(); return; }
+          if (problem === "changed") await writeFile(source, bytes + line(activation));
+          const imageBytes = problem === "image changed" ? Buffer.concat([png, Buffer.from([1])]) : png;
+          const entries = problem.startsWith("image") ? [picture(imageBytes.toString("base64")), answer, activation]
+            : problem === "rpc" ? [user, { ...answer, message: { ...answer.message, content: "unrelated" } }, activation]
+            : problem === "extra" ? [...records, { ...activation, id: "extra", parentId: "c", customType: "other" }] : records;
+          return reply({ entries, leafId: entries.at(-1)?.id });
+        }
+        if (command.type === "get_available_models") return reply({ models: modelCatalog });
+        if (command.type === "set_model") { state.model = modelCatalog[1]; return reply(state.model); }
+        if (command.type === "set_subagent_subscription") return reply({ level: command.level });
+        if (command.type === "prompt") {
+          reply({});
+          send({ type: "prompt_result", id: command.id, status: "completed", agentInvoked: true, sessionSettled: true });
+          return;
+        }
+        reply({});
+      });
+      return child;
+    };
+
+    vi.spyOn(process, "kill").mockImplementation(((pid: number, signal: NodeJS.Signals | number) => {
+      const child = processes.find((p) => p.pid === -pid);
+      if (!child || child.exitCode !== null) throw noSuchProcess();
+      if (signal === 0) return true;
+      const exit = () => {
+        for (const stream of [child.stdin, child.stdout, child.stderr]) stream!.destroy();
+        Object.assign(child, { exitCode: 0 });
+        child.emit("exit", 0, null);
+      };
+      if (problem === "stuck") { draining.resolve(); return true; }
+      if (child === processes[0] && signal === "SIGTERM" && problem === "wait") {
+        draining.resolve();
+        void drained.promise.then(exit);
+      } else queueMicrotask(exit);
+      return true;
+    }) as typeof process.kill);
+    const client = harness(start, (error) => { errors.push(error); }, (frame) => {
+      if (frame.method) output.push(frame);
+      if (frame.method === "session/update") {
+        const turn = (frame.params as acp.SessionNotification).update._meta?.lody as { turnId?: string } | undefined;
+        if (turn?.turnId) cuts.push(turn.turnId);
+      }
+    });
+    await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+    const request = { cwd: project, sessionId: source, mcpServers: [] };
+    const fork = (meta: unknown = {}) => client.request<acp.ForkSessionResponse>("session/fork", { ...request, _meta: { lody: meta } });
+    return { source, bytes, client, commands, processes, launched, errors, output, fork, request, draining, drained, checking, cuts, stalled,
+      target: () => target };
+  }
+
+  it("retires only the probe, then binds the independently verified native child with the requested model", async () => {
+    const f = await fixture();
+    try {
+      const next = await f.fork({ sessionConfig: { version: 1, modelId: "other/family/x" } });
+      const id = f.launched[1].at(-1);
+      expect(f.launched).toEqual([["omp", "--mode", "rpc"], ["omp", "--mode", "rpc", "--fork", f.source, "--session-id", id]]);
+      expect(id).toMatch(/^[a-f0-9-]{36}$/u);
+      expect(f.processes[0].exitCode).toBe(0);
+      expect(f.processes[1].exitCode).toBeNull();
+      expect(next.sessionId).toBe(f.target());
+      expect(next.configOptions).toContainEqual(expect.objectContaining({ currentValue: "other/family/x" }));
+      expect(await readFile(f.source, "utf8")).toBe(f.bytes);
+      expect(f.commands).not.toContain("switch_session");
+      expect(f.commands).not.toContain("fork");
+      expect(f.commands).not.toContain("prompt");
+      const prompt = [{ type: "text", text: "next" }];
+      await expect(f.client.request("session/prompt", { sessionId: f.source, prompt })).rejects.toThrow();
+      await expect(f.client.request("session/prompt", { sessionId: next.sessionId, prompt })).resolves.toEqual({ stopReason: "end_turn" });
+    } finally { await f.client.close(); }
+    expect(f.processes.every((p) => p.exitCode === 0)).toBe(true);
+    expect(f.errors).toEqual([]);
+  });
+
+  it("waits for the v2 acknowledgement when the child's first state precedes it", async () => {
+    const f = await fixture("early state");
+    try {
+      const fork = await f.fork();
+      expect(fork.sessionId).toBe(f.target());
+      expect(f.errors).toEqual([]);
+    } finally { await f.client.close(); }
+  });
+
+  it.each(["cut", "earlier"])("uses a history cut only at the durable tip (%s)", async (mode) => {
+    const f = await fixture(mode);
+    try {
+      await f.client.request(methods.sessionHistoryRead, { sessionId: f.source });
+      expect(f.cuts).toHaveLength(mode === "cut" ? 1 : 2);
+      const fork = f.fork({ forkAtTurn: { version: 1, turnId: f.cuts[0] } });
+      if (mode === "cut") {
+        expect((await fork).sessionId).toBe(f.target());
+      } else {
+        await expect(fork).rejects.toThrow();
+        expect(f.launched).toHaveLength(1);
+        const latest = f.cuts[1];
+        f.cuts.length = 0;
+        await f.client.request(methods.sessionHistoryRead, { sessionId: f.source });
+        expect(f.cuts.at(-1)).toBe(latest);
+        const next = await f.fork({ forkAtTurn: { version: 1, turnId: latest } });
+        expect(next.sessionId).toBe(f.target());
+      }
+      expect(await readFile(f.source, "utf8")).toBe(f.bytes);
+      expect(f.commands).not.toContain("switch_session");
+    } finally { await f.client.close(); }
+  });
+
+  it.each(["unknown", "multiple", "ambiguous", "other lease", "sibling", "partial", "goal", "scheduled", "wrong project", "extra root"])(
+    "does not start a fork for %s evidence", async (problem) => {
+      const f = await fixture(problem);
+      try {
+        await expect(f.fork()).rejects.toThrow();
+        expect(f.launched).toEqual([["omp", "--mode", "rpc"]]);
+        expect(f.commands).not.toContain("switch_session");
+        expect(f.commands).not.toContain("prompt");
+        expect(await readFile(f.source, "utf8")).toBe(f.bytes);
+        expect(f.errors).toEqual([]);
+      } finally { await f.client.close(); }
+    });
+
+  it("verifies an inline image against the exact blob digest persisted by OMP", async () => {
+    const f = await fixture("image");
+    try {
+      const fork = await f.fork();
+      expect(fork.sessionId).toBe(f.target());
+      expect(await readFile(f.source, "utf8")).toBe(f.bytes);
+      expect(f.output).toEqual([]);
+    } finally { await f.client.close(); }
+  });
+
+  it.each(["parent", "storage", "rpc", "extra", "child", "changed", "busy", "image changed"])(
+    "does not publish a fork with inconsistent %s evidence", async (problem) => {
+      const f = await fixture(problem);
+      try {
+        await expect(f.fork()).rejects.toThrow();
+        expect(f.launched).toHaveLength(2);
+        expect(f.output).toEqual([]);
+        expect(f.processes.every((p) => p.exitCode === 0)).toBe(true);
+        expect(f.commands).not.toContain("switch_session");
+        expect(f.commands).not.toContain("prompt");
+        expect(f.errors).toEqual([]);
+        await expect(f.client.request("session/prompt", { sessionId: f.target(), prompt: [{ type: "text", text: "no" }] })).rejects.toThrow();
+      } finally { await f.client.close(); }
+    });
+
+  it("keeps work out during retirement and refuses a changed source before spawning", async () => {
+    const f = await fixture("wait");
+    try {
+      const rejected = expect(f.fork()).rejects.toThrow();
+      await withTimeout(f.draining.promise, "draining probe", RPC_TIMEOUT_MS);
+      await expect(f.client.request("session/new", { cwd: f.request.cwd, mcpServers: [] })).rejects.toThrow();
+      await expect(f.fork()).rejects.toThrow();
+      await writeFile(f.source, f.bytes + line(activation));
+      f.drained.resolve();
+      await rejected;
+      expect(f.launched).toHaveLength(1);
+      expect(f.errors).toEqual([]);
+    } finally { f.drained.resolve(); await f.client.close(); }
+  });
+
+  it.each(["lease timeout", "copy timeout"])("bounds %s and never returns a provisional session", async (mode) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    const f = await fixture(mode);
+    try {
+      const failed = expect(f.fork()).rejects.toThrow();
+      await f.stalled.promise;
+      if (mode === "copy timeout") {
+        await expect(f.client.request("session/new", { cwd: f.request.cwd, mcpServers: [] })).rejects.toThrow();
+        await expect(f.client.request(methods.sessionHistoryRead, { sessionId: f.target() })).rejects.toThrow();
+      }
+      await vi.advanceTimersByTimeAsync(30_000);
+      await failed;
+      f.drained.resolve();
+      expect(f.launched).toHaveLength(mode === "copy timeout" ? 2 : 1);
+      expect(f.processes.at(-1)!.exitCode).toBe(mode === "copy timeout" ? 0 : null);
+      expect(f.output).toEqual([]);
+      expect(f.errors).toEqual([]);
+    } finally { f.drained.resolve(); await f.client.close(); }
+  });
+
+  it.each(["stuck", "exit"])("treats an unreaped probe or unexpected child exit as terminal (%s)", async (mode) => {
+    const previousExitCode = process.exitCode;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    const f = await fixture(mode);
+    fsControl.failFd2 = true;
+    try {
+      let success = false;
+      void f.fork().then(() => { success = true; }, () => {});
+      await (mode === "stuck" ? f.draining : f.checking).promise;
+      await vi.advanceTimersByTimeAsync(2_100);
+      await f.client.closed;
+      expect(f.errors).toHaveLength(1);
+      expect(f.errors[0].message).toMatch(mode === "stuck" ? /did not exit/ : /exited/);
+      expect(f.launched).toHaveLength(mode === "stuck" ? 1 : 2);
+      expect(success).toBe(false);
+      expect(process.exitCode).toBe(1);
+      if (mode === "stuck") await expect(f.client.serverClose()).rejects.toThrow("did not exit");
+      else await f.client.serverClose();
+    } finally {
+      fsControl.failFd2 = false;
+      await f.client.close().catch(() => {});
+      process.exitCode = previousExitCode;
+    }
+  });
+
+  it.each(["wait", "stall"])("joins retirement on parent close during %s without starting extra work", async (mode) => {
+    const f = await fixture(mode);
+    let delivered = false;
+    try {
+      void f.fork().then(() => { delivered = true; }, () => {});
+      await withTimeout((mode === "wait" ? f.draining : f.checking).promise, "handoff phase", RPC_TIMEOUT_MS);
+      const closing = f.client.close();
+      f.drained.resolve();
+      await withTimeout(closing, "retirement", RPC_TIMEOUT_MS);
+      expect(f.launched).toHaveLength(mode === "wait" ? 1 : 2);
+      expect(f.processes.every((p) => p.exitCode === 0)).toBe(true);
+      expect(f.errors).toEqual([]);
+      expect(delivered).toBe(false);
+    } finally { f.drained.resolve(); await f.client.close(); }
+  });
+});
+
 describe("Core extensions over ACP", () => {
   it("routes each Core request through its own admission checks before starting a default runtime", async () => {
     vi.stubEnv("ACP_OMP_ARCHIVE", undefined);
