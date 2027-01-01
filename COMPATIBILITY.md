@@ -160,6 +160,14 @@ version compares greater than 18.2.8. Compatibility evidence must include the
 actual OMP executable, launch arguments, profile isolation, test result, and
 captured non-secret diagnostic metadata.
 
+## MCP Apps 的兼容条件
+
+仅协商 Core MCP Apps v1 的宿主收到 ACP 传输声明。需要当前无状态
+`mcp/message` 草案的宿主实现，以及能以精确身份确认 `set_host_tools` 与
+`host_tool_call` 生命周期的 OMP。旧的 `connectionId` 传输、原生 OMP 自带的
+MCP 目录和其他传输不在范围内。19.9.0 与 19.9.1 的开发验证使用合成 ACP 宿主，
+尚未验证 Lody 客户端的视图和服务策略。参见 [测试记录](TESTING.md)。
+
 ## 进程回收限制
 
 这些是当前关闭路径的已知边界，不是尚未实现的回收能力。不把进程树回收或 Job Object 算作支持。

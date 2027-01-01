@@ -4,6 +4,7 @@ import { constants } from "node:os";
 import { Readable, Writable } from "node:stream";
 import { AgentSideConnection, RequestError, type Agent, type ClientCapabilities, type Stream } from "@agentclientprotocol/sdk";
 import { LODY_EXTENSION_METHODS, supportsLodyPromptSuggestions, supportsLodySubagentEvents, type LodyExtensionCapabilities } from "acp-extension-core";
+import { supportsApps, loadApp, readApp, callApp } from "./mcp-transport.js";
 import { limitsRequest } from "./rate-limits.js";
 import { projectSupported } from "./project.js";
 import { historyRequest } from "./history.js";
@@ -250,6 +251,7 @@ export function serve(stream: Stream, options: ServeOptions) {
       }
       if (!directory) throw RequestError.invalidRequest(undefined, "Create or resume a session first");
       cwd = directory;
+      capabilities ??= {};
       child = (options.spawnProcess ?? spawn)("omp", ["--mode", "rpc"], {
         cwd,
         env: process.env,
@@ -272,6 +274,8 @@ export function serve(stream: Stream, options: ServeOptions) {
         },
         {
           update: (notification) => client.sessionUpdate(notification),
+          mcp: supportsApps(capabilities) ? (message, cancellationSignal) =>
+            client.request("mcp/message", message, { cancellationSignal }) : undefined,
           booleanConfig: capabilities?.session?.configOptions?.boolean != null,
           forms: formHost(capabilities, (request, cancellationSignal) =>
             client.request("elicitation/create", request, { cancellationSignal })),
@@ -297,10 +301,12 @@ export function serve(stream: Stream, options: ServeOptions) {
           protocolVersion: 1,
           agentInfo: { name: "omp-rpc", version: packageJson.version },
           agentCapabilities: {
+            ...(supportsApps(capabilities) ? { mcpCapabilities: { acp: true } } : {}),
             promptCapabilities: { image: true, embeddedContext: false },
             // loadSession stays unadvertised: session/load must replay history and this adapter only switches files.
             sessionCapabilities: { resume: {}, fork: {} },
             _meta: { lody: {
+              ...(supportsApps(capabilities) ? { mcpApps: { version: 1 } } : {}),
               ...(projectSupported ? { worktreeProject: { version: 1 } } : {}),
               usage: { version: 1 }, compaction: { version: 1 }, goal: goalCapability,
               sessionTitle: { version: 1 }, promptSuggestions: { version: 1 }, rateLimits: { version: 1, query: true },
@@ -314,6 +320,25 @@ export function serve(stream: Stream, options: ServeOptions) {
         };
       },
       extMethod: async (method, params) => {
+        if (method === LODY_EXTENSION_METHODS.mcpAppsLoad || method === LODY_EXTENSION_METHODS.mcpAppsResourceRead ||
+          method === LODY_EXTENSION_METHODS.mcpAppsToolCall) {
+          if (!supportsApps(capabilities)) throw RequestError.invalidRequest();
+          if (!runtime) throw RequestError.invalidParams();
+          try {
+            if (method === LODY_EXTENSION_METHODS.mcpAppsLoad) {
+              const request = loadApp.parse(params);
+              return await runtime.mcpApps(request.sessionId).load(request);
+            }
+            if (method === LODY_EXTENSION_METHODS.mcpAppsResourceRead) {
+              const request = readApp.parse(params);
+              return await runtime.mcpApps(request.sessionId).read(request);
+            }
+            const request = callApp.parse(params);
+            return await runtime.mcpApps(request.sessionId).call(request);
+          } catch {
+            throw RequestError.invalidParams();
+          }
+        }
         if (method === LODY_EXTENSION_METHODS.rateLimitsGet) {
           const request = limitsRequest.safeParse(params);
           if (!request.success) throw RequestError.invalidParams();
