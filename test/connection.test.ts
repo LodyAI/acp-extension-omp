@@ -606,7 +606,7 @@ describe("OMP RPC connection", () => {
         f.app().read({ ...f.scope, uri: "ui://card/index" }) : f.app().call({ ...f.scope, name: "edit" });
       const rejected = expect(pending).rejects.toThrow();
       await waiting.promise;
-      f.p.state.sessionFile = "/moved";
+      f.p.state.sessionFile = join(tmpdir(), "moved.jsonl");
       f.p.state.sessionId = "different";
       response.resolve(complete(kind === "resource" ? { contents: [{ uri: "ui://card/index", text: "private" }] }
         : { content: [{ type: "text", text: "private" }] }));
@@ -1168,7 +1168,7 @@ describe("OMP RPC connection", () => {
         expect(taskRows(p)).toHaveLength(1);
         await open();
         expect(taskRows(p)).toEqual([only, only]);
-        p.state.sessionFile = "/tmp/other.jsonl";
+        p.state.sessionFile = join(tmpdir(), "other.jsonl");
         p.state.sessionId = "other";
         await open();
         const next = taskRows(p)[2];
@@ -1418,7 +1418,7 @@ describe("OMP RPC connection", () => {
       p.onCommand("get_entries", (c) => {
         if (mode === "drift") p.state.sessionId = "changed";
         if (mode === "lost ID") delete p.state.sessionId;
-        if (mode === "file") p.state.sessionFile = "/changed";
+        if (mode === "file") p.state.sessionFile = join(tmpdir(), "changed.jsonl");
         if (mode === "busy") p.setState((command) => p.reply(command, { ...p.state, isSettled: true, isStreaming: true }));
         if (mode === "unsettled") p.setState((command) => p.reply(command, { ...p.state, isSettled: false }));
         if (mode === "command" || mode === "refused") p.emit({ type: "response", id: c.id, success: mode !== "refused", data: valid });
@@ -2297,7 +2297,7 @@ describe("OMP RPC connection", () => {
         } else {
           await p.connection.newSession(create);
         }
-        p.state.sessionFile = "/tmp/next.jsonl";
+        p.state.sessionFile = join(tmpdir(), "next.jsonl");
         p.state.sessionId = "next";
         await p.connection.newSession(create);
       }
@@ -2916,7 +2916,7 @@ describe("OMP RPC connection", () => {
 
     it.each(["sessionId", "sessionFile"])("rejects and retires a changed native %s before writing", async (key) => {
       const f = await open();
-      f.p.setState((c) => f.p.reply(c, { ...f.p.state, ...state, [key]: "/tmp/foreign" }));
+      f.p.setState((c) => f.p.reply(c, { ...f.p.state, ...state, [key]: key === "sessionFile" ? join(tmpdir(), "foreign.jsonl") : "foreign" }));
       await expect(f.submit()).resolves.toEqual({ outcome: "failed" });
       await expect(f.parent).rejects.toThrow("closed");
       expect(f.p.received.some((c) => c.streamingBehavior)).toBe(false);
@@ -3125,7 +3125,7 @@ describe("OMP RPC connection", () => {
       });
       p.emitBatch([begin, tool("a", "bash"), job("a", "bash", "j", "running", true)]);
       await received.promise;
-      p.state.sessionFile = "/tmp/another.jsonl";
+      p.state.sessionFile = join(tmpdir(), "another.jsonl");
       p.state.sessionId = "another";
       p.setState((c) => p.reply(c, { ...p.state, isStreaming: true, isCompacting: true }));
       await p.connection.newSession({ cwd: "/work", mcpServers: [] });
@@ -3155,7 +3155,7 @@ describe("OMP RPC connection", () => {
       let calls = 0;
       p.setState((c) => {
         if (++calls === 1) return p.reply(c, p.state);
-        p.emitBatch([{ type: "response", command: c.type, id: c.id, success: true, data: { ...p.state, sessionFile: "/tmp/foreign.jsonl" } },
+        p.emitBatch([{ type: "response", command: c.type, id: c.id, success: true, data: { ...p.state, sessionFile: join(tmpdir(), "foreign.jsonl") } },
           begin, tool("a", "bash"), job("a", "bash", "one", "running", true),
           tool("earlier"), job("earlier", "task", "root", "running", true)]);
       });
@@ -3721,7 +3721,7 @@ describe("OMP RPC connection", () => {
       if (change === "file") roster[0].sessionFile = "/tmp/other.jsonl";
       if (change === "empty") roster.length = 0;
       if (change === "duplicate") roster.push(roster[0]);
-      if (change === "state") p.setState((c) => p.reply(c, { ...p.state, sessionFile: "/other" }));
+      if (change === "state") p.setState((c) => p.reply(c, { ...p.state, sessionFile: join(tmpdir(), "other.jsonl") }));
       if (change === "terminal") p.onCommand("get_subagents", (c) => p.emitBatch([
         { type: "response", command: c.type, success: true, id: c.id, data: { subagents: roster } },
         lifecycle("completed"),
@@ -4695,7 +4695,7 @@ describe("OMP RPC connection", () => {
       const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
       p.setPrompt((command) => p.reply(command, { agentInvoked: false }));
       await p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "/compact handoff" }] });
-      p.state.sessionFile = "/tmp/new-session.jsonl";
+      p.state.sessionFile = join(tmpdir(), "new-session.jsonl");
       const next = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
       await p.connection.prompt({ sessionId: next.sessionId, prompt: [{ type: "text", text: "/compactly" }] });
       p.emitBatch([manual, { type: "manual_compaction_end", aborted: false, skipped: true }]);
@@ -5944,7 +5944,7 @@ describe("OMP RPC connection", () => {
         else p.reply(command, { held: [], unknown: [] });
       });
       p.setSessionChange((command) => {
-        if (mode === "raced") p.state.sessionFile = "/different";
+        if (mode === "raced") p.state.sessionFile = join(tmpdir(), "different.jsonl");
         p.reply(command, { cancelled: false });
       });
       if (mode === "raced") await expect(p.connection.forkSession(request)).rejects.toThrow("different session");
