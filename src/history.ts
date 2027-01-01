@@ -3,6 +3,7 @@ import { lstat, open, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, resolve } from "node:path";
 import type { SessionNotification } from "@agentclientprotocol/sdk";
 import { z } from "zod";
+import { historyPhase } from "./message-phase.js";
 import { turns, verifyCut } from "./cuts.js";
 import { isDeepStrictEqual } from "node:util";
 
@@ -203,7 +204,7 @@ export function historyUpdates(file: string, entries: Entry[]): Update[] {
       const value = text.safeParse(block);
       if (value.success) {
         updates.push({ sessionUpdate: role === "user" ? "user_message_chunk" : "agent_message_chunk",
-          content: value.data, messageId: row.id });
+          content: value.data, messageId: row.id, ...historyPhase(row.message, block) });
       } else if (role === "user") {
         const inline = image.safeParse(block);
         if (inline.success) updates.push({ sessionUpdate: "user_message_chunk", content: inline.data, messageId: row.id });

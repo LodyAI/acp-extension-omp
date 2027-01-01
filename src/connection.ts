@@ -3,6 +3,7 @@ import type * as acp from "@agentclientprotocol/sdk";
 import { basename } from "node:path";
 import { z } from "zod";
 import { createPlanModeConfigOption, LODY_PLAN_MODE_CONFIG_ID } from "acp-extension-core";
+import { streamPhase } from "./message-phase.js";
 import { OmpPlanMode } from "./plan-mode.js";
 import { SessionUsageAccumulator, type LodyPromptSuggestion, type LodySessionActivityUpdate, type LodySubagentEvent, type SessionUsageUpdate } from "acp-extension-core";
 
@@ -1526,12 +1527,14 @@ export class OmpRpcConnection {
         ? "\n\n"
         : "";
     if (messageKey !== undefined) active.textMessageKey = messageKey;
+    const phase = streamPhase(frame);
     this.enqueueNotification(() =>
       this.host.update({
         sessionId,
         update: {
           sessionUpdate: "agent_message_chunk",
           content: { type: "text", text: separator + parsed.data.assistantMessageEvent.delta },
+          ...phase,
         },
       })
     );

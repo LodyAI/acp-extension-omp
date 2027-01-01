@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { streamPhase } from "./message-phase.js";
 import { isAbsolute } from "node:path";
 import type { SessionNotification } from "@agentclientprotocol/sdk";
 import { LodySubagentEmitter, type LodySubagentEvent, type LodySubagentSupport, type LodySubagentProgress } from "acp-extension-core";
@@ -304,6 +305,7 @@ export class OmpSubagents {
       const parsed = delta.safeParse(event);
       if (parsed.success) this.deliver(this.events.output(id, {
         sessionUpdate: "agent_message_chunk", content: { type: "text", text: parsed.data.assistantMessageEvent.delta },
+        ...streamPhase(event),
       }));
       return;
     }
