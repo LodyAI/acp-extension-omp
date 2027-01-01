@@ -1,3 +1,7 @@
+import { RpcFrames } from "./frames.js";
+
+const negotiationId = "omp-protocol-2";
+
 export type OmpStream = {
   writable: WritableStream<Uint8Array>;
   readable: ReadableStream<Uint8Array>;
@@ -12,6 +16,7 @@ const requireCommand = new Set([
 ]);
 
 type Pending = {
+  issued: boolean;
   command: string;
   resolve(value: unknown, exact: boolean): void;
   reject(error: Error): void;
@@ -21,6 +26,9 @@ type Pending = {
 export class OmpRpcTransport {
   private readonly writer: WritableStreamDefaultWriter<Uint8Array>;
   private readonly pending = new Map<string, Pending>();
+  private readonly frames = new RpcFrames(negotiationId);
+  private negotiation?: { timer: NodeJS.Timeout; writes: (() => void)[] };
+  private partialTimer?: NodeJS.Timeout;
   private sequence = 0;
   private failure: Error | undefined;
 
@@ -61,13 +69,22 @@ export class OmpRpcTransport {
     onResponse?: (data: unknown, exact: boolean) => void,
   ): Promise<unknown> {
     this.assertOpen();
+    // Prompts require an established session. Never let an abort pass an unsent prompt.
+    if (this.negotiation && type === "prompt") throw new Error("OMP RPC session is not ready");
     return new Promise<unknown>((resolve, reject) => {
       // Capture the exact wire position before the next event in this JSONL batch.
-      this.pending.set(id, { command: type, reject, onError, resolve: (data, exact) => {
+      const entry: Pending = { issued: false, command: type, reject, onError, resolve: (data, exact) => {
         try { onResponse?.(data, exact); resolve(data); }
         catch (error) { reject(error); }
-      } });
-      void this.send({ id, type, ...fields }).catch((error: unknown) => this.fail(error));
+      } };
+      this.pending.set(id, entry);
+      const write = () => {
+        if (this.pending.get(id) !== entry) return; // The optional snapshot may have expired.
+        entry.issued = true;
+        void this.send({ id, type, ...fields }).catch((error: unknown) => this.fail(error));
+      };
+      if (this.negotiation && type !== "abort" && type !== "abort_and_restore_queue") this.negotiation.writes.push(write);
+      else write();
     });
   }
 
@@ -87,6 +104,10 @@ export class OmpRpcTransport {
 
   private fail(error: unknown): void {
     if (this.failure) return;
+    this.frames.discard();
+    clearTimeout(this.partialTimer);
+    clearTimeout(this.negotiation?.timer);
+    this.negotiation = undefined;
     const message =
       error instanceof Error &&
       ["OMP RPC connection closed", "OMP RPC stream closed"].includes(error.message)
@@ -103,23 +124,23 @@ export class OmpRpcTransport {
 
   private async read(readable: ReadableStream<Uint8Array>): Promise<void> {
     const reader = readable.getReader();
-    const decoder = new TextDecoder();
-    let buffered = "";
     try {
       for (;;) {
         const { done, value } = await reader.read();
+        if (this.failure) return;
         if (done) break;
-        buffered += decoder.decode(value, { stream: true });
-        for (;;) {
-          const separator = buffered.indexOf("\n");
-          if (separator < 0) break;
-          const line = buffered.slice(0, separator);
-          buffered = buffered.slice(separator + 1);
-          if (!line) continue;
-          this.handle(JSON.parse(line) as Record<string, unknown>);
+        for (const frame of this.frames.read(value)) {
+          clearTimeout(this.partialTimer);
+          this.partialTimer = undefined;
+          this.handle(frame);
+          if (this.failure) return;
+        }
+        // Deadline covers the whole logical frame. Additional bytes cannot extend it.
+        if (this.frames.incomplete && !this.partialTimer) {
+          this.partialTimer = setTimeout(() => this.fail(new Error("Incomplete OMP frame")), 30_000);
         }
       }
-      if (buffered.trim()) this.handle(JSON.parse(buffered) as Record<string, unknown>);
+      this.frames.end();
       this.fail(new Error("OMP RPC stream closed"));
     } catch (error) {
       this.fail(error);
@@ -129,9 +150,26 @@ export class OmpRpcTransport {
   }
 
   private handle(frame: Record<string, unknown>): void {
+    if (frame.type === "ready" && this.frames.negotiating) {
+      // Preserve synchronous ready delivery and the ability to answer a blocking startup dialog.
+      // OMP can still be running startup hooks after ready. Match its own RPC client's command deadline.
+      const timer = setTimeout(() => this.fail(new Error("Incomplete OMP negotiation")), 30_000);
+      this.negotiation = { timer, writes: [] };
+      void this.send({ id: negotiationId, type: "negotiate_protocol", protocolVersion: 2 }).catch((error) => this.fail(error));
+    }
+    if (frame.type === "response" && frame.id === negotiationId) {
+      // RpcFrames verified the exact ACK before decoding the very next line in this batch.
+      const active = this.negotiation;
+      if (!active) throw new Error("Unexpected OMP protocol response");
+      this.negotiation = undefined;
+      clearTimeout(active.timer);
+      for (const write of active.writes) write();
+      return;
+    }
     if (frame.type === "response" && typeof frame.id === "string") {
       const pending = this.pending.get(frame.id);
       if (!pending) return;
+      if (!pending.issued) throw new Error("Premature OMP response");
       this.pending.delete(frame.id);
       const matches = frame.command === pending.command ||
         (frame.command === undefined && !requireCommand.has(pending.command));
