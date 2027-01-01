@@ -7,6 +7,10 @@ import { constants, tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { Duplex, PassThrough } from "node:stream";
 import { ndJsonStream } from "@agentclientprotocol/sdk";
+import {
+  LODY_EXTENSION_METHODS as methods, type LodyClientExtensionCapabilities,
+  type LodyExtensionCapabilities, type LodyExtensionRequestMap,
+} from "acp-extension-core";
 import type * as acp from "@agentclientprotocol/sdk";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import packageJson from "../package.json" with { type: "json" };
@@ -96,7 +100,7 @@ async function fakeOmp(
   if (mode === "missing") return directory;
   const executable = join(directory, "omp");
   const sessionFile = mode === "mcp-session" || mode === "model-config" || mode === "title-control" ? join(directory, "native-session.jsonl")
-    : mode === "fork-session" ? join(directory, "source-session.jsonl") : "/tmp/fake-omp-session.jsonl";
+    : mode === "fork-session" ? join(directory, "source-session.jsonl") : join(tmpdir(), "fake-omp-session.jsonl");
   const forkFile = join(directory, "native fork 精确.jsonl");
   if (mode === "mcp-session" || mode === "model-config" || mode === "title-control" || (mode === "fork-session" && forkCase !== "source-missing")) {
     await writeFile(sessionFile, forkCase === "source-empty" ? "" : '{"type":"session","id":"synthetic-source"}\n');
@@ -402,7 +406,7 @@ function answerRpc(stdin: PassThrough, stdout: PassThrough): void {
       const command = JSON.parse(buffered.slice(0, separator)) as { id: string; type: string };
       buffered = buffered.slice(separator + 1);
       const data = command.type === "get_state"
-        ? { sessionFile: "/tmp/fake-omp-session.jsonl", model: { provider: "fixture", id: "model", name: "Fixture" } }
+        ? { sessionFile: join(tmpdir(), "fake-omp-session.jsonl"), model: { provider: "fixture", id: "model", name: "Fixture" } }
         : command.type === "get_available_models" ? { models: [modelCatalog[0]] } : {};
       stdout.write(`${JSON.stringify({ type: "response", id: command.id, success: true, data })}\n`);
     }
@@ -799,6 +803,28 @@ describe.skipIf(process.platform === "win32")("Core title-marker archive over AC
     return { client, capability, state, log, target, commands, writes, pending: pending.promise, respond: () => respond(true) };
   }
 
+  it("keeps each Core capability conditional while supporting the whole set on a paired, negotiated client", async () => {
+    const { client, commands, writes } = await fixture();
+    try {
+      const offered = {
+        promptSuggestions: { version: 1 }, subagentEvents: { version: 1 },
+        elicitation: { version: 1, answerNotes: true }, mcpApps: { version: 1 },
+      } satisfies Required<LodyClientExtensionCapabilities>;
+      const response = await client.request<acp.InitializeResponse>("initialize", {
+        protocolVersion: 1, clientCapabilities: { _meta: { lody: offered } },
+      });
+      const all = {
+        ...commonLody, worktreeProject: { version: 1 }, mcpApps: { version: 1 },
+        sessionArchive: { version: 1, mode: "title-marker" },
+      } satisfies Record<keyof LodyExtensionCapabilities, unknown>;
+      expect(response.agentCapabilities?._meta?.lody).toEqual(all);
+      expect(response.agentCapabilities?.mcpCapabilities).toEqual({ acp: true });
+      expect(response.agentCapabilities).not.toHaveProperty("loadSession");
+      expect(commands).toEqual(["get_state"]);
+      expect(writes).toEqual([]);
+    } finally { await client.close(); }
+  });
+
   it("never starts an archive process or enables either method by default", async () => {
     vi.stubEnv("ACP_OMP_ARCHIVE", undefined);
     let launched = false;
@@ -912,6 +938,34 @@ describe.skipIf(process.platform === "win32")("Core title-marker archive over AC
 });
 
 describe("Core extensions over ACP", () => {
+  it("routes each Core request through its own admission checks before starting a default runtime", async () => {
+    vi.stubEnv("ACP_OMP_ARCHIVE", undefined);
+    let started = false;
+    const client = harness(() => { started = true; throw new Error("unexpected OMP launch"); });
+    try {
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+      const expected = {
+        [methods.sessionArchive]: -32600, [methods.sessionUnarchive]: -32600,
+        [methods.mcpAppsLoad]: -32600, [methods.mcpAppsResourceRead]: -32600, [methods.mcpAppsToolCall]: -32600,
+        [methods.subagentsList]: -32602, [methods.subagentsCancel]: -32602, [methods.subagentsOutput]: -32602,
+        [methods.sessionHistoryRead]: -32602, [methods.sessionGoal]: -32602,
+        [methods.sessionSteer]: { outcome: "failed" }, [methods.rateLimitsGet]: { rateLimits: [] },
+      } satisfies { [K in keyof LodyExtensionRequestMap]: number | LodyExtensionRequestMap[K]["result"] };
+      for (const [method, result] of Object.entries(expected)) {
+        const reply = client.request(method, {});
+        if (typeof result === "number") await expect(reply).rejects.toMatchObject({ code: result });
+        else await expect(reply).resolves.toEqual(result);
+      }
+      for (const sessionId of ["relative.jsonl", join(process.cwd(), "invalid\0name.jsonl")]) {
+        await expect(client.request(methods.sessionHistoryRead, { sessionId })).rejects.toMatchObject({ code: -32602 });
+      }
+      for (const method of ["_lody/unsupported", "__proto__", "constructor", methods.sessionUsageUpdate]) {
+        await expect(client.request(method, {})).rejects.toMatchObject({ code: -32601 });
+      }
+      expect(started).toBe(false);
+    } finally { await client.close(); vi.unstubAllEnvs(); }
+  });
+
   it.each([undefined, 1, 2])("negotiates prompt suggestions with client version %s", async (version) => {
     const directory = await fakeOmp("model-config", "success", "suggestions");
     const previousPath = process.env.PATH;
@@ -1149,7 +1203,7 @@ describe("015 model config ACP consumer", () => {
     { configId: "other", value: "fixture/model" },
     { configId: "model", value: "not-listed/model" },
     { configId: "model", value: true, type: "boolean" },
-    { sessionId: "/tmp/unprepared-model-session.jsonl", configId: "model", value: "fixture/model" },
+    { sessionId: join(tmpdir(), "unprepared-model-session.jsonl"), configId: "model", value: "fixture/model" },
   ])("rejects an unlisted config choice before native mutation: $configId/$value", async (choice) => {
     const directory = await fakeOmp("model-config");
     const previousPath = process.env.PATH;
@@ -1326,6 +1380,53 @@ describe("015 model config ACP consumer", () => {
 });
 
 describe("OMP ACP server lifecycle", () => {
+  it("rejects relative paths before launching OMP for any session entry", async () => {
+    const spawnProcess = vi.fn(() => { throw new Error("unexpected launch"); });
+    const client = harness(spawnProcess);
+    try {
+      for (const method of ["session/new", "session/load", "session/resume", "session/fork"]) {
+        for (const cwd of [".", "sibling", "../other", "", tmpdir() + "\0suffix"]) {
+          await expect(client.request(method, { cwd, sessionId: join(tmpdir(), "active.jsonl"), mcpServers: [] }))
+            .rejects.toMatchObject({ code: -32602 });
+        }
+        if (method !== "session/new") {
+          await expect(client.request(method, { cwd: tmpdir(), sessionId: "relative.jsonl", mcpServers: [] }))
+            .rejects.toMatchObject({ code: -32602 });
+        }
+      }
+      expect(spawnProcess).not.toHaveBeenCalled();
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("keeps the active session usable after invalid ACP paths or unsupported input", async () => {
+    const directory = await fakeOmp("mcp-session");
+    const previousPath = process.env.PATH;
+    process.env.PATH = [directory, dirname(process.execPath)].join(delimiter);
+    const client = harness(syntheticSpawn(directory));
+    try {
+      const { sessionId } = await client.request<acp.NewSessionResponse>("session/new", { cwd: directory, mcpServers: [] });
+      const log = join(directory, "rpc-commands.jsonl");
+      const before = await readFile(log, "utf8");
+      await expect(client.request("session/new", { cwd: ".", mcpServers: [] })).rejects.toMatchObject({ code: -32602 });
+      await expect(client.request("session/resume", { cwd: directory, sessionId: "./other", mcpServers: [] }))
+        .rejects.toMatchObject({ code: -32602 });
+      await expect(client.request("session/prompt", {
+        sessionId, prompt: [
+          { type: "text", text: "do not submit" },
+          { type: "audio", data: "AQID", mimeType: "audio/wav" },
+        ],
+      })).rejects.toMatchObject({ code: -32602 });
+      expect(await readFile(log, "utf8")).toBe(before);
+      await expect(client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "still usable" }] }))
+        .resolves.toEqual({ stopReason: "end_turn" });
+    } finally {
+      restorePath(previousPath);
+      await client.close();
+    }
+  });
+
   it("launches OMP with only the supported RPC arguments", async () => {
     const directory = await fakeOmp("serve");
     const previousPath = process.env.PATH;
@@ -1356,7 +1457,7 @@ describe("OMP ACP server lifecycle", () => {
         "session/new",
         RPC_TIMEOUT_MS
       );
-      expect(session.sessionId).toBe("/tmp/fake-omp-session.jsonl");
+      expect(session.sessionId).toBe(join(tmpdir(), "fake-omp-session.jsonl"));
     } finally {
       restorePath(previousPath);
       await client.close();

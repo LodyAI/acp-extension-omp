@@ -4,11 +4,14 @@ import { writeSync } from "node:fs";
 import { constants } from "node:os";
 import { Duplex, Readable, Writable } from "node:stream";
 import { AgentSideConnection, RequestError, type Agent, type ClientCapabilities, type Stream } from "@agentclientprotocol/sdk";
-import { LODY_EXTENSION_METHODS, supportsLodyPromptSuggestions, supportsLodySubagentEvents, type LodyExtensionCapabilities } from "acp-extension-core";
+import {
+  LODY_EXTENSION_METHODS as methods, supportsLodyPromptSuggestions, supportsLodySubagentEvents,
+  type LodyExtensionCapabilities, type LodyExtensionNotificationMap, type LodyExtensionRequestHandlers,
+} from "acp-extension-core";
 import { supportsApps, loadApp, readApp, callApp } from "./mcp-transport.js";
 import { limitsRequest } from "./rate-limits.js";
 import { projectSupported } from "./project.js";
-import { ArchiveChannel, archiveRequest } from "./archive.js";
+import { ArchiveChannel, archiveRequest, type ArchiveAction } from "./archive.js";
 import { historyRequest } from "./history.js";
 import { cancelRequest, listRequest, outputRequest } from "./subagents.js";
 import { steeringCapability, steerRequest } from "./steering.js";
@@ -16,7 +19,7 @@ import { formHost } from "./elicitation.js";
 import { goalCapability, goalRequest } from "./goals.js";
 import packageJson from "../package.json" with { type: "json" };
 
-import { OmpRpcConnection } from "./connection.js";
+import { isAbsolutePath, OmpRpcConnection } from "./connection.js";
 
 const SHUTDOWN_GRACE_MS = 1_000;
 const SHUTDOWN_POLL_MS = 25;
@@ -247,8 +250,25 @@ export function serve(stream: Stream, options: ServeOptions) {
   });
 
   const connection = new AgentSideConnection((client): Agent => {
-    const get = async (directory?: string) => {
+    const send = <K extends keyof LodyExtensionNotificationMap>(method: K) =>
+      (value: LodyExtensionNotificationMap[K]) => client.extNotification(method, value);
+    const notifications = {
+      [methods.sessionUsageUpdate]: send(methods.sessionUsageUpdate),
+      [methods.rateLimitsUpdate]: send(methods.rateLimitsUpdate),
+      [methods.sessionSteerApplied]: send(methods.sessionSteerApplied),
+      [methods.sessionActivityUpdate]: send(methods.sessionActivityUpdate),
+      [methods.sessionPromptSuggestion]: send(methods.sessionPromptSuggestion),
+      [methods.subagentEvent]: send(methods.subagentEvent),
+    } satisfies { [K in keyof LodyExtensionNotificationMap]: (value: LodyExtensionNotificationMap[K]) => Promise<void> };
+
+    const get = async (directory?: string, sessionFile?: string) => {
       if (closing) throw new Error("ACP connection closed");
+      if (directory !== undefined && !isAbsolutePath(directory)) {
+        throw RequestError.invalidParams(undefined, "Expected an absolute working directory");
+      }
+      if (sessionFile !== undefined && !isAbsolutePath(sessionFile)) {
+        throw RequestError.invalidParams(undefined, "Expected an absolute OMP session file");
+      }
       if (runtime) {
         if (directory && directory !== cwd) {
           throw RequestError.invalidRequest(undefined, "Use another ACP connection for a different working directory");
@@ -289,19 +309,88 @@ export function serve(stream: Stream, options: ServeOptions) {
             client.request("elicitation/create", request, { cancellationSignal })),
           permission: (request, cancellationSignal) =>
             client.request("session/request_permission", request, { cancellationSignal }),
-          usage: (usage) => client.extNotification(LODY_EXTENSION_METHODS.sessionUsageUpdate, usage),
-          rateLimits: (value) => client.extNotification(LODY_EXTENSION_METHODS.rateLimitsUpdate, value),
-          steerApplied: (value) => client.extNotification(LODY_EXTENSION_METHODS.sessionSteerApplied, value),
-          activity: (level) => client.extNotification(LODY_EXTENSION_METHODS.sessionActivityUpdate, level),
-          suggestion: supportsLodyPromptSuggestions(capabilities)
-            ? (value) => client.extNotification(LODY_EXTENSION_METHODS.sessionPromptSuggestion, value) : undefined,
-          subagentEvent: supportsLodySubagentEvents(capabilities)
-            ? (event) => client.extNotification(LODY_EXTENSION_METHODS.subagentEvent, event) : undefined,
+          usage: notifications[methods.sessionUsageUpdate],
+          rateLimits: notifications[methods.rateLimitsUpdate],
+          steerApplied: notifications[methods.sessionSteerApplied],
+          activity: notifications[methods.sessionActivityUpdate],
+          suggestion: supportsLodyPromptSuggestions(capabilities) ? notifications[methods.sessionPromptSuggestion] : undefined,
+          subagentEvent: supportsLodySubagentEvents(capabilities) ? notifications[methods.subagentEvent] : undefined,
           failure: abortParent,
         }
       );
       return runtime;
     };
+    const changeArchive = async (action: ArchiveAction, params: unknown) => {
+      if (!runtime || !archive?.identity) throw RequestError.invalidRequest();
+      const request = archiveRequest.safeParse(params);
+      if (!request.success) throw RequestError.invalidParams();
+      try { return await runtime.archive(archive, action, request.data); }
+      catch { throw RequestError.invalidRequest(undefined, "OMP could not confirm the archive change"); }
+    };
+    const withApp = async <T>(operation: (owner: OmpRpcConnection) => Promise<T>) => {
+      if (!supportsApps(capabilities)) throw RequestError.invalidRequest();
+      if (!runtime) throw RequestError.invalidParams();
+      try { return await operation(runtime); }
+      catch { throw RequestError.invalidParams(); }
+    };
+
+    // Keep the SDK boundary untrusted. Core checks the complete method set and response
+    // types, while each handler still validates its own wire payload and negotiated scope.
+    const requests = {
+      [methods.sessionArchive]: (params: unknown) => changeArchive("archive", params),
+      [methods.sessionUnarchive]: (params: unknown) => changeArchive("unarchive", params),
+      [methods.mcpAppsLoad]: (params: unknown) => withApp(async (owner) => {
+        const request = loadApp.parse(params);
+        return owner.mcpApps(request.sessionId).load(request);
+      }),
+      [methods.mcpAppsResourceRead]: (params: unknown) => withApp(async (owner) => {
+        const request = readApp.parse(params);
+        return owner.mcpApps(request.sessionId).read(request);
+      }),
+      [methods.mcpAppsToolCall]: (params: unknown) => withApp(async (owner) => {
+        const request = callApp.parse(params);
+        return owner.mcpApps(request.sessionId).call(request);
+      }),
+      [methods.rateLimitsGet]: async (params: unknown) => {
+        const request = limitsRequest.safeParse(params);
+        if (!request.success) throw RequestError.invalidParams();
+        // Without an observed OMP lane there is nothing to query. Do not pin cwd.
+        return runtime ? runtime.getRateLimits(request.data) : { rateLimits: [] };
+      },
+      [methods.sessionSteer]: async (params: unknown) => {
+        const request = steerRequest.safeParse(params);
+        if (!request.success || !runtime) return { outcome: "failed" };
+        return runtime.steer(request.data);
+      },
+      [methods.sessionHistoryRead]: async (params: unknown) => {
+        const request = historyRequest.safeParse(params);
+        if (!request.success) throw RequestError.invalidParams();
+        const directory = cwd ?? process.cwd();
+        return (await get(directory, request.data.sessionId)).readHistory(request.data, directory);
+      },
+      [methods.subagentsList]: async (params: unknown) => {
+        const request = listRequest.safeParse(params);
+        if (!request.success) throw RequestError.invalidParams();
+        return (await get()).subagentControls(request.data.sessionId).list(request.data);
+      },
+      [methods.subagentsCancel]: async (params: unknown) => {
+        const request = cancelRequest.safeParse(params);
+        if (!request.success) throw RequestError.invalidParams();
+        return (await get()).subagentControls(request.data.sessionId).cancel(request.data);
+      },
+      [methods.subagentsOutput]: async (params: unknown) => {
+        const request = outputRequest.safeParse(params);
+        if (!request.success) throw RequestError.invalidParams();
+        return (await get()).subagentControls(request.data.sessionId).output(request.data);
+      },
+      [methods.sessionGoal]: async (params: unknown) => {
+        const request = goalRequest.safeParse(params);
+        if (!request.success) throw RequestError.invalidParams();
+        return (await get()).controlGoal(request.data);
+      },
+    } satisfies Required<LodyExtensionRequestHandlers>;
+    const accepts = (name: string): name is keyof typeof requests => Object.hasOwn(requests, name);
+
     return {
       initialize: async (request) => {
         capabilities ??= request.clientCapabilities ?? {};
@@ -333,71 +422,8 @@ export function serve(stream: Stream, options: ServeOptions) {
         };
       },
       extMethod: async (method, params) => {
-        if (method === LODY_EXTENSION_METHODS.sessionArchive || method === LODY_EXTENSION_METHODS.sessionUnarchive) {
-          if (!runtime || !archive?.identity) throw RequestError.invalidRequest();
-          const request = archiveRequest.safeParse(params);
-          if (!request.success) throw RequestError.invalidParams();
-          try {
-            return await runtime.archive(archive, method === LODY_EXTENSION_METHODS.sessionArchive ? "archive" : "unarchive", request.data);
-          } catch { throw RequestError.invalidRequest(undefined, "OMP could not confirm the archive change"); }
-        }
-        if (method === LODY_EXTENSION_METHODS.mcpAppsLoad || method === LODY_EXTENSION_METHODS.mcpAppsResourceRead ||
-          method === LODY_EXTENSION_METHODS.mcpAppsToolCall) {
-          if (!supportsApps(capabilities)) throw RequestError.invalidRequest();
-          if (!runtime) throw RequestError.invalidParams();
-          try {
-            if (method === LODY_EXTENSION_METHODS.mcpAppsLoad) {
-              const request = loadApp.parse(params);
-              return await runtime.mcpApps(request.sessionId).load(request);
-            }
-            if (method === LODY_EXTENSION_METHODS.mcpAppsResourceRead) {
-              const request = readApp.parse(params);
-              return await runtime.mcpApps(request.sessionId).read(request);
-            }
-            const request = callApp.parse(params);
-            return await runtime.mcpApps(request.sessionId).call(request);
-          } catch {
-            throw RequestError.invalidParams();
-          }
-        }
-        if (method === LODY_EXTENSION_METHODS.rateLimitsGet) {
-          const request = limitsRequest.safeParse(params);
-          if (!request.success) throw RequestError.invalidParams();
-          // Without an observed OMP lane there is nothing to query. Do not pin cwd.
-          return runtime ? runtime.getRateLimits(request.data) : { rateLimits: [] };
-        }
-        if (method === LODY_EXTENSION_METHODS.sessionSteer) {
-          const request = steerRequest.safeParse(params);
-          if (!request.success || !runtime) return { outcome: "failed" };
-          return runtime.steer(request.data);
-        }
-        if (method === LODY_EXTENSION_METHODS.sessionHistoryRead) {
-          const request = historyRequest.safeParse(params);
-          if (!request.success) throw RequestError.invalidParams();
-          const directory = cwd ?? process.cwd();
-          return (await get(directory)).readHistory(request.data, directory);
-        }
-        if (method === LODY_EXTENSION_METHODS.subagentsList) {
-          const request = listRequest.safeParse(params);
-          if (!request.success) throw RequestError.invalidParams();
-          return (await get()).subagentControls(request.data.sessionId).list(request.data);
-        }
-        if (method === LODY_EXTENSION_METHODS.subagentsCancel) {
-          const request = cancelRequest.safeParse(params);
-          if (!request.success) throw RequestError.invalidParams();
-          return (await get()).subagentControls(request.data.sessionId).cancel(request.data);
-        }
-        if (method === LODY_EXTENSION_METHODS.subagentsOutput) {
-          const request = outputRequest.safeParse(params);
-          if (!request.success) throw RequestError.invalidParams();
-          return (await get()).subagentControls(request.data.sessionId).output(request.data);
-        }
-        if (method === LODY_EXTENSION_METHODS.sessionGoal) {
-          const request = goalRequest.safeParse(params);
-          if (!request.success) throw RequestError.invalidParams();
-          return (await get()).controlGoal(request.data);
-        }
-        throw RequestError.methodNotFound(method);
+        if (!accepts(method)) throw RequestError.methodNotFound(method);
+        return requests[method](params);
       },
       authenticate: async () => {
         throw RequestError.invalidRequest(undefined, "Authenticate through OMP on the execution machine");
@@ -406,13 +432,13 @@ export function serve(stream: Stream, options: ServeOptions) {
         return (await get(request.cwd)).newSession(request);
       },
       resumeSession: async (request) => {
-        return (await get(request.cwd)).resumeSession(request);
+        return (await get(request.cwd, request.sessionId)).resumeSession(request);
       },
       loadSession: async (request) => {
-        return (await get(request.cwd)).loadSession(request);
+        return (await get(request.cwd, request.sessionId)).loadSession(request);
       },
       unstable_forkSession: async (request) => {
-        return (await get(request.cwd)).forkSession(request);
+        return (await get(request.cwd, request.sessionId)).forkSession(request);
       },
       setSessionConfigOption: async (request) => (await get()).setSessionConfigOption(request),
       prompt: async (request) => (await get()).prompt(request),

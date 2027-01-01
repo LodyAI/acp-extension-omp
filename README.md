@@ -11,13 +11,14 @@ does not bundle OMP, inspect credentials, or persist user session data.
 运行记录见 `TESTING.md`。
 `npm run check` 中的合成回归测试不使用 OMP，
 也不与任何证据行绑定；其中一项 stdout-EOF 用例和八项适配器进程用例
-仅在 POSIX 上运行，在 Windows 上跳过。不修改任何生产环境的
+以及依赖本地文件身份与匿名管道的用例仅在 POSIX 上运行，在 Windows 上跳过。不修改任何生产环境的
 运行时清单。
 
 发布前，必须通过稳定版本矩阵（Release 1 的平台范围只有 macOS arm64，其他系统未验证、不声称支持）、
 独立维护者审核、可复现的运行时归档、公开校验和回读以及 Lody
-端到端验收。这些门禁记录在 `TESTING.md` 和
-`RELEASE.md` 中；已宣告 Lody usage、sessionTitle、promptSuggestions、rateLimits、compaction、goal、subagents、subagentEvents、tasks.background、tasks.scheduled、sessionActivity、steering、sessionHistory、forkAtTurn、可用平台上的 worktreeProject、协商后的 mcpApps、显式配对后的 sessionArchive、resume、fork 和图片能力，load 能力宣告仍保持禁用。
+端到端验收。这些门禁记录在 `TESTING.md` 和 `RELEASE.md` 中。
+[Core 0.4.0 接口表](COMPATIBILITY.md) 列出每项能力的启用条件和对应 PR。
+当前入口使用 ACP v1，宣告 resume、fork 和图片，标准 load 能力宣告仍保持禁用。
 
 改这个仓库的 agent 先读 `AGENTS.md`。能力与发布边界仍以 `README.md`、
 `COMPATIBILITY.md`、`TESTING.md`、`RELEASE.md`、`MIGRATION.md` 为准；
@@ -44,6 +45,10 @@ Lody → acp-extension-omp → 用户安装的 omp --mode rpc
 ```
 
 ## V1 contract
+
+新建、加载、恢复与分叉要求绝对工作目录。指定原生会话时也须传绝对文件路径。
+相对路径在启动或切换前返回 `-32602`，不改变活动身份。OMP 返回的相对文件名不能成为会话 ID。
+Windows 路径需含完整的盘符根或 UNC 根。合法原值原样保留。这项检查不证明工作区授权。
 
 The implementation currently contains the translation paths for ACP
 `newSession`, `prompt`, `cancel`, `loadSession`, `resumeSession`,
@@ -162,7 +167,8 @@ Core `plan_mode`。四个入口接受 `configOptionValues.plan_mode`，运行时
 `data`／`mimeType`，支持 image-only；不读取 `uri`、不添加模型／MIME／编码
 预判。`resource_link` 按块顺序翻译成一段文字 `<name>: <uri>`，和其他文字一样拼接；
 适配器不读取链接内容、不校验 scheme，`file://` URI 保持宿主给的百分号编码。
-含 `audio` 或 `resource` 等未支持内容块时整请求拒绝；原生拒绝不重试纯文字。
+会话身份与空闲检查通过后，含 `audio` 或 `resource` 等未支持内容块的整条请求返回 `-32602`。
+原生拒绝后不重试纯文字。
 
 运行中的文本插入使用 `_lody/session/steer`，沿用本次提示的配置和生命周期。
 客户端为每次插入提供唯一 `steerId`。只支持同一流式根回合中的一条并发请求。
@@ -252,6 +258,12 @@ version alone.
 The adapter launches only `omp --mode rpc`. OMP diagnostics go to stderr; ACP
 and OMP RPC traffic remain separate. Transport failure and child-process exit
 fail the ACP connection rather than synthesizing a successful prompt result.
+
+计量仅取终端 assistant 消息。`usage.tokensMissing: true` 时跳过整条计量，保留以后用实测值补报的机会。
+总数能证明推理包含在输出内时，先从普通输出中扣除推理分项，再交给 Core。
+首次没有总数的旧帧沿用原有分项。后续补报省略总数时沿用该消息已核实的口径。
+对已上报的同一消息，若修正要求下调任一分项，保留上一组计数，仍可补报费用。
+这可能少计暂时无法表达的增量。缺少原生标记时无法可靠区分未知用量与零。
 
 ACP 文本、用量、配置、标题或改名确认通知发送失败时，适配器立即关闭 RPC／ACP 连接并回收 OMP，
 不等待 prompt ACK 或 native terminal；缓慢但成功的通知仍按顺序排空。

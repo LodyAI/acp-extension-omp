@@ -33,6 +33,49 @@ Node version, operating system, adapter commit, Core version, test profile name
 (non-secret), and pass/fail result. Do not record environment dumps, tokens,
 headers, cookies, model prompts, or raw provider responses.
 
+## 022 第一步的原版 RPC 反例
+
+在没有凭据的一次性环境中选择已经校验、绝对路径指向的官方可执行文件。以下命令只用于 POSIX。
+从仓库根目录运行。它不下载 OMP，不改用户配置，不需要安装插件或应用补丁。
+
+```sh
+npm ci --ignore-scripts
+npm run probe:stock -- /absolute/path/to/omp
+```
+
+`scripts/stock-preflight.mjs` 构造临时工作区、HOME 和本机回环模型，复用适配器的 RPC 传输。
+每次只运行一个 OMP。中断试验会强制结束探针自己创建的进程组，再重开同一文件并核验原生 ID。
+排队、串行和重启对照会故意提交同文的合成输入。中断试验恢复后只查询，生产适配器不自动重发。
+工具调用完全由本地夹具产生。一次在审批中停止，另一次只允许与指定调用 ID、标题和单次批准选项
+完全匹配的 `sleep 0.6`。其他审批不放行。
+
+- `nativeQueue` 对比 ACK、原生队列、持久条目数和撤回结果。`serial` 在探针侧暂存同文提交，
+  取消前的两条须撤回，之后的两条须各完成一次。此实验不改变 V1 的忙时拒绝规则。
+- `interruptedInQueue` 和 `interruptedAfterInsert` 比较中断前后的用户条目以及是否自动请求模型。
+  `sameKey` 仅测试把额外的 `idempotencyKey` 透传给普通 RPC prompt。它不属于这里对照的官方 RPC 入参，
+  结果不能当作一次 ACP v2 端到端同键重试。无键场景另测。
+- `approvalAndWake` 核对前台结束后模型是否再次被调用、整场最终是否静默。
+  `commandAndMeter` 对比本地改名、缺用量和真实零。
+- 退出码 1 表示试验中断或观察前提不成立，2 表示采集完成且发现反例，3 表示当前样本没有发现反例但仍缺客户端等证据。
+  `unverified` 列出的项目没有得到证明。这个命令独立于 `npm run contract`，任何一种结果都不授权切换或发布。
+
+### 2026-12-29 的隔离验证
+
+下表对应适配器 [`638dd74`](https://github.com/LodyAI/acp-extension-omp/commit/638dd7447f0fe65d78ff131384806f84ae5fbe3f)
+的生产依赖安装包，macOS 27.2.1 arm64、Node 26.13.1、Core 0.1.8。使用 `contract`、每次独立的
+`lody-smoke-<pid>`、`probe` 配置，均无真实凭据。未改动历史矩阵的结论。
+
+| 官方 OMP | 可执行文件 SHA-256 | smoke | contract | 独立能力探针 |
+| --- | --- | --- | --- | --- |
+| 19.8.14 | `47c2af460568b8cab892eae098e7580044b381178ff5e7bf6176e1ae2679dc8d` | 通过 | 通过 | 活动源会话的第二连接 fork 返回 -32603 |
+| 19.8.13 | `8dfd0cd24d568823218873d1f7ddc5b27f1b26c3484face2d0dbd36efca4d516` | 通过 | 通过 | 同上 |
+
+新建、续聊、收到首段后取消、随后再发及重启恢复另以原版 Lody `d529a100` 的 TS AgentClient
+和 Rust StdioAcpSession 测试。四组共 16 次完成、4 次取消。每个客户端都从同一文件恢复，
+本机模型收到先前对话。输入 10、总输出 5（含推理 2）时客户端收到普通输出 3、推理 2。
+这里只验证自定义 ACP 客户端和本机模拟模型。没有运行完整界面、真实云账或原生 V2 联测。
+旧能力探针在 fork 失败后没有执行其余步骤，不能据此认定 19.8.x 支持整个能力集合。
+
 ## CI 与手动 contract 门禁
 
 - `.github/workflows/ci.yml` 在 Ubuntu、Windows、macOS × Node 22.14.0／23.6.0
@@ -563,6 +606,36 @@ Core 0.4.0、临时 `fixture` profile 和本机合成模型复现。两版官方
 六个合成 503 以及原生重试，共八个本机模型请求。只对照事件类别、次序、状态和尝试号。
 固定时序的连接测试覆盖结果早到、同批与异步迟到、两秒上限、身份和跨轮隔离、
 并发、取消、断连及通知失败。测试不要求在真实运行中强制事件重排。
+
+### Core 0.4.0 整合验证（2027-01-01）
+
+使用适配器 [`763ca7a`](https://github.com/LodyAI/acp-extension-omp/commit/763ca7aff406ba734905daeb6cd11b173cd39896)
+的干净导出，含 #45 至 #49、#50 至 #75。macOS 27.2.1 arm64、Node 24.22.1、npm 11.19.1。
+各运行使用独立临时 HOME 及 `lody-smoke-<pid>`、`contract`、`probe`、`stock-probe`
+或 `fixture` profile。只连接本机合成模型。两次构建的 dist 清单和包字节均一致。
+测试包 125,986 字节，SHA-256 `4902f03cf29b963d102dc06e615f0d4d1836ec528f7532f1f9db12807d933195`。
+该摘要对应上述提交的验证包，文档更新也会改变归档字节。白名单 59 个文件，归档示例不在包内。
+
+| 官方 macOS arm64 OMP | 可执行文件 SHA-256 | 已安装包 smoke / contract | 原能力探针 | 原版 RPC 对照 |
+| --- | --- | --- | --- | --- |
+| 19.9.1 | `a4653c878286426d75613f17f7892c5012c99b59ff10eed4fb3712443b6a0a7f` | 通过 / 通过 | `session/fork` 返回 `-32603` | `blocked`，退出码 2 |
+| 19.9.0 | `6e0f56d78081aedd269e9fe80fa2e21b8729c9a175b21eba3071db4ff8c451eb` | 通过 / 通过 | 同上 | 同上 |
+
+独立能力探针要求第二进程对仍持有的源文件分叉。在有租约时拒绝，原用例保留为失败。
+另以一次性回环夹具对每版各跑 27 组补充场景，全部通过。持有连接空闲时直接分叉，
+模型在同一请求中收到源历史、可解码图片和资源链接文字。分支提示未改动源文件，
+恢复源文件继续提示也未改动分支。另核对源文件释放后分叉、按轮切点、历史、目标、
+审批和表单、子代理、后台与定时登记、插入与撤回、真实重试、大帧、生成图片和可选归档。
+MCP Apps 使用模拟 ACP 宿主。真实限额窗口为空，非空内容由合成回归覆盖。
+
+另用 [Lody `39eaeb047b`](https://github.com/LodyAI/lody/tree/39eaeb047b3d4fc4abd1cbd4a00bab361ee27981)
+的 TypeScript v1 协议驱动和 Rust `StdioAcpSession` 连接相同安装包。
+两个客户端各在两版 OMP 上核对新建、续聊、收到正文后取消、取消后继续、精确恢复和按轮分叉。
+共 20 次正常完成、4 次取消。核对活动状态、按模型累计、重启后新计量范围和分叉历史。
+TypeScript 驱动解析了当前组合的 14 项默认能力，并验证回放不会重新计费。
+这组测试没有协商 MCP Apps 或启用归档，没有运行完整应用。
+原版 RPC 对照仍存在确认早于持久写入、无法可靠按键恢复和缺用量无法区分等反例，
+继续使用 ACP v1。未验证正式发布、生产模型和跨平台真实二进制。
 
 ## Remaining gates
 

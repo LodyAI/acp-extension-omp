@@ -5,11 +5,11 @@ import type { OmpHost } from "../src/connection.js";
 import type { DialogHost } from "../src/dialogs.js";
 import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type * as acp from "@agentclientprotocol/sdk";
 import type { SessionUsageUpdate } from "acp-extension-core";
-import { OmpRpcConnection } from "../src/connection.js";
+import { isAbsolutePath, OmpRpcConnection } from "../src/connection.js";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -66,7 +66,7 @@ function peer(dialogs: DialogHost & Pick<OmpHost, "activity" | "subagentEvent" |
     },
   });
   const state: Peer["state"] = {
-    sessionFile: "/tmp/omp-session.jsonl",
+    sessionFile: join(tmpdir(), "omp-session.jsonl"),
     sessionId: "native-omp-session",
     thinkingLevel: "high",
     model: { provider: "fixture", id: "model", name: "Fixture" },
@@ -606,7 +606,7 @@ describe("OMP RPC connection", () => {
         f.app().read({ ...f.scope, uri: "ui://card/index" }) : f.app().call({ ...f.scope, name: "edit" });
       const rejected = expect(pending).rejects.toThrow();
       await waiting.promise;
-      f.p.state.sessionFile = "/moved";
+      f.p.state.sessionFile = join(tmpdir(), "moved.jsonl");
       f.p.state.sessionId = "different";
       response.resolve(complete(kind === "resource" ? { contents: [{ uri: "ui://card/index", text: "private" }] }
         : { content: [{ type: "text", text: "private" }] }));
@@ -868,7 +868,7 @@ describe("OMP RPC connection", () => {
         { type: "image", data: "AAEC", mimeType: "image/png" },
         unsupported,
       ],
-    })).rejects.toThrow();
+    })).rejects.toMatchObject({ code: -32602 });
     expect(p.received.filter((value) => value.type === "prompt")).toEqual([]);
     expect(p.updates).toEqual([]);
     await expect(p.connection.prompt({
@@ -1168,7 +1168,7 @@ describe("OMP RPC connection", () => {
         expect(taskRows(p)).toHaveLength(1);
         await open();
         expect(taskRows(p)).toEqual([only, only]);
-        p.state.sessionFile = "/tmp/other.jsonl";
+        p.state.sessionFile = join(tmpdir(), "other.jsonl");
         p.state.sessionId = "other";
         await open();
         const next = taskRows(p)[2];
@@ -1418,7 +1418,7 @@ describe("OMP RPC connection", () => {
       p.onCommand("get_entries", (c) => {
         if (mode === "drift") p.state.sessionId = "changed";
         if (mode === "lost ID") delete p.state.sessionId;
-        if (mode === "file") p.state.sessionFile = "/changed";
+        if (mode === "file") p.state.sessionFile = join(tmpdir(), "changed.jsonl");
         if (mode === "busy") p.setState((command) => p.reply(command, { ...p.state, isSettled: true, isStreaming: true }));
         if (mode === "unsettled") p.setState((command) => p.reply(command, { ...p.state, isSettled: false }));
         if (mode === "command" || mode === "refused") p.emit({ type: "response", id: c.id, success: mode !== "refused", data: valid });
@@ -2297,7 +2297,7 @@ describe("OMP RPC connection", () => {
         } else {
           await p.connection.newSession(create);
         }
-        p.state.sessionFile = "/tmp/next.jsonl";
+        p.state.sessionFile = join(tmpdir(), "next.jsonl");
         p.state.sessionId = "next";
         await p.connection.newSession(create);
       }
@@ -2916,7 +2916,7 @@ describe("OMP RPC connection", () => {
 
     it.each(["sessionId", "sessionFile"])("rejects and retires a changed native %s before writing", async (key) => {
       const f = await open();
-      f.p.setState((c) => f.p.reply(c, { ...f.p.state, ...state, [key]: "/tmp/foreign" }));
+      f.p.setState((c) => f.p.reply(c, { ...f.p.state, ...state, [key]: key === "sessionFile" ? join(tmpdir(), "foreign.jsonl") : "foreign" }));
       await expect(f.submit()).resolves.toEqual({ outcome: "failed" });
       await expect(f.parent).rejects.toThrow("closed");
       expect(f.p.received.some((c) => c.streamingBehavior)).toBe(false);
@@ -3125,7 +3125,7 @@ describe("OMP RPC connection", () => {
       });
       p.emitBatch([begin, tool("a", "bash"), job("a", "bash", "j", "running", true)]);
       await received.promise;
-      p.state.sessionFile = "/tmp/another.jsonl";
+      p.state.sessionFile = join(tmpdir(), "another.jsonl");
       p.state.sessionId = "another";
       p.setState((c) => p.reply(c, { ...p.state, isStreaming: true, isCompacting: true }));
       await p.connection.newSession({ cwd: "/work", mcpServers: [] });
@@ -3155,7 +3155,7 @@ describe("OMP RPC connection", () => {
       let calls = 0;
       p.setState((c) => {
         if (++calls === 1) return p.reply(c, p.state);
-        p.emitBatch([{ type: "response", command: c.type, id: c.id, success: true, data: { ...p.state, sessionFile: "/tmp/foreign.jsonl" } },
+        p.emitBatch([{ type: "response", command: c.type, id: c.id, success: true, data: { ...p.state, sessionFile: join(tmpdir(), "foreign.jsonl") } },
           begin, tool("a", "bash"), job("a", "bash", "one", "running", true),
           tool("earlier"), job("earlier", "task", "root", "running", true)]);
       });
@@ -3721,7 +3721,7 @@ describe("OMP RPC connection", () => {
       if (change === "file") roster[0].sessionFile = "/tmp/other.jsonl";
       if (change === "empty") roster.length = 0;
       if (change === "duplicate") roster.push(roster[0]);
-      if (change === "state") p.setState((c) => p.reply(c, { ...p.state, sessionFile: "/other" }));
+      if (change === "state") p.setState((c) => p.reply(c, { ...p.state, sessionFile: join(tmpdir(), "other.jsonl") }));
       if (change === "terminal") p.onCommand("get_subagents", (c) => p.emitBatch([
         { type: "response", command: c.type, success: true, id: c.id, data: { subagents: roster } },
         lifecycle("completed"),
@@ -4695,7 +4695,7 @@ describe("OMP RPC connection", () => {
       const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
       p.setPrompt((command) => p.reply(command, { agentInvoked: false }));
       await p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "/compact handoff" }] });
-      p.state.sessionFile = "/tmp/new-session.jsonl";
+      p.state.sessionFile = join(tmpdir(), "new-session.jsonl");
       const next = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
       await p.connection.prompt({ sessionId: next.sessionId, prompt: [{ type: "text", text: "/compactly" }] });
       p.emitBatch([manual, { type: "manual_compaction_end", aborted: false, skipped: true }]);
@@ -5944,7 +5944,7 @@ describe("OMP RPC connection", () => {
         else p.reply(command, { held: [], unknown: [] });
       });
       p.setSessionChange((command) => {
-        if (mode === "raced") p.state.sessionFile = "/different";
+        if (mode === "raced") p.state.sessionFile = join(tmpdir(), "different.jsonl");
         p.reply(command, { cancelled: false });
       });
       if (mode === "raced") await expect(p.connection.forkSession(request)).rejects.toThrow("different session");
@@ -6778,6 +6778,161 @@ describe("OMP RPC connection", () => {
     await expect(prompt).resolves.toEqual({ stopReason: "end_turn" });
   });
 
+  it.each(["messageId", "responseId"] as const)("keeps missing usage out of the %s ledger until a measured zero arrives", async (key) => {
+    const p = peer();
+    peers.push(p);
+    const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+    const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+    const end = (usage: object) => ({
+      type: "message_end", ...(key === "messageId" ? { messageId: "zero" } : {}),
+      message: { role: "assistant", responseId: "alias", provider: "fixture", model: "meter", usage },
+    });
+    p.setPrompt((command) => p.emitBatch([
+      { type: "response", id: command.id, command: "prompt", success: true },
+      end({ ...zero, tokensMissing: true, cost: { total: 0 } }),
+      end({ ...zero, tokensMissing: true, input: 99, cost: { total: 1 } }),
+      end({ ...zero, tokensMissing: false, cost: {} }),
+      end({ ...zero }),
+      { type: "prompt_result", id: command.id, status: "completed", sessionSettled: true },
+    ]));
+    await p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "meter" }] });
+    expect(p.usages).toHaveLength(1);
+    const row = p.usages[0]!.modelUsage!["fixture/meter"]!;
+    expect(row).toMatchObject({ inputTokens: 0, outputTokens: 0 });
+    expect(row).not.toHaveProperty("costUSD");
+    expect(p.usages[0]!.delta?.usage).not.toHaveProperty("costUSD");
+  });
+
+  it("counts reasoning once when native totals already include it, keeping cache and legacy buckets intact", async () => {
+    const p = peer();
+    peers.push(p);
+    const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+    const end = (messageId: string, fields: object) => ({
+      type: "message_end", messageId,
+      message: { role: "assistant", provider: "fixture", model: messageId, usage: {
+        input: 4, output: 10, reasoningTokens: 8, cacheRead: 2, cacheWrite: 1, ...fields,
+      } },
+    });
+    p.setPrompt((command) => p.emitBatch([
+      { type: "response", id: command.id, command: "prompt", success: true },
+      end("included", { totalTokens: 17 }),
+      end("included", { totalTokens: 17 }),
+      end("separate", { totalTokens: 25 }),
+      end("legacy", {}),
+      end("impossible", { totalTokens: 17, reasoningTokens: 11 }),
+      { type: "prompt_result", id: command.id, status: "completed", sessionSettled: true },
+    ]));
+    await p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "usage" }] });
+    expect(p.usages).toHaveLength(3);
+    for (const row of [p.usages[0].usage, p.usages[0].delta?.usage, p.usages[2].modelUsage?.["fixture/included"]]) {
+      expect(row).toMatchObject({
+        inputTokens: 4, outputTokens: 2, reasoningOutputTokens: 8, cacheReadInputTokens: 2, cacheCreationInputTokens: 1,
+      });
+    }
+    for (const model of ["separate", "legacy"]) {
+      expect(p.usages[2].modelUsage?.["fixture/" + model]).toMatchObject({ outputTokens: 10, reasoningOutputTokens: 8 });
+    }
+  });
+
+  it.each([true, false])("does not add late reasoning detail across aliases (initial total present: %s)", async (initialTotal) => {
+    const p = peer();
+    peers.push(p);
+    const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+    const end = (output: number, fields: object, legacy = false) => ({
+      type: "message_end", ...(legacy ? {} : { messageId: "one" }),
+      message: { role: "assistant", provider: "fixture", model: "meter", responseId: "alias", usage: {
+        input: 0, output, totalTokens: output, cacheRead: 0, cacheWrite: 0, ...fields,
+      } },
+    });
+    p.setPrompt((command) => p.emitBatch([
+      { type: "response", id: command.id, command: "prompt", success: true },
+      end(5, initialTotal ? {} : { totalTokens: undefined }),
+      end(5, { reasoningTokens: 3 }),
+      end(5, { reasoningTokens: 3, totalTokens: undefined, cost: { total: 0.25 } }, true),
+      end(10, { reasoningTokens: 3 }),
+      end(10, {}, true),
+      end(10, { reasoningTokens: 8 }),
+      { type: "prompt_result", id: command.id, status: "completed", sessionSettled: true },
+    ]));
+    await p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "corrections" }] });
+    const combined = (row: SessionUsageUpdate["usage"]) => row.outputTokens + (row.reasoningOutputTokens ?? 0);
+    expect(p.usages.map((update) => combined(update.modelUsage!["fixture/meter"]))).toEqual([5, 5, 10]);
+    expect(p.usages.map((update) => combined(update.delta!.usage))).toEqual([5, 0, 5]);
+    expect(p.usages[0].usage).not.toHaveProperty("costUSD");
+    expect(p.usages[1].usage.costUSD).toBe(0.25);
+  });
+
+  it.each([
+    { name: "late cost without total", first: { output: 5, reasoningTokens: 3, totalTokens: 5 },
+      second: { output: 5, reasoningTokens: 3 }, later: { output: 8, reasoningTokens: 3, totalTokens: 8 } },
+    { name: "cache read reclassification", first: { input: 5, totalTokens: 5 },
+      second: { input: 2, cacheRead: 3, totalTokens: 5 }, later: { input: 5, cacheRead: 3, totalTokens: 8 } },
+    { name: "cache write reclassification", first: { cacheRead: 5, totalTokens: 5 },
+      second: { cacheRead: 4, cacheWrite: 2, totalTokens: 6 }, later: { cacheRead: 6, cacheWrite: 2, totalTokens: 8 } },
+  ])("never bills the same token twice on $name", async ({ first, second, later }) => {
+    const p = peer();
+    peers.push(p);
+    const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+    const end = (counts: object, withCost = false) => ({
+      type: "message_end", ...(withCost ? {} : { messageId: "top" }),
+      message: { role: "assistant", provider: "fixture", model: "meter", responseId: "alias", usage: {
+        input: 0, output: 0, cacheRead: 0, cacheWrite: 0, ...counts, ...(withCost ? { cost: { total: 0.5 } } : {}),
+      } },
+    });
+    p.setPrompt((command) => p.emitBatch([
+      { type: "response", id: command.id, command: "prompt", success: true },
+      end(first), end(second, true), end(second, true), end(later),
+      { type: "prompt_result", id: command.id, status: "completed", sessionSettled: true },
+    ]));
+    await p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "usage" }] });
+    const sum = (row: SessionUsageUpdate["usage"]) => row.inputTokens + row.cacheReadInputTokens
+      + (row.cacheCreationInputTokens ?? 0) + row.outputTokens + (row.reasoningOutputTokens ?? 0);
+    expect(p.usages.map((event) => sum(event.modelUsage!["fixture/meter"]))).toEqual([5, 5, 8]);
+    expect(p.usages.map((event) => sum(event.delta!.usage))).toEqual([5, 0, 3]);
+    expect(p.usages[1].usage.costUSD).toBe(0.5);
+  });
+
+  it("does not combine distinct provider/model pairs with the same display key", async () => {
+    const p = peer();
+    peers.push(p);
+    const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+    const end = (messageId: string, provider: string, model: string, output: number) => ({
+      type: "message_end", messageId, message: { role: "assistant", provider, model,
+        usage: { input: 0, output, cacheRead: 0, cacheWrite: 0, totalTokens: output } },
+    });
+    p.setPrompt((command) => p.emitBatch([
+      { type: "response", id: command.id, command: "prompt", success: true },
+      end("first", "org/a", "b", 5),
+      end("first", "org", "a/b", 12),
+      end("second", "org", "a/b", 9),
+      end("third", "org/a", "b", 2),
+      { type: "prompt_result", id: command.id, status: "completed", sessionSettled: true },
+    ]));
+    await p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "attribution" }] });
+    expect(p.usages.map((event) => event.modelUsage?.["org/a/b"].outputTokens)).toEqual([5, 7]);
+  });
+
+  it("does not let a frame with no reasoning detail change an established disjoint layout", async () => {
+    const p = peer();
+    peers.push(p);
+    const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+    const end = (output: number, details: object) => ({
+      type: "message_end", messageId: "one",
+      message: { role: "assistant", provider: "fixture", model: "meter",
+        usage: { input: 0, output, cacheRead: 0, cacheWrite: 0, ...details } },
+    });
+    p.setPrompt((command) => p.emitBatch([
+      { type: "response", id: command.id, command: "prompt", success: true },
+      end(2, { reasoningTokens: 3, totalTokens: 5 }),
+      end(2, { totalTokens: 2 }),
+      end(3, { reasoningTokens: 4, cost: { total: 0.25 } }),
+      { type: "prompt_result", id: command.id, status: "completed", sessionSettled: true },
+    ]));
+    await p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "usage" }] });
+    expect(p.usages).toHaveLength(2);
+    expect(p.usages[1].usage).toMatchObject({ outputTokens: 3, reasoningOutputTokens: 4, costUSD: 0.25 });
+  });
+
   it("accounts each OMP message id once without inventing a missing cost", async () => {
     const p = peer();
     peers.push(p);
@@ -6874,7 +7029,7 @@ describe("OMP RPC connection", () => {
         ]);
       });
       await p.connection.prompt({ sessionId: first.sessionId, prompt: [{ type: "text", text: "first" }] });
-      p.state.sessionFile = "/tmp/replacement-generation.jsonl";
+      p.state.sessionFile = join(tmpdir(), "replacement-generation.jsonl");
       p.state.sessionId = "replacement-native-id";
       const current = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
       if (origin === "idle") {
@@ -6973,7 +7128,7 @@ describe("OMP RPC connection", () => {
     await started.promise;
     await p.connection.cancel({ sessionId: first.sessionId });
     await expect(pending).resolves.toEqual({ stopReason: "cancelled" });
-    p.state.sessionFile = "/tmp/after-cancel.jsonl";
+    p.state.sessionFile = join(tmpdir(), "after-cancel.jsonl");
     const current = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
     p.setPrompt((command) => {
       p.emitBatch([
@@ -7353,7 +7508,7 @@ describe("OMP RPC connection", () => {
     const p = peer();
     peers.push(p);
     const previous = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    p.state.sessionFile = "/tmp/other.jsonl";
+    p.state.sessionFile = join(tmpdir(), "other.jsonl");
     const directory = await mkdtemp(join(tmpdir(), "omp-session-test-"));
     directories.push(directory);
     const expected = join(directory, "expected.jsonl");
@@ -7363,6 +7518,30 @@ describe("OMP RPC connection", () => {
     ).rejects.toThrow("different session");
     await expect(p.connection.prompt({ sessionId: previous.sessionId, prompt: [{ type: "text", text: "old identity" }] }))
       .rejects.toThrow("identity");
+  });
+
+  it("requires a drive or complete UNC root for Windows identities", () => {
+    for (const value of [
+      "/tmp/x", "\\folder\\x", "C:relative", "\\\\server", "\\\\?\\UNC\\server", "\\\\?\\C:relative", "\\\\.\\pipe\\name",
+    ]) {
+      expect(isAbsolutePath(value, win32)).toBe(false);
+    }
+    for (const value of [
+      "C:/folder/x", "C:\\x", "\\\\server\\share\\x", "\\\\?\\C:\\folder\\x", "\\\\?\\UNC\\host\\share\\x",
+    ]) {
+      expect(isAbsolutePath(value, win32)).toBe(true);
+    }
+  });
+
+  it("does not export a relative native identity or adopt it for later prompts", async () => {
+    const p = peer();
+    peers.push(p);
+    p.state.sessionFile = "native-relative.jsonl";
+    await expect(p.connection.newSession({ cwd: "/work", mcpServers: [] })).rejects.toThrow();
+    await expect(p.connection.prompt({
+      sessionId: p.state.sessionFile, prompt: [{ type: "text", text: "unverified" }],
+    })).rejects.toThrow("identity");
+    expect(p.received.some((command) => command.type === "prompt")).toBe(false);
   });
 
   it("rejects a missing native session instead of creating an empty replacement", async () => {
@@ -8892,7 +9071,7 @@ describe("018 startup session model", () => {
         } else {
           const selected = p.models[1]!;
           if (failure !== "model") p.state.model = selected;
-          if (failure === "identity") p.state.sessionFile = "/tmp/different-startup-session.jsonl";
+          if (failure === "identity") p.state.sessionFile = join(tmpdir(), "different-startup-session.jsonl");
           p.reply(command, failure === "response" ? p.models[0] : selected);
         }
       });
