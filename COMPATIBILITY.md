@@ -87,6 +87,10 @@ Windows 不提供该文件路径。只接受当前 profile 和项目下、标准
 上游不支持按票据条件撤回。查看后若外部扩展并发排队，可能一并被取回。
 同一连接内重复 ID 不重发，重启后无法恢复投递证明。
 
+助手阶段取自 OMP 的 `openai-responses` 与 `openai-codex-responses` 文本块 v1 签名。
+仅使用当前块。若增量缺少索引、签名证据冲突、原生阶段仅在输出完成时补上、
+值为 `partial_answer` 或供应商使用其他编码，已发文本不补标。
+
 计划选项要求 ACP 的 `session.configOptions.boolean`、OMP ready、唯一的内建 plan、
 原生文件与 ID 和布尔 planModeEnabled。19.9.0、19.9.1 的命令经过原生输入钩子，
 没有独立 setter。收到非本地响应、工作事件、控制超时或回读不符时关闭连接。

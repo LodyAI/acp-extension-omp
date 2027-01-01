@@ -430,6 +430,67 @@ describe("OMP RPC connection", () => {
     });
   });
 
+  const phasedText = (phase: string, text = "visible", id = "private-id") => ({
+    type: "text", text, textSignature: JSON.stringify({ v: 1, id, phase }),
+  });
+  const phaseMessage = (content: unknown[], api = "openai-responses") => ({ role: "assistant", api, content });
+  const phaseFrame = (message: unknown, contentIndex: unknown, delta: string, partial: unknown = message) => ({
+    type: "message_update", messageId: "reply", message,
+    assistantMessageEvent: { type: "text_delta", contentIndex, delta, partial },
+  });
+
+  it.each(["openai-responses", "openai-codex-responses"])("projects each %s delta from its own block", async (api) => {
+    const p = peer();
+    peers.push(p);
+    const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+    const message = phaseMessage([phasedText("commentary", "interim"), { type: "thinking", thinking: "private" },
+      phasedText("final_answer", "final", "different-id"), phasedText("partial_answer", "other")], api);
+    p.setPrompt((c) => {
+      p.reply(c, { agentInvoked: true });
+      const first = phaseFrame(message, 0, "inter");
+      p.emitBatch([{ ...first, assistantMessageEvent: { ...first.assistantMessageEvent, partial: undefined } },
+        phaseFrame(message, 0, "im"),
+        phaseFrame(message, 2, "final"), phaseFrame(message, 3, "other"),
+        { type: "prompt_result", id: c.id, status: "completed", sessionSettled: true, agentInvoked: true }]);
+    });
+    await p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "hello" }] });
+    expect(p.updates.map(({ update }) => update)).toEqual(["inter", "im", "final", "other"].map((text, i) => ({
+      sessionUpdate: "agent_message_chunk", content: { type: "text", text },
+      ...(i < 3 ? { _meta: { lody: { messagePhase: i === 2 ? "final_answer" : "commentary" } } } : {}),
+    })));
+  });
+
+  it("preserves text without inventing phases from incomplete or conflicting evidence", async () => {
+    const p = peer();
+    peers.push(p);
+    const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+    const block = phasedText("commentary");
+    const msg = phaseMessage([block]);
+    const frames = [
+      ...[null, {}, "not-json", " ", "{}", JSON.stringify({ v: 2, phase: "commentary", id: "x" }),
+        JSON.stringify({ v: 1, phase: "commentary", id: " " }), phasedText("unknown").textSignature,
+        phasedText("final_answer", "example", "x".repeat(8192)).textSignature].map((textSignature) =>
+        phaseFrame(phaseMessage([{ ...block, textSignature }]), 0, "visible")),
+      ...[undefined, "0", -1, 0.25, 1].map((index) => phaseFrame(msg, index, "visible")),
+      ...["user", "toolResult"].map((role) => phaseFrame({ ...msg, role }, 0, "visible")),
+      phaseFrame({ ...msg, api: "openai-completions" }, 0, "visible"),
+      phaseFrame(phaseMessage([{ ...block, type: "other" }]), 0, "visible"),
+      phaseFrame(msg, 0, "visible", null),
+      phaseFrame(msg, 0, "visible", { ...msg, role: "user" }),
+      phaseFrame(msg, 0, "visible", { ...msg, api: "openai-codex-responses" }),
+      phaseFrame(msg, 0, "visible", { ...msg, responseId: "other" }),
+      phaseFrame(msg, 0, "visible", phaseMessage([phasedText("final_answer")])),
+      phaseFrame(msg, 0, "visible", phaseMessage([phasedText("commentary", "visible", "other-id")])),
+    ];
+    p.setPrompt((c) => {
+      p.reply(c, {});
+      p.emitBatch([...frames, { type: "prompt_result", id: c.id, status: "completed", sessionSettled: true }]);
+    });
+    await p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "hello" }] });
+    expect(p.updates).toEqual(frames.map(() => ({ sessionId,
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "visible" } } })));
+  });
+
   it("separates text from consecutive assistant messages with a paragraph break", async () => {
     const p = peer();
     peers.push(p);
@@ -540,6 +601,23 @@ describe("OMP RPC connection", () => {
       expect(p.received.slice(from).map((c) => c.type)).toEqual(["get_state", "get_entries", "get_state"]);
       await expect(p.connection.readHistory({ sessionId: "/elsewhere" }, "/work")).rejects.toThrow("identity");
       await expect(p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "next" }] })).resolves.toEqual({ stopReason: "end_turn" });
+    });
+
+    it("projects history phases only on assistant text and never forwards signatures", async () => {
+      const { p, read } = await active();
+      const blocks = [phasedText("commentary", "comment"), phasedText("final_answer", "answer"),
+        phasedText("partial_answer", "other")];
+      const tagged = phaseMessage(blocks);
+      p.onCommand("get_entries", (c) => p.reply(c, { leafId: "a", entries: [
+        { ...user, message: { ...tagged, role: "user", content: [blocks[0]] } }, { ...response, message: tagged },
+      ] }));
+      await read();
+      expect(p.updates.map(({ update }) => update)).toEqual([
+        { sessionUpdate: "user_message_chunk", messageId: "u", content: { type: "text", text: "comment" } },
+        ...blocks.map(({ text }, index) => ({ sessionUpdate: "agent_message_chunk", messageId: "a",
+          content: { type: "text", text }, ...(index === 2 ? {} :
+            { _meta: { lody: { messagePhase: index === 0 ? "commentary" : "final_answer" } } }) })),
+      ]);
     });
 
     it("only projects verified inline content, public tools and matched results", async () => {
@@ -2257,6 +2335,20 @@ describe("OMP RPC connection", () => {
       const events: LodySubagentEvent[] = [];
       return { events, send: (event: LodySubagentEvent) => { events.push(event); } };
     };
+
+    it("keeps a child text phase on its negotiated run without leaking the provider signature", async () => {
+      const { events, send } = recordEvents();
+      const { p, finish, key } = await started(send);
+      const tagged = phaseMessage([phasedText("final_answer")]);
+      p.emitBatch([nested(phaseFrame(tagged, 0, "visible")), lifecycle("completed")]);
+      await finish();
+      const outputs = events.filter((e) => e.type === "output");
+      expect(outputs.every(isLodySubagentEvent)).toBe(true);
+      expect(outputs).toMatchObject([{ runId: key.taskId, update: { sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "visible" }, _meta: { lody: { messagePhase: "final_answer" } } } }]);
+      expect(JSON.stringify(outputs)).not.toContain("private-id");
+      expect(p.updates.some(({ update }) => update.sessionUpdate === "agent_message_chunk")).toBe(false);
+    });
 
     it("keeps negotiated snapshots, progress and child-only output on one opaque control run", async () => {
       const { events, send } = recordEvents();
@@ -4322,6 +4414,22 @@ describe("OMP RPC connection", () => {
         p.onCommand("get_entries", (c) => p.reply(c, { entries: full, leafId: "u1" }));
         await expect(p.connection.forkSession({ ...request, ...point(turnId) })).rejects.toThrow("branch");
         expect(p.received.some((c) => c.type === "fork")).toBe(false);
+      });
+
+      it("rejects a fork that silently changes only the public assistant phase", async () => {
+        const { p, source, request } = await prepared();
+        await p.connection.readHistory(request, request.cwd);
+        const [turnId] = stamps(p);
+        p.onCommand("get_entries", (c) => {
+          const phase = p.state.sessionFile === source ? "commentary" : "final_answer";
+          p.reply(c, { entries: [first[0], message("a1", "u1", {
+            ...answer, ...phaseMessage([phasedText(phase, "first reply")]),
+          })], leafId: "a1" });
+        });
+        await p.connection.readHistory(request, request.cwd);
+        expect(stamps(p)).toEqual([turnId, turnId]);
+        await expect(p.connection.forkSession({ ...request, ...point(turnId) })).rejects.toThrow("history");
+        expect(p.received.find((c) => c.type === "fork")).toMatchObject({ entryId: "a1" });
       });
 
       it.each(["extra", "short", "replaced", "same native ID", "drift", "lost source"])(

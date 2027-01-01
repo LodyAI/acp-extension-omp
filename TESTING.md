@@ -490,6 +490,14 @@ macOS arm64、Node 24.22.1、官方 OMP 19.9.0、19.9.1，临时 HOME 和回环�
 全程只有独立的普通用户提示请求了一次模型。拦截、撤回命令、断流和并发使用合成夹具。
 未实测桌面选项和原生提案审阅。
 
+### 助手文本阶段开发验证（2027-01-01）
+
+官方 OMP 19.9.0、19.9.1，macOS arm64、Node 24.22.1、临时 HOME。
+本机合成 Responses 流在同一消息给出四个文本块，每块两次增量。
+实时、当前文件读取和关闭后冷读取均只在前两块传递 commentary、final_answer。
+partial_answer 和无阶段块保留原文。ACP 没有携带原始签名。每版一次回环生成。
+Codex 编码、子代理、冲突及分叉阶段错配使用合成 RPC，未实测外部供应商或 UI。
+
 ## Remaining gates
 
 The OMP 18.2.8 baseline real contract passed on macOS arm64 / Node 22.22.3

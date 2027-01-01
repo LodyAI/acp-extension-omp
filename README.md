@@ -119,6 +119,10 @@ Core `plan_mode`。四个入口接受 `configOptionValues.plan_mode`，运行时
 疑似凭据、分支和改名记录。用户明确设置
 `PI_NO_TITLE` 时关闭。自动标题只发给宿主，不触发模型请求，也不写入 OMP。
 
+有原生阶段标记时，助手文本按块携带 Core `_meta.lody.messagePhase`。
+实时回复、已协商的子运行文本与历史回放只使用 `commentary` 和 `final_answer`。
+其余文本照常发送，不附加阶段或原始签名。
+
 `prompt` 已翻译内联图片：保留文字的双换行拼接，按原顺序转发图片
 `data`／`mimeType`，支持 image-only；不读取 `uri`、不添加模型／MIME／编码
 预判。`resource_link` 按块顺序翻译成一段文字 `<name>: <uri>`，和其他文字一样拼接；
