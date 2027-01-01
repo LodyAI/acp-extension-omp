@@ -1,6 +1,6 @@
 import { basename } from "node:path";
 import { appendFile, link, mkdir, readFile, realpath, symlink, truncate } from "node:fs/promises";
-import { isLodySubagentEvent, type LodySteerRequest, type LodySessionActivityUpdate, type LodySessionMeta, type LodySubagentEvent } from "acp-extension-core";
+import { isLodySubagentEvent, type RateLimitsUpdate, type LodySteerRequest, type LodySessionActivityUpdate, type LodySessionMeta, type LodySubagentEvent } from "acp-extension-core";
 import type { OmpHost } from "../src/connection.js";
 import type { DialogHost } from "../src/dialogs.js";
 import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
@@ -54,7 +54,7 @@ type Peer = {
   exited: Promise<void>;
 };
 
-function peer(dialogs: DialogHost & Pick<OmpHost, "activity" | "subagentEvent" | "steerApplied"> = {}): Peer {
+function peer(dialogs: DialogHost & Pick<OmpHost, "activity" | "subagentEvent" | "steerApplied" | "rateLimits"> = {}): Peer {
   let output!: ReadableStreamDefaultController<Uint8Array>;
   let closed = false;
   const received: Record<string, unknown>[] = [];
@@ -723,6 +723,258 @@ describe("OMP RPC connection", () => {
         await expect(read(path)).rejects.toThrow(mode === "invalidated" ? "identity" : "history is unavailable");
         expect(p.updates).toEqual([]);
       });
+    });
+  });
+
+  describe("Core rate limits", () => {
+    type Frame = Record<string, unknown>;
+    const reached = { stage: "wrap_up", extraUsage: true };
+    const low = { stage: "low_priority", resetsAtSec: 2_000_000_000 };
+    const notice = { type: "notice", source: "anthropic-slow-mode", message: "private", level: "info" };
+    const create = { cwd: "/work", mcpServers: [] };
+    async function open(initial?: unknown, published?: (snapshot: RateLimitsUpdate) => void) {
+      const updates: RateLimitsUpdate[] = [];
+      const p = peer({ rateLimits: (value) => { updates.push(value); published?.(value); } });
+      peers.push(p);
+      p.state.model.provider = "anthropic";
+      const set = (usageLimit?: unknown) => p.setState((c) => p.reply(c, { ...p.state, usageLimit }));
+      set(initial);
+      const { sessionId } = await p.connection.newSession(create);
+      const query = () => p.connection.getRateLimits({});
+      const prompt = () => p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "fixture" }] });
+      return { p, set, sessionId, updates, query, prompt };
+    }
+
+    it.each([
+      [reached, null, undefined], [{ ...reached, extraUsage: false, resetsAtSec: 3 }, 3, undefined],
+      [low, low.resetsAtSec, undefined], [{ ...low, allowanceLeftPercent: 0 }, low.resetsAtSec, 100],
+      [{ ...low, allowanceLeftPercent: 100 }, low.resetsAtSec, 0],
+      [{ ...low, allowanceLeftPercent: 24.5, internal: "private" }, low.resetsAtSec, 75.5],
+    ] as const)("delivers every known quota window without inferring billing or duration %#", async (limit, resets, used) => {
+      const f = await open(limit);
+      const expected = {
+        fetchedAtEpochSeconds: expect.any(Number),
+        rateLimits: [{ limitId: "omp:anthropic:subscription", scope: { providerId: "anthropic" }, windows: [
+          { usedPercent: 100, windowDurationSeconds: null, resetsAtEpochSeconds: resets },
+          ...(used === undefined ? [] : [
+            { label: "low_priority", usedPercent: used, windowDurationSeconds: null, resetsAtEpochSeconds: null },
+          ]),
+        ] }],
+      };
+      expect(f.updates).toEqual([expected]);
+      await expect(f.query()).resolves.toEqual(expected);
+      expect(f.updates).toEqual([expected]);
+    });
+
+    it.each([null, {}, { stage: "wrap_up" }, { ...reached, resetsAtSec: 0 },
+      { ...reached, extraUsage: 1 }, { ...low, resetsAtSec: 0.5 }, { stage: "low_priority" },
+      { ...low, allowanceLeftPercent: -1 }, { ...low, allowanceLeftPercent: 101 }, { ...low, allowanceLeftPercent: "0" },
+      { stage: "error", accountId: "private" }])("does not silently clear malformed quota data %#", async (malformed) => {
+      const f = await open(reached);
+      f.set(malformed);
+      await expect(f.query()).rejects.toThrow("valid quota");
+      expect(f.updates).toHaveLength(1);
+      f.set();
+      await expect(f.query()).resolves.toEqual({ rateLimits: [] });
+      expect(f.updates).toEqual([expect.objectContaining({ rateLimits: [expect.anything()] }), { rateLimits: [] }]);
+    });
+
+    it("reports a change and a complete empty snapshot during autonomous work without leaking notice text", async () => {
+      const first = deferred<void>();
+      const cleared = deferred<void>();
+      const f = await open(undefined, (value) => (value.rateLimits.length ? first : cleared).resolve());
+      f.set(low);
+      f.p.emitBatch([{ ...notice, parentToolCallId: "child" }, { ...notice, sessionId: "other" }, notice]);
+      await first.promise;
+      f.set();
+      f.p.emit({ type: "session_settled" });
+      await cleared.promise;
+      expect(f.updates.map((item) => item.rateLimits.length)).toEqual([1, 0]);
+      expect(JSON.stringify(f.updates)).not.toContain("private");
+    });
+
+    it("coalesces notices and rereads changes that arrived during a slow refresh", async () => {
+      const done = deferred<void>();
+      const f = await open(undefined, (value) => {
+        if (value.rateLimits[0]?.windows.length === 2) done.resolve();
+      });
+      const read = deferred<Frame>();
+      f.p.setState((c) => read.resolve(c));
+      f.p.emitBatch([notice, notice, notice]);
+      const request = await read.promise;
+      f.set({ ...low, allowanceLeftPercent: 55 });
+      f.p.reply(request, { ...f.p.state, usageLimit: reached });
+      await done.promise;
+      expect(f.updates.map((u) => u.rateLimits[0]?.windows.map((w) => w.usedPercent))).toEqual([[100], [100, 45]]);
+    });
+
+    it.each(["query", "model-change", "notice"])(
+      "follows a session with no initial model when the first selection is observed through %s", async (event) => {
+        const published = deferred<RateLimitsUpdate>();
+        const p = peer({ rateLimits: published.resolve });
+        peers.push(p);
+        p.setState((c) => p.reply(c, { ...p.state, model: undefined }));
+        const { sessionId } = await p.connection.newSession(create);
+        await expect(p.connection.getRateLimits({ sessionId })).resolves.toEqual({ rateLimits: [] });
+        p.state.model.provider = "anthropic";
+        p.setState((c) => p.reply(c, { ...p.state, usageLimit: low }));
+        if (event === "query") {
+          const next = await p.connection.getRateLimits({ sessionId, modelId: "anthropic/model" });
+          expect(next.rateLimits[0].windows[0].usedPercent).toBe(100);
+        } else p.emit(event === "notice" ? notice : { type: "model_changed" });
+        const snapshot = await published.promise;
+        expect(snapshot.rateLimits[0].windows[0].resetsAtEpochSeconds).toBe(low.resetsAtSec);
+      },
+    );
+
+    it.each(["activation", "config"])(
+      "does not publish the superseded quota from a %s state response followed by a model change", async (when) => {
+        const updates: RateLimitsUpdate[] = [];
+        const delivered = deferred<void>();
+        const p = peer({ rateLimits: (value) => {
+          updates.push(value);
+          if (value.rateLimits[0]?.windows[0].resetsAtEpochSeconds === low.resetsAtSec) delivered.resolve();
+        } });
+        peers.push(p);
+        const sessionId = p.state.sessionFile;
+        if (when === "config") {
+          p.models[1].provider = "anthropic";
+          await p.connection.newSession(create);
+        } else p.state.model.provider = "anthropic";
+        let before = true;
+        p.setState((c) => {
+          if (before) {
+            before = false;
+            return p.reply(c, p.state);
+          }
+          p.emitBatch([
+            { type: "response", id: c.id, command: "get_state", success: true, data: { ...p.state, usageLimit: reached } },
+            { type: "model_changed", sessionId: p.state.sessionId },
+          ]);
+          p.state.model = p.models[when === "config" ? 0 : 1];
+          p.setState((next) => {
+            p.reply(next, p.state);
+            p.state.model = p.models[when === "config" ? 1 : 0];
+            p.setState((later) => p.reply(later, { ...p.state, usageLimit: low }));
+            p.emit(notice);
+          });
+        });
+        if (when === "config") {
+          await p.connection.setSessionConfigOption({ sessionId, configId: "model", value: "anthropic/family/x" });
+        } else await p.connection.newSession(create);
+        await delivered.promise;
+        expect(updates.map((u) => u.rateLimits[0]?.windows[0].resetsAtEpochSeconds)).toEqual([low.resetsAtSec]);
+      },
+    );
+
+    it.each(["activation", "config"])(
+      "observes a new provider even when model_changed immediately follows the %s snapshot", async (when) => {
+        const published = deferred<RateLimitsUpdate>();
+        const p = peer({ rateLimits: published.resolve });
+        peers.push(p);
+        p.models[2].provider = "anthropic";
+        if (when === "config") await p.connection.newSession(create);
+        let before = true;
+        p.setState((c) => {
+          if (before) {
+            before = false;
+            return p.reply(c, p.state);
+          }
+          p.emitBatch([
+            { type: "response", command: "get_state", success: true, id: c.id, data: p.state },
+            { type: "model_changed" },
+          ]);
+          p.state.model = p.models[2];
+          p.setState((next) => p.reply(next, { ...p.state, usageLimit: low }));
+        });
+        if (when === "config") {
+          await p.connection.setSessionConfigOption({ sessionId: p.state.sessionFile, configId: "model", value: "other/family/x" });
+        } else await p.connection.newSession(create);
+        const update = await published.promise;
+        expect(update.rateLimits[0].windows[0].resetsAtEpochSeconds).toBe(low.resetsAtSec);
+      },
+    );
+
+    it("invalidates a pre-change read and discovers a provider selected by OMP itself", async () => {
+      const change = deferred<void>();
+      const f = await open(undefined, (snapshot) => {
+        if (snapshot.rateLimits.length) change.resolve();
+      });
+      f.p.state.model = f.p.models[1];
+      await expect(f.query()).resolves.toEqual({ rateLimits: [] });
+      const read = deferred<Frame>();
+      f.p.setState((c) => read.resolve(c));
+      const old = f.query();
+      const request = await read.promise;
+      const stale = { ...f.p.state, usageLimit: reached };
+      f.p.state.model = f.p.models[0];
+      f.set(low);
+      f.p.emitBatch([{ type: "model_changed" }, { type: "response", id: request.id,
+        command: "get_state", success: true, data: stale }]);
+      await expect(old).rejects.toThrow("changed");
+      await change.promise;
+      expect(f.updates).toHaveLength(1);
+      expect(f.updates[0].rateLimits[0].windows[0].resetsAtEpochSeconds).toBe(low.resetsAtSec);
+    });
+
+    it.each(["session", "model"])("discards a previous %s read, even at an identical path", async (change) => {
+      const f = await open(reached);
+      const pending = deferred<Frame>();
+      f.p.setState((c) => pending.resolve(c));
+      const read = f.query();
+      const command = await pending.promise;
+      f.set();
+      if (change === "model") {
+        await f.p.connection.setSessionConfigOption({ sessionId: f.sessionId, configId: "model", value: "other/family/x" });
+      } else {
+        f.p.state.sessionId = "new";
+        await f.p.connection.newSession(create);
+      }
+      f.p.reply(command, { ...f.p.state, sessionId: "native-omp-session", usageLimit: low });
+      await expect(read).rejects.toThrow("changed");
+      await expect(f.query()).resolves.toEqual({ rateLimits: [] });
+      expect(f.updates.map((u) => u.rateLimits.length)).toEqual([1, 0]);
+      expect(f.p.failures).toEqual([]);
+    });
+
+    it("does not delay prompt settlement for a failed background read, or replace it with cached data", async () => {
+      const f = await open(reached);
+      const read = deferred<Frame>();
+      f.p.setState((c) => read.resolve(c));
+      await expect(f.prompt()).resolves.toEqual({ stopReason: "end_turn" });
+      const pending = await read.promise;
+      const again = f.query();
+      f.p.emit({ type: "response", command: pending.type, id: pending.id, success: false, error: "private" });
+      await expect(again).rejects.toThrow("RPC command failed");
+      expect(f.updates).toHaveLength(1);
+      f.set();
+      await expect(f.query()).resolves.toEqual({ rateLimits: [] });
+    });
+
+    it.each([
+      { sessionId: "other" }, { sessionFile: "other" },
+      { sessionFile: "other", sessionId: undefined }, { sessionId: "other", sessionFile: undefined },
+    ])("fails closed on any conflicting identity during a quota query %#", async (change) => {
+      const f = await open();
+      f.p.setState((c) => f.p.reply(c, { ...f.p.state, usageLimit: low, ...change }));
+      await expect(f.query()).rejects.toThrow("different session");
+      await expect(f.query()).rejects.toThrow("closed");
+      await expect(f.prompt()).rejects.toThrow();
+      expect(f.p.received.some((c) => c.type === "prompt")).toBe(false);
+      expect(f.updates).toEqual([]);
+    });
+
+    it("ignores private or unsupported provider data and cannot infer an account filter", async () => {
+      const f = await open();
+      f.p.state.model = f.p.models[1];
+      f.set({ ...low, accountId: "private" });
+      await expect(f.query()).resolves.toEqual({ rateLimits: [] });
+      await expect(f.p.connection.getRateLimits({ accountId: "private" })).resolves.toEqual({ rateLimits: [] });
+      expect(f.updates).toEqual([]);
+    });
+
+    it("rejects session activation when the initial quota notification cannot be delivered", async () => {
+      await expect(open(reached, () => { throw new Error("private"); })).rejects.toThrow("closed");
     });
   });
 

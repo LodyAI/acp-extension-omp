@@ -1,5 +1,6 @@
 {
   "usage": { "version": 1 },
+  "rateLimits": { "version": 1, "query": true },
   "compaction": { "version": 1 },
   "forkAtTurn": { "version": 1 },
   "sessionHistory": { "version": 1 },
