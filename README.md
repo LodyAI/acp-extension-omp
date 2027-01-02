@@ -70,7 +70,8 @@ Core 同名能力和 `mcpCapabilities.acp: true`。四个会话入口只使用 `
 的无状态 `mcp/message` 请求 2026-07-28 版 MCP。忽略 stdio（包括 `lody`）、
 HTTP 和 SSE 配置。宿主管理服务器、凭据和执行策略。适配器不启动 MCP 进程。
 
-仅将模型可见并声明 `ui://` 视图的工具注册到 OMP。根提示中的单次授权调用通过
+仅将模型可见并声明 `ui://` 视图的工具注册到 OMP。默认配置和 `always-ask` 均须
+核实原生工具开始事件、宿主调用和一次性批准。根提示中的单次授权调用通过
 `tool_call._meta.lody.mcpApp` 关联视图。只有当前会话的原始调用可用
 `_lody/mcp_apps/load` 取得输入和完整结果，完成前结果为 `null`。
 `_lody/mcp_apps/resource/read` 和 `_lody/mcp_apps/tool/call` 沿用原服务器，
