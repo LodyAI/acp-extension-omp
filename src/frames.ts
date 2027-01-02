@@ -1,6 +1,11 @@
 // Adapted from #27 (98a4106). Only OMP stdout changes framing. ACP negotiation is independent.
 export type Frame = Record<string, unknown> & { type: string };
 
+// Presence alone disqualifies a root event, even if the child identifier is malformed.
+export function isChildFrame(frame: Record<string, unknown>): boolean {
+  return "parentToolCallId" in frame || "subagentId" in frame || "parentTaskId" in frame;
+}
+
 const MAX_LINE = 1 << 20;
 const MAX_FRAME = 64 << 20;
 const MAX_PART = 256 << 10;

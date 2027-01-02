@@ -1,3 +1,4 @@
+import { isChildFrame } from "./frames.js";
 import type { RateLimitsGetRequest, RateLimitsSnapshot, RateLimitsUpdate, RateLimitWindow } from "acp-extension-core";
 import { z } from "zod";
 import type { OmpRpcTransport } from "./rpc-transport.js";
@@ -96,7 +97,7 @@ export class OmpRateLimits {
 
   event(frame: Record<string, unknown>, promptId?: string): void {
     const owner = this.preparing ?? this.selected;
-    if (!owner || "parentToolCallId" in frame || "subagentId" in frame || "parentTaskId" in frame ||
+    if (!owner || isChildFrame(frame) ||
       ("sessionFile" in frame && frame.sessionFile !== owner.sessionFile) ||
       ("sessionId" in frame && frame.sessionId !== owner.sessionId && frame.sessionId !== owner.sessionFile)) return;
     const changed = frame.type === "model_changed";

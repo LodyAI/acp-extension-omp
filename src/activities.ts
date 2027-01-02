@@ -5,23 +5,29 @@ import { z } from "zod";
 
 const action = z.enum(["context-full", "remote", "handoff", "shake", "spotlight", "smolscan", "snapcompact"]);
 const count = z.number().int().nonnegative();
+const promptId = z.string().min(1).optional();
 const compactionEnd = {
+  promptId,
   aborted: z.boolean(),
   skipped: z.boolean().optional(),
   errorMessage: z.string().optional(),
   result: z.object({ tokensBefore: count }).optional(),
 };
 export const activityFrame = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("auto_compaction_start"), action, reason: z.enum(["threshold", "overflow", "idle", "incomplete"]) }),
+  z.object({ type: z.literal("auto_compaction_start"), promptId, action, reason: z.enum(["threshold", "overflow", "idle", "incomplete"]) }),
   z.object({ type: z.literal("auto_compaction_end"), action, willRetry: z.boolean(), ...compactionEnd }),
-  z.object({ type: z.literal("manual_compaction_start"), mode: z.string().optional() }),
+  z.object({ type: z.literal("manual_compaction_start"), promptId, mode: z.string().optional() }),
   z.object({ type: z.literal("manual_compaction_end"), ...compactionEnd }),
   // Stock OMP emits fractional backoff jitter even though its table calls delayMs an integer.
   z.object({ type: z.literal("auto_retry_start"), attempt: count.positive(), maxAttempts: count, delayMs: z.number().nonnegative(), errorMessage: z.string() }),
   z.object({ type: z.literal("auto_retry_end"), attempt: count.positive(), success: z.boolean(), finalError: z.string().optional() }),
 ]);
 
-type ActivityKey = z.infer<typeof action> | "manual" | "retry";
+export type ActivityEvent = z.infer<typeof activityFrame>;
+type Retry = Extract<ActivityEvent, { type: "auto_retry_start" | "auto_retry_end" }>;
+
+export type CompactionKey = z.infer<typeof action> | "manual";
+type ActivityKey = CompactionKey | "retry";
 type Activity = { toolCallId: string; meta: LodyActivityMeta };
 
 /** One native sequence feeds both session activity and the prompt's tool notifications. */
@@ -29,10 +35,9 @@ export class OmpRetrySequence {
   private open?: { attempt: number; owner?: OmpActivities };
   private lost = false;
 
-  accept(frame: Record<string, unknown>, owner?: OmpActivities): boolean {
+  accept(event: Retry, owner?: OmpActivities): boolean {
     if (this.lost) return false;
-    const event = activityFrame.safeParse(frame).data;
-    if (event?.type === "auto_retry_start") {
+    if (event.type === "auto_retry_start") {
       // Attempt numbering can restart on model changes. Only a single end is emitted.
       if (this.open && this.open.owner !== owner) {
         this.abandon();
@@ -41,8 +46,7 @@ export class OmpRetrySequence {
       this.open = { owner, attempt: event.attempt };
       return true;
     }
-    if (event?.type !== "auto_retry_end" || !this.open ||
-      this.open.attempt !== event.attempt || this.open.owner !== owner) return false;
+    if (this.open?.attempt !== event.attempt || this.open.owner !== owner) return false;
     this.open = undefined;
     return true;
   }
@@ -61,14 +65,14 @@ export class OmpActivities {
   private settled = false;
   private late?: { done: Promise<void>; release(): void; lost(): void };
 
-  constructor(private readonly send: (update: acp.SessionNotification["update"]) => void) {}
+  constructor(
+    readonly promptId: string,
+    private readonly send: (update: acp.SessionNotification["update"]) => void,
+    readonly scope: "prompt" | "manual" = "prompt",
+  ) {}
 
-  accept(frame: Record<string, unknown>): void {
-    if (this.settled && !(this.late && frame.type === "auto_retry_end")) return;
-    if (typeof frame.type !== "string" || !/^(?:auto_retry|(?:auto|manual)_compaction)_/.test(frame.type)) return;
-    const parsed = activityFrame.safeParse(frame);
-    if (!parsed.success) return;
-    const event = parsed.data;
+  accept(event: ActivityEvent): void {
+    if (this.settled && !(this.late && event.type === "auto_retry_end")) return;
     switch (event.type) {
       case "auto_retry_start":
         return this.start("retry");
@@ -107,8 +111,7 @@ export class OmpActivities {
     this.settled = true;
     // OMP can persist retry annotations after the successful prompt has settled.
     if (onRetryLost && this.open.has("retry")) {
-      let resolve!: () => void;
-      const done = new Promise<void>((finish) => { resolve = finish; });
+      const { promise: done, resolve } = Promise.withResolvers<void>();
       const timer = setTimeout(() => this.interruptRetry(), 2_000);
       this.late = { done, release: () => { clearTimeout(timer); resolve(); }, lost: onRetryLost };
     }

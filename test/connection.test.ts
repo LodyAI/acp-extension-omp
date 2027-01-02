@@ -9,7 +9,8 @@ import { join, win32 } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type * as acp from "@agentclientprotocol/sdk";
 import type { SessionUsageUpdate } from "acp-extension-core";
-import { isAbsolutePath, OmpRpcConnection } from "../src/connection.js";
+import { isAbsolutePath } from "../src/state.js";
+import { OmpRpcConnection } from "../src/connection.js";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;

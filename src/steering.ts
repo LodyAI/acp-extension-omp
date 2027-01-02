@@ -1,3 +1,4 @@
+import { isChildFrame } from "./frames.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { LodySteerApplied, LodySteerRequest, LodySteerResponse, LodySteeringCapability } from "acp-extension-core";
 import { z } from "zod";
@@ -121,7 +122,7 @@ export class OmpSteering {
   observe(frame: Frame, reused: boolean): void {
     const item = this.pending;
     if (!item || item.phase === "publishing") return;
-    if ("parentToolCallId" in frame || "subagentId" in frame || "parentTaskId" in frame) return;
+    if (isChildFrame(frame)) return;
     if (frame.type === "agent_start" && item.phase === "restoring") return this.uncertain(item);
     if (frame.type === "agent_start" || frame.type === "agent_end" || frame.type === "session_settled") {
       return this.endRun();

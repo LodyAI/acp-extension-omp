@@ -1,17 +1,24 @@
+import { isChildFrame } from "./frames.js";
 import { realpath, stat } from "node:fs/promises";
 import type { ArchiveAction, ArchiveChannel } from "./archive.js";
 import type { LodySessionArchiveRequest, LodySessionArchiveResponse } from "acp-extension-core";
-import path from "node:path";
+import {
+  asState, isAbsolutePath, ompModelSchema, ompModelsSchema, reportedIdle, reportsWork, verifiedIdle,
+  type OmpModel, type OmpState,
+} from "./state.js";
 import { RequestError } from "@agentclientprotocol/sdk";
 import type * as acp from "@agentclientprotocol/sdk";
 import { basename } from "node:path";
 import { z } from "zod";
-import { createPlanModeConfigOption, LODY_PLAN_MODE_CONFIG_ID } from "acp-extension-core";
+import {
+  checkCurrentModel, modelCatalog, selectOption, sessionConfiguration, startupConfig, type SessionConfiguration, type Startup,
+} from "./configuration.js";
 import { OmpApps } from "./mcp-apps.js";
-import { servers, type McpRequest, type Server } from "./mcp-transport.js";
+import type { McpRequest } from "./mcp-transport.js";
 import { rootNoticeStart, runNotice } from "./notices.js";
 import { ImageSequence, hasImage } from "./images.js";
 import { streamPhase } from "./message-phase.js";
+import { agentEnd, assistantStatus, promptResult, type PromptStatus } from "./settlement.js";
 import { OmpPlanMode } from "./plan-mode.js";
 import { SessionUsageAccumulator, type LodyPromptSuggestion, type LodySessionActivityUpdate, type LodySubagentEvent, type SessionUsageUpdate } from "acp-extension-core";
 
@@ -49,63 +56,11 @@ export type OmpHost = DialogHost & {
   failure(error: Error): void;
 };
 
-const ompModelSchema = z.object({
-  provider: z.string().min(1),
-  id: z.string().min(1),
-  name: z.string().min(1),
-});
-const ompModelsSchema = z.object({ models: z.array(ompModelSchema) });
-
-const startupModelIdSchema = z.string().refine((value) => value.trim().length > 0);
-const startupSessionConfigSchema = z.object({
-  version: z.literal(1),
-  modelId: startupModelIdSchema.optional(),
-  configOptionValues: z.strictObject({
-    model: startupModelIdSchema.optional(),
-    [LODY_PLAN_MODE_CONFIG_ID]: z.boolean().optional(),
-  }).optional(),
-});
-
-type Startup = { model?: string; plan?: boolean; servers?: Server[] };
 export type StartupFork = {
   snapshot: Awaited<ReturnType<typeof startupSnapshot>>;
   startup: Startup;
   project?: ProjectBinding;
 };
-type OmpModel = z.infer<typeof ompModelSchema>;
-
-// Validate without resolving or rewriting OMP's opaque sessionFile.
-export function isAbsolutePath(value: string, paths: path.PlatformPath = path): boolean {
-  if (!paths.isAbsolute(value) || value.includes("\0")) return false;
-  if (paths.sep === "/") return true;
-  // Windows also calls drive-relative roots absolute. Inspect a copy only:
-  // accept a qualified drive, a UNC share, or their extended-length forms.
-  const windows = value.replaceAll("/", "\\");
-  const extended = windows.startsWith("\\\\?\\");
-  const root = extended ? windows.slice(4) : windows;
-  if (/^[a-z]:\\/i.test(root)) return true;
-  if (extended ? !/^UNC\\/i.test(root) : !root.startsWith("\\\\")) return false;
-  const [server, share] = root.slice(extended ? 4 : 2).split("\\");
-  return [server, share].every((part) => !!part && ![".", "..", "?"].includes(part));
-}
-
-const ompStateSchema = z.object({
-  sessionFile: z.string().refine((file) => isAbsolutePath(file)).optional(),
-  sessionId: z.string().optional(),
-  model: ompModelSchema.optional(),
-  sessionName: z.unknown().optional(),
-  planModeEnabled: z.unknown().optional(),
-  goal: z.unknown().optional(),
-  usageLimit: z.unknown().optional(),
-  thinkingLevel: z.string().optional(),
-  isStreaming: z.boolean().optional(),
-  isCompacting: z.boolean().optional(),
-  queuedMessageCount: z.number().optional(),
-  queuedMessages: z.unknown().optional(),
-  hasPendingAsyncWork: z.boolean().optional(),
-  isSettled: z.boolean().optional(),
-});
-
 const emptyForkQueue = z.object({ steering: z.tuple([]), followUp: z.tuple([]), liveSteered: z.literal(0) });
 const leaseReport = z.strictObject({ held: z.array(z.string()), unknown: z.array(z.string()) });
 const sessionIdentitySchema = z.object({ sessionFile: z.string().min(1) });
@@ -119,15 +74,14 @@ const explicitRenamePrefix = /^\/rename(?=\s)/u;
 const nativeTitleControlCharacters = /[\x00-\x1f\x7f-\x9f]/g;
 const nativeTitleSpaces = / +/g;
 
-type OmpState = z.infer<typeof ompStateSchema>;
+type PromptOwner = PromiseWithResolvers<acp.PromptResponse> & {
+  readonly generation: number;
+  readonly sessionFile: string;
+};
 
-function idle(state: OmpState): boolean {
-  return state.isSettled === true && !state.isStreaming && !state.isCompacting &&
-    !state.hasPendingAsyncWork && (state.queuedMessageCount ?? 0) <= 0;
-}
-
-type ActivePrompt = {
-  id: string;
+type ActivePrompt = PromptOwner & {
+  readonly id: string;
+  readonly nativeSessionId: string;
   activities: OmpActivities;
   goal?: {
     phase: "checking" | "activating" | "native";
@@ -135,21 +89,18 @@ type ActivePrompt = {
     yielded: boolean;
     settled: boolean;
   };
-  resolve(value: acp.PromptResponse): void;
-  reject(error: Error): void;
-  done: Promise<acp.PromptResponse>;
-  generation: number;
-  sessionFile: string;
   localHandled?: boolean;
   promptResultReceived?: boolean;
-  identityProbe?: Promise<boolean>;
+  localIdentity?: "checking" | "verified" | "lost";
+  dispatch?: Promise<void>;
   completion?: Promise<void>;
-  terminal?: Record<string, unknown>;
+  // A drained legacy turn can still be awaiting its abort ACK. It has no native settlement proof.
+  terminal?: "waiting" | "settled" | "awaiting-abort";
   legacyTerminal: boolean;
   abortState?: "requested" | "acknowledged";
   pendingLegacyCancel?: boolean;
   commandFailure?: Error;
-  outcome?: "completed" | "aborted" | "error";
+  outcome?: PromptStatus;
   textMessageKey?: string;
   images?: ImageSequence;
   submittedText?: string;
@@ -168,16 +119,12 @@ type ActivePrompt = {
   noticeRun?: "open" | "settled" | "cancelled";
 };
 
-type TitleControl = {
-  generation: number;
-  sessionFile: string;
-  resolve(value: acp.PromptResponse): void;
-  reject(error: Error): void;
-  done: Promise<acp.PromptResponse>;
-  identityProbe?: Promise<boolean>;
+type TitleControl = PromptOwner & {
   cancelled: boolean;
   committed: boolean;
 };
+
+type SessionChange = "select" | "config" | "archive" | "history" | "startup-fork" | TitleControl;
 
 type MessageOrigin = {
   generation: number;
@@ -186,31 +133,7 @@ type MessageOrigin = {
   ids: string[];
 };
 
-const assistantStopReasons: Record<string, true> = {
-  stop: true,
-  length: true,
-  toolUse: true,
-  aborted: true,
-  error: true,
-};
-
-const currentPromptStatuses = new Set(["completed", "aborted", "error"]);
-
-function hasOwn(frame: Record<string, unknown>, key: string): boolean {
-  return Object.prototype.hasOwnProperty.call(frame, key);
-}
-
-function lastAssistantMessage(messages: readonly unknown[]): Record<string, unknown> | undefined {
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const value = messages[index];
-    if (value === null || typeof value !== "object") continue;
-    const message = value as Record<string, unknown>;
-    if (message.role === "assistant") return message;
-  }
-  return undefined;
-}
-
-function absorbPromptOutcome(active: ActivePrompt, status: unknown): void {
+function absorbPromptOutcome(active: ActivePrompt, status: PromptStatus): void {
   if (status === "aborted") active.noticeRun = "cancelled";
   if (
     status === "error" ||
@@ -219,34 +142,6 @@ function absorbPromptOutcome(active: ActivePrompt, status: unknown): void {
   ) {
     active.outcome = status;
   }
-}
-
-/** Apply current-protocol status/settlement rules; returns true when the prompt is still waiting. */
-function applyCurrentPromptSettlement(
-  active: ActivePrompt,
-  frame: Record<string, unknown>,
-  source: "ack" | "result",
-  finish: (active: ActivePrompt, frame: Record<string, unknown>) => void,
-  fail: (error: Error) => void,
-): boolean {
-  if (
-    typeof frame.status !== "string" ||
-    !currentPromptStatuses.has(frame.status) ||
-    typeof frame.sessionSettled !== "boolean"
-  ) {
-    fail(new Error("OMP terminal result does not provide verified status and settlement"));
-    return false;
-  }
-  // A delayed ACK continuation must not undo a real result, root yield or settlement.
-  if (source === "ack" && active.promptResultReceived) return active.terminal?.sessionSettled !== true;
-  if (source === "result") active.promptResultReceived = true;
-  active.legacyTerminal = false;
-  if (frame.sessionSettled) finish(active, frame);
-  else {
-    absorbPromptOutcome(active, frame.status);
-    active.terminal = frame;
-  }
-  return !frame.sessionSettled;
 }
 
 const assistantMessageSchema = z.object({
@@ -323,22 +218,6 @@ function assistantMessageKey(frame: Record<string, unknown>): string | undefined
   return typeof responseId === "string" && responseId ? `response:${responseId}` : undefined;
 }
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (error: Error) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
-
-function asState(value: unknown): OmpState {
-  const parsed = ompStateSchema.safeParse(value);
-  if (!parsed.success) throw new Error("OMP did not return a session state");
-  return parsed.data;
-}
-
 function promptContent(blocks: acp.ContentBlock[]) {
   const text: string[] = [];
   let images: { type: "image"; data: string; mimeType: string }[] | undefined;
@@ -361,7 +240,7 @@ export class OmpRpcConnection {
   private readonly steering: OmpSteering;
   private readonly limits: OmpRateLimits;
   private readonly plan: OmpPlanMode;
-  private displayedPlan?: boolean;
+  private configuration?: SessionConfiguration;
   private askNegotiated = false;
   private ready = false;
   private subagentSubscription?: boolean;
@@ -389,18 +268,14 @@ export class OmpRpcConnection {
   private interruptSessionDrain?: () => void;
   private readonly messageGenerations = new Map<string, MessageOrigin>();
   private active: ActivePrompt | undefined;
-  private manualCompaction?: { owner: string; activity: OmpActivities };
+  private manualCompaction?: OmpActivities;
   private cancellationInFlight: ActivePrompt | undefined;
-  private titleControl: TitleControl | undefined;
-  private sessionChanging = false;
+  private sessionChange?: SessionChange;
   private goalChanging = false;
   private goalPrompt?: { controller: AbortController; done: Promise<acp.PromptResponse> };
   private lastGoal: string | undefined;
   private currentGoal?: NativeGoal;
   private goalRevision = 0;
-  private models: OmpModel[] = [];
-  private modelChoices = new Map<string, OmpModel>();
-  private modelChangeFailure: { reject(error: Error): void } | undefined;
   private failure: Error | undefined;
   private usage = new SessionUsageAccumulator();
   private readonly usageModels = new Map<string, Pick<OmpModel, "provider" | "id">>();
@@ -435,41 +310,68 @@ export class OmpRpcConnection {
     }, this.apps);
   }
 
+  private get busy(): boolean {
+    return !!(this.active || this.sessionChange || this.goalChanging || this.cancellationInFlight);
+  }
+
+  private get titleControl(): TitleControl | undefined {
+    return typeof this.sessionChange === "object" ? this.sessionChange : undefined;
+  }
+
+  // Reject overlap instead of queueing work against a possibly different session.
+  // A using declaration owns the change through the last awaited operation, including delivery.
+  private beginSessionChange(change: SessionChange): Disposable {
+    if (change === "archive" && (this.failure || !this.pristine || this.busy)) {
+      throw new Error("OMP archive requires an idle, unused connection");
+    }
+    if (change === "startup-fork" && (!this.pristine || this.sessionChange)) {
+      throw new Error("OMP session already selected");
+    }
+    if (this.busy || (change === "history" && this.manualCompaction?.manualRunning)) {
+      throw new Error("OMP work is still active");
+    }
+    this.sessionChange = change;
+    return { [Symbol.dispose]: () => { this.sessionChange = undefined; } };
+  }
+
   async getRateLimits(filter: RateLimitsGetRequest): Promise<RateLimitsSnapshot> {
     if (this.failure) throw this.failure;
-    if (this.sessionChanging) throw new Error("OMP session change in progress");
+    if (this.sessionChange) throw new Error("OMP session change in progress");
     return this.limits.query(filter);
   }
 
   async newSession(request: acp.NewSessionRequest): Promise<acp.NewSessionResponse> {
-    if (this.active || this.sessionChanging || this.goalChanging || this.cancellationInFlight) throw new Error("OMP work is still active");
-    const startup = this.startupConfig(request._meta);
-    if (this.apps) startup.servers = servers(request.mcpServers);
-    this.sessionChanging = true;
-    try {
-      const origin = requestedProject(request._meta?.lody);
-      const project = origin ? await this.project(request.cwd, origin) : undefined;
-      const initial = this.pristine;
-      if (this.apps) await this.apps.clear();
-      this.invalidateSession("single");
-      this.titleEligible = !process.env.PI_NO_TITLE;
-      const result = await this.rpc.request("new_session");
-      if (this.cancelled(result)) throw new Error("OMP cancelled session creation");
-      const state = await this.readState();
-      const response = await this.prepareSession(state, startup, project ? state.sessionId : undefined, project);
-      if (initial && !project && this.nativeSessionId === state.sessionId) this.projectDirectory = nativeDirectory(state);
-      return response;
-    } finally {
-      this.sessionChanging = false;
-    }
+    using change = this.beginSessionChange("select");
+    const startup = startupConfig(request, this.host);
+    const origin = requestedProject(request._meta?.lody);
+    const project = origin ? await this.project(request.cwd, origin) : undefined;
+    const initial = this.pristine;
+    if (this.apps) await this.apps.clear();
+    this.invalidateSession("single");
+    this.titleEligible = !process.env.PI_NO_TITLE;
+    const result = await this.rpc.request("new_session");
+    if (this.cancelled(result)) throw new Error("OMP cancelled session creation");
+    const state = await this.readState();
+    const response = await this.prepareSession(state, startup, project ? state.sessionId : undefined, project);
+    if (initial && !project && this.nativeSessionId === state.sessionId) this.projectDirectory = nativeDirectory(state);
+    return response;
   }
 
-  async resumeSession(request: acp.ResumeSessionRequest): Promise<acp.NewSessionResponse> {
-    return this.openExactSession(request);
+  async resumeSession(request: acp.ResumeSessionRequest | acp.LoadSessionRequest): Promise<acp.NewSessionResponse> {
+    const nativeSession = request.sessionId;
+    const startup = startupConfig(request, this.host);
+    if (!nativeSession) throw new Error("OMP native session id is required");
+    using change = this.beginSessionChange("select");
+    const origin = requestedProject(request._meta?.lody);
+    const project = origin ? await this.project(request.cwd, origin, nativeSession) : undefined;
+    if (this.apps) await this.apps.clear();
+    this.invalidateSession("single");
+    const state = await this.switchSession(nativeSession, project);
+    return await this.prepareSession(state, startup, project ? state.sessionId : undefined, project);
   }
 
   async loadSession(request: acp.LoadSessionRequest): Promise<acp.LoadSessionResponse> {
-    const result = await this.openExactSession(request);
+    const result = await this.resumeSession(request);
     return { configOptions: result.configOptions };
   }
 
@@ -480,51 +382,42 @@ export class OmpRpcConnection {
   }
 
   private async historyState(file?: string, nativeId?: string, optional = false): Promise<OmpState> {
+    const owner = this.active;
     const state = optional ? asState(await this.rpc.optionalSnapshot("get_state"))
       : this.pristine ? asState(await this.rpc.startupProbe("get_state")) : await this.readState();
+    // Optional turn metadata must not clear the binding needed by a later scoped settlement.
+    if (owner && !this.canPublishSnapshot(owner)) throw new Error("OMP history snapshot lost its owner");
     if (file && (state.sessionFile !== file || (nativeId && state.sessionId !== nativeId))) {
       this.invalidateSession();
       throw new Error("OMP selected a different session");
     }
     if (file && !nativeId) throw new Error("OMP session history requires a native ID");
-    if (!idle(state)) throw new Error("OMP session is not idle");
+    if (!reportedIdle(state)) throw new Error("OMP session is not idle");
     return state;
-  }
-
-  private requireArchiveConnection(): void {
-    if (this.failure || !this.pristine || this.active || this.sessionChanging || this.goalChanging || this.cancellationInFlight) {
-      throw new Error("OMP archive requires an idle, unused connection");
-    }
   }
 
   async pairArchive(channel: ArchiveChannel, cwd: string): Promise<boolean> {
     return channel.pair(async (anchor) => {
-      this.requireArchiveConnection();
-      this.sessionChanging = true;
-      try {
-        if (await realpath(cwd) !== anchor.cwd) throw new Error("OMP archive project mismatch");
-        await this.historyState(anchor.sessionFile, anchor.sessionId, true);
-      } finally { this.sessionChanging = false; }
+      using change = this.beginSessionChange("archive");
+      if (await realpath(cwd) !== anchor.cwd) throw new Error("OMP archive project mismatch");
+      await this.historyState(anchor.sessionFile, anchor.sessionId, true);
     });
   }
 
   async archive(channel: ArchiveChannel, action: ArchiveAction, { sessionId }: LodySessionArchiveRequest): Promise<LodySessionArchiveResponse> {
-    this.requireArchiveConnection();
+    using change = this.beginSessionChange("archive");
     const anchor = channel.identity;
     const name = basename(sessionId);
     if (!anchor || sessionId === anchor.sessionFile || defaultSessionName.exec(name)?.[1] === anchor.sessionId) {
       throw new Error("OMP archive target is unavailable");
     }
-    this.sessionChanging = true;
-    try {
-      await this.historyState(anchor.sessionFile, anchor.sessionId, true);
-      const digest = await archiveDigest(sessionId, anchor.cwd, anchor.sessionFile, anchor.sessionId);
-      await this.historyState(anchor.sessionFile, anchor.sessionId, true);
-      if (this.failure || !await channel.change(action, name, digest) || this.failure) {
-        throw new Error("OMP archive was not confirmed");
-      }
-      return {};
-    } finally { this.sessionChanging = false; }
+    await this.historyState(anchor.sessionFile, anchor.sessionId, true);
+    const digest = await archiveDigest(sessionId, anchor.cwd, anchor.sessionFile, anchor.sessionId);
+    await this.historyState(anchor.sessionFile, anchor.sessionId, true);
+    if (this.failure || !await channel.change(action, name, digest) || this.failure) {
+      throw new Error("OMP archive was not confirmed");
+    }
+    return {};
   }
 
   private async snapshotHistory(file: string, cwd: string): Promise<Journal> {
@@ -538,33 +431,26 @@ export class OmpRpcConnection {
   }
 
   async readHistory({ sessionId }: LodySessionHistoryReadRequest, cwd: string): Promise<LodySessionHistoryReadResponse> {
-    if (this.active || this.sessionChanging || this.goalChanging || this.cancellationInFlight || this.manualCompaction?.activity.manualRunning) {
-      throw new Error("OMP work is still active");
-    }
-    this.sessionChanging = true;
-    try {
-      const snapshot = await this.snapshotHistory(sessionId, cwd);
-      const updates = historyUpdates(sessionId, snapshot.active);
-      if (this.pristine || this.rpc.chunked) {
-        const tasks = schedules(sessionId, snapshot.all);
-        if (tasks) for (const change of tasks.changes) {
-          updates.push(...change.updates);
-          if (updates.length > 100_000) throw new Error("OMP session history is unavailable");
-        }
+    using change = this.beginSessionChange("history");
+    const snapshot = await this.snapshotHistory(sessionId, cwd);
+    const updates = historyUpdates(sessionId, snapshot.active);
+    if (this.pristine || this.rpc.chunked) {
+      const tasks = schedules(sessionId, snapshot.all);
+      if (tasks) for (const change of tasks.changes) {
+        updates.push(...change.updates);
+        if (updates.length > 100_000) throw new Error("OMP session history is unavailable");
       }
-      if (this.failure) throw this.failure;
-      this.enqueueNotification(async () => {
-        for (const update of updates) {
-          if (this.failure) return;
-          await this.host.update({ sessionId, update });
-        }
-      });
-      await this.drainSessionNotifications();
-      if (this.failure || this.notificationFailure) throw new Error("OMP history delivery failed");
-      return {};
-    } finally {
-      this.sessionChanging = false;
     }
+    if (this.failure) throw this.failure;
+    this.enqueueNotification(async () => {
+      for (const update of updates) {
+        if (this.failure) return;
+        await this.host.update({ sessionId, update });
+      }
+    });
+    await this.drainSessionNotifications();
+    if (this.failure || this.notificationFailure) throw new Error("OMP history delivery failed");
+    return {};
   }
 
   async forkSession(request: acp.ForkSessionRequest,
@@ -572,117 +458,95 @@ export class OmpRpcConnection {
     if (request.additionalDirectories?.length) throw new Error("OMP additional workspace roots are not supported");
     const turnId = requestedCut(request._meta?.lody);
     if (!request.sessionId) throw new Error("OMP native session id is required");
-    if (this.active || this.sessionChanging || this.goalChanging || this.cancellationInFlight) throw new Error("OMP work is still active");
-    const startup = this.startupConfig(request._meta);
-    if (this.apps) startup.servers = servers(request.mcpServers);
-    this.sessionChanging = true;
-    try {
-      const origin = requestedProject(request._meta?.lody);
-      const project = origin ? await this.project(request.cwd, origin, request.sessionId) : undefined;
-      const initial = this.pristine;
-      const owned = request.sessionId === this.sessionId;
-      const nativeId = this.nativeSessionId;
-      // A cold switch can write to the source. Verify the durable cut before changing any binding.
-      const expected = turnId ? throughTurn(request.sessionId, (await this.snapshotHistory(request.sessionId, request.cwd)).active, turnId) : undefined;
-      if (this.apps) await this.apps.clear();
-      // A lease lookup or a rejected cold cut selects nothing. A pristine
-      // worker remains a valid history anchor until we actually try to switch.
-      if (!initial) this.invalidateSession();
-      const source = await this.forkSource(request.sessionId, owned, nativeId, !!turnId, project);
-      if (source === "held") {
-        if (!initial || !launch) throw new Error("OMP fork source ownership is unavailable");
-        const anchor = await this.startupState();
-        const snapshot = await startupSnapshot(request.sessionId, request.cwd, anchor.sessionFile,
-          anchor.sessionId, turnId, expected);
-        const current = await this.startupState();
-        if (current.sessionFile !== anchor.sessionFile || current.sessionId !== anchor.sessionId) {
-          throw new Error("OMP fork anchor changed");
-        }
-        return await launch({ snapshot, startup, project });
+    using change = this.beginSessionChange("select");
+    const startup = startupConfig(request, this.host);
+    const origin = requestedProject(request._meta?.lody);
+    const project = origin ? await this.project(request.cwd, origin, request.sessionId) : undefined;
+    const initial = this.pristine;
+    const owned = request.sessionId === this.sessionId;
+    const nativeId = this.nativeSessionId;
+    // A cold switch can write to the source. Verify the durable cut before changing any binding.
+    const expected = turnId ? throughTurn(request.sessionId, (await this.snapshotHistory(request.sessionId, request.cwd)).active, turnId) : undefined;
+    if (this.apps) await this.apps.clear();
+    // A lease lookup or a rejected cold cut selects nothing. A pristine
+    // worker remains a valid history anchor until we actually try to switch.
+    if (!initial) this.invalidateSession();
+    const source = await this.forkSource(request.sessionId, owned, nativeId, !!turnId, project);
+    if (source === "held") {
+      if (!initial || !launch) throw new Error("OMP fork source ownership is unavailable");
+      const anchor = await this.startupState();
+      const snapshot = await startupSnapshot(request.sessionId, request.cwd, anchor.sessionFile,
+        anchor.sessionId, turnId, expected);
+      const current = await this.startupState();
+      if (current.sessionFile !== anchor.sessionFile || current.sessionId !== anchor.sessionId) {
+        throw new Error("OMP fork anchor changed");
       }
-      if (
-        source.isStreaming || source.isCompacting || source.hasPendingAsyncWork ||
-        (source.queuedMessageCount ?? 0) > 0 || source.isSettled === false
-      ) throw new Error("OMP work is still active");
-      if (expected && turnId) {
-        const fileId = defaultSessionName.exec(basename(request.sessionId))?.[1];
-        if (source.isSettled !== true || !source.sessionId || (fileId && fileId !== source.sessionId)) {
-          throw new Error("OMP fork source is unverified");
-        }
-        const selected = activeHistory(await this.rpc.request("get_entries"));
-        verifyForkHistory(request.sessionId, expected, throughTurn(request.sessionId, selected, turnId));
-        await this.historyState(request.sessionId, source.sessionId);
-      }
-      if (project) await project.verify(source);
-      const result = z.object({ cancelled: z.boolean() }).safeParse(
-        await this.rpc.request("fork", expected ? { entryId: expected.at(-1)!.id } : {}),
-      );
-      if (!result.success) throw new Error("OMP returned an invalid fork response");
-      if (result.data.cancelled) throw new Error("OMP cancelled session fork");
-      const state = await this.readState();
-      if (!state.sessionFile) throw new Error("OMP did not provide a persistent native session");
-      if (state.sessionFile === request.sessionId) throw new Error("OMP fork did not select a different session");
-      await this.requireSessionFile(state.sessionFile);
-      if (expected) {
-        if (!state.sessionId || state.sessionId === source.sessionId) throw new Error("OMP did not provide a new fork identity");
-        verifyForkHistory(request.sessionId, expected, activeHistory(await this.rpc.request("get_entries")));
-        await this.historyState(state.sessionFile, state.sessionId);
-      }
-      if (project && state.sessionId === source.sessionId) throw new Error("OMP did not provide a new fork identity");
-      return await this.prepareSession(state, startup, expected || project ? state.sessionId : undefined, project);
-    } finally {
-      this.sessionChanging = false;
+      return await launch({ snapshot, startup, project });
     }
+    if (reportsWork(source)) throw new Error("OMP work is still active");
+    if (expected && turnId) {
+      const fileId = defaultSessionName.exec(basename(request.sessionId))?.[1];
+      if (source.isSettled !== true || !source.sessionId || (fileId && fileId !== source.sessionId)) {
+        throw new Error("OMP fork source is unverified");
+      }
+      const selected = activeHistory(await this.rpc.request("get_entries"));
+      verifyForkHistory(request.sessionId, expected, throughTurn(request.sessionId, selected, turnId));
+      await this.historyState(request.sessionId, source.sessionId);
+    }
+    if (project) await project.verify(source);
+    const result = z.object({ cancelled: z.boolean() }).safeParse(
+      await this.rpc.request("fork", expected ? { entryId: expected.at(-1)!.id } : {}),
+    );
+    if (!result.success) throw new Error("OMP returned an invalid fork response");
+    if (result.data.cancelled) throw new Error("OMP cancelled session fork");
+    const state = await this.readState();
+    if (!state.sessionFile) throw new Error("OMP did not provide a persistent native session");
+    if (state.sessionFile === request.sessionId) throw new Error("OMP fork did not select a different session");
+    await this.requireSessionFile(state.sessionFile);
+    if (expected) {
+      if (!state.sessionId || state.sessionId === source.sessionId) throw new Error("OMP did not provide a new fork identity");
+      verifyForkHistory(request.sessionId, expected, activeHistory(await this.rpc.request("get_entries")));
+      await this.historyState(state.sessionFile, state.sessionId);
+    }
+    if (project && state.sessionId === source.sessionId) throw new Error("OMP did not provide a new fork identity");
+    return await this.prepareSession(state, startup, expected || project ? state.sessionId : undefined, project);
   }
 
   async setSessionConfigOption(request: acp.SetSessionConfigOptionRequest): Promise<acp.SetSessionConfigOptionResponse> {
-    if (this.active || this.sessionChanging || this.goalChanging || this.cancellationInFlight) throw new Error("OMP work is still active");
+    using change = this.beginSessionChange("config");
     this.assertSession(request.sessionId);
-    const selected = request.configId === "model" && typeof request.value === "string"
-      ? this.modelChoices.get(request.value)
-      : undefined;
-    const plan = request.configId === LODY_PLAN_MODE_CONFIG_ID && this.displayedPlan !== undefined &&
-      "type" in request && request.type === "boolean" && typeof request.value === "boolean" ? request.value : undefined;
-    if (!selected && plan === undefined) throw new Error("OMP configuration option is not available");
-    this.sessionChanging = true;
-    const failed = deferred<never>();
-    this.modelChangeFailure = failed;
-    void failed.promise.catch(() => undefined);
+    const previous = this.configuration;
+    if (!previous) throw new Error("OMP configuration option is not available");
+    const option = selectOption(previous, request);
     let identityVerified = false;
     let mutationStarted = false;
     try {
-      if (plan !== undefined) await this.plan.discover();
-      const before = await this.readState(false, false, plan !== undefined);
+      if (option.kind === "plan") await this.plan.discover();
+      const before = await this.readState({ strict: option.kind === "plan" });
       if (before.sessionFile !== request.sessionId || (this.nativeSessionId && before.sessionId !== this.nativeSessionId)) {
         throw new Error("OMP selected a different session");
       }
       identityVerified = true;
-      if (
-        before.isStreaming || before.isCompacting || before.hasPendingAsyncWork ||
-        (before.queuedMessageCount ?? 0) > 0 || before.isSettled === false
-      ) throw new Error("OMP work is still active");
-      let configuration;
-      if (selected) {
+      if (reportsWork(before)) throw new Error("OMP work is still active");
+      let configuration: SessionConfiguration;
+      if (option.kind === "model") {
         mutationStarted = true;
         this.limits.retire(false);
-        const { state, models } = await this.applyModel(request.sessionId, selected);
+        const { state, models } = await this.applyModel(request.sessionId, option.model);
         if (this.nativeSessionId && state.sessionId !== this.nativeSessionId) throw new Error("OMP selected a different session");
-        configuration = this.modelConfiguration(state, models);
+        configuration = sessionConfiguration(modelCatalog(models), state, this.plan.value(state));
         this.limits.bind(state);
       } else {
-        this.modelConfiguration(before, this.models);
-        const state = await this.plan.apply(before, plan!, () => this.readState(false, false, true));
+        checkCurrentModel(previous.catalog, before);
+        const state = await this.plan.apply(before, option.enabled, () => this.readState({ strict: true }));
         mutationStarted = true;
-        configuration = this.modelConfiguration(state, this.models);
+        configuration = sessionConfiguration(previous.catalog, state, this.plan.value(state));
         if (this.failure) throw this.failure;
-        if (configuration.plan === this.displayedPlan && state === before &&
-          configuration.modelChoices.size === this.modelChoices.size) {
+        if (state === before && configuration.plan === previous.plan && !!configuration.current === !!previous.current) {
           return { configOptions: configuration.configOptions };
         }
       }
-      this.models = configuration.models;
-      this.modelChoices = configuration.modelChoices;
-      this.displayedPlan = configuration.plan;
+      this.configuration = configuration;
       this.enqueueNotification(() => {
         if (this.failure) return;
         return this.host.update({
@@ -690,19 +554,16 @@ export class OmpRpcConnection {
           update: { sessionUpdate: "config_option_update", configOptions: configuration.configOptions },
         });
       });
-      for (;;) {
-        const observed = this.notificationTail;
-        await Promise.race([observed, failed.promise]);
+      let observed: Promise<void>;
+      do {
+        observed = this.notificationTail;
+        await this.drainSessionNotifications(observed);
         if (this.failure) throw this.failure;
-        if (this.notificationTail === observed) break;
-      }
+      } while (this.notificationTail !== observed);
       return { configOptions: configuration.configOptions };
     } catch (error) {
       if (mutationStarted || !identityVerified || this.failure) this.invalidateSession();
       throw this.promptError(error);
-    } finally {
-      if (this.modelChangeFailure === failed) this.modelChangeFailure = undefined;
-      this.sessionChanging = false;
     }
   }
 
@@ -752,7 +613,7 @@ export class OmpRpcConnection {
 
   private async changeGoal(request: GoalRequest, signal?: AbortSignal) {
     this.assertSession(request.sessionId);
-    if (this.sessionChanging || this.goalChanging || this.cancellationInFlight) throw new Error("OMP work is still active");
+    if (this.sessionChange || this.goalChanging || this.cancellationInFlight) throw new Error("OMP work is still active");
     this.goalChanging = true;
     try {
       const before = await this.goalState(request.sessionId);
@@ -793,7 +654,7 @@ export class OmpRpcConnection {
       if (before.settled !== true) throw new Error("OMP goal requires an idle session");
       if (action.action === "resume" && before.goal?.status !== "paused") throw new Error("OMP goal is not paused");
       if (active.abortState) {
-        void this.finishPrompt(active, { status: "aborted" });
+        this.finishPrompt(active, "aborted");
         return;
       }
       turn.phase = "activating";
@@ -804,7 +665,7 @@ export class OmpRpcConnection {
       const after = await this.goalState(active.sessionFile);
       const expected = action.action === "set" ? action.objective : before.goal?.objective;
       if (active.abortState && after.settled === true && !turn.started) {
-        void this.finishPrompt(active, { status: "aborted" });
+        this.finishPrompt(active, "aborted");
         return;
       }
       if (after.settled === undefined || !changed || !after.goal || changed.id !== after.goal.id ||
@@ -839,11 +700,9 @@ export class OmpRpcConnection {
       turn.settled = false;
     } else if (frame.type === "agent_end") {
       if (turn.started && frame.yielded === true) {
-        const assistant = Array.isArray(frame.messages) ? lastAssistantMessage(frame.messages) : undefined;
-        const reason = assistant?.stopReason;
+        const status = assistantStatus(frame.messages);
         turn.yielded = true;
-        absorbPromptOutcome(active, reason === "aborted" ? "aborted" :
-          reason === "stop" || reason === "length" || reason === "toolUse" ? "completed" : "error");
+        absorbPromptOutcome(active, status && status !== "invalid" ? status : "error");
       }
     } else if (frame.type === "session_settled") {
       turn.settled = true;
@@ -854,11 +713,12 @@ export class OmpRpcConnection {
 
   private finishGoalTurn(active: ActivePrompt): void {
     const status = active.abortState ? "aborted" : active.goal?.yielded ? active.outcome : "error";
-    void this.finishPrompt(active, { status, sessionSettled: true });
+    active.terminal = "settled";
+    this.finishPrompt(active, status);
   }
 
   async prompt(request: acp.PromptRequest): Promise<acp.PromptResponse> {
-    if (this.active || this.sessionChanging || this.goalChanging || this.cancellationInFlight) throw new Error("OMP work is still active");
+    if (this.busy) throw new Error("OMP work is still active");
     this.assertSession(request.sessionId);
     const action = goalAction(request._meta);
     const first = this.titleEligible;
@@ -876,7 +736,6 @@ export class OmpRpcConnection {
       throw new Error("OMP goal fallback requires a non-command prompt");
     }
     const requestId = `prompt-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    const pending = deferred<acp.PromptResponse>();
     const sessionId = request.sessionId;
     const notify = (update: acp.SessionNotification["update"]) => {
       this.enqueueNotification(() => this.host.update({ sessionId, update }));
@@ -885,35 +744,40 @@ export class OmpRpcConnection {
     // Reserve just that pair, without holding the ACP prompt open for optional work.
     if (!action && block?.type === "text" && /^\/compact(?:\s|$)/u.test(block.text)) {
       this.clearManualCompaction();
-      this.manualCompaction = { owner: requestId, activity: new OmpActivities(notify) };
+      this.manualCompaction = new OmpActivities(requestId, notify, "manual");
     }
+    const dispatch = Promise.withResolvers<void>();
     const active: ActivePrompt = {
       id: requestId,
+      nativeSessionId: this.nativeSessionId,
+      dispatch: dispatch.promise,
       submittedText: content.message,
       title: first && !action && !this.currentGoal && block?.type === "text" && !block.annotations && !block._meta
         ? generatedTitle(block.text) : undefined,
-      activities: new OmpActivities(notify),
-      ...pending,
-      done: pending.promise,
+      activities: new OmpActivities(requestId, notify),
+      ...Promise.withResolvers<acp.PromptResponse>(),
       generation: this.sessionGeneration,
       sessionFile: request.sessionId,
       legacyTerminal: !action,
     };
+    // A stream or protocol failure can reject the turn while the command is still pending.
+    // Observe it now, without replacing the original promise returned to the caller.
+    void active.promise.catch(() => {});
     this.active = active;
     this.dialogs.begin(sessionId);
     try {
       if (action) {
         const fallback = await this.activateGoal(active, action);
-        if (!fallback || this.active !== active) return pending.promise;
+        if (!fallback || this.active !== active) return active.promise;
         if (active.goal?.started || active.goal?.settled) {
           active.goal.phase = "native";
           if (active.goal.settled) this.finishGoalTurn(active);
-          return pending.promise;
+          return active.promise;
         }
         // Delivering the activation snapshot can itself trigger session/cancel.
         if (active.abortState) {
-          void this.finishPrompt(active, { status: "aborted" });
-          return pending.promise;
+          this.finishPrompt(active, "aborted");
+          return active.promise;
         }
         // A pause, drop or replacement can immediately follow get_state in the same batch.
         if (this.goalChanging || this.currentGoal?.id !== fallback.id || this.currentGoal.status !== "active" ||
@@ -921,7 +785,7 @@ export class OmpRpcConnection {
         active.goal = undefined;
         active.legacyTerminal = true;
       }
-      const result = await this.rpc.requestWithId(
+      await this.rpc.requestWithId(
         requestId,
         "prompt",
         content,
@@ -929,43 +793,25 @@ export class OmpRpcConnection {
           if (this.active === active) active.commandFailure = error;
         },
         (data, exact) => {
-          if (this.active === active) active.admitted = exact && acceptedPrompt(data);
+          if (this.active !== active) return;
+          active.admitted = exact && acceptedPrompt(data);
+          // Process local ACKs in wire order. The next frame in this read can
+          // refine a held turn or start another run after settlement.
+          if (data && typeof data === "object" && "agentInvoked" in data && data.agentInvoked === false) {
+            this.receiveResult(active, data, "ack");
+          }
         },
       );
-      const invoked = z.object({ agentInvoked: z.boolean() }).safeParse(result);
-      if (invoked.success && this.active === active && !invoked.data.agentInvoked) {
-        active.localHandled = true;
-        const record =
-          result !== null && typeof result === "object"
-            ? (result as Record<string, unknown>)
-            : {};
-        if (!hasOwn(record, "status") && !hasOwn(record, "sessionSettled")) {
-          // Return the owned result immediately. EOF must reject it even during a stalled host write.
-          if (!active.promptResultReceived) void this.finishPrompt(active, { status: "completed" });
-        } else {
-          applyCurrentPromptSettlement(
-            active,
-            record,
-            "ack",
-            (target, frame) => {
-              void this.finishPrompt(target, frame);
-            },
-            (error) => this.fail(error),
-          );
-        }
-      }
     } catch (error) {
       if (this.active === active) {
         active.commandFailure = this.promptError(error);
-        if (active.terminal?.sessionSettled !== false) {
-          void this.finishPrompt(active, {
-            status: "error",
-            error: { message: active.commandFailure.message },
-          });
-        }
+        if (active.terminal !== "waiting") this.finishPrompt(active, "error");
       }
+    } finally {
+      active.dispatch = undefined;
+      dispatch.resolve();
     }
-    return pending.promise;
+    return active.promise;
   }
 
   steer(input: LodySteerRequest): Promise<LodySteerResponse> {
@@ -989,15 +835,15 @@ export class OmpRpcConnection {
     const title = this.titleControl;
     if (title) {
       if (!title.committed) title.cancelled = true;
-      await title.done;
+      await title.promise;
       return;
     }
     const active = this.active;
     if (!active) return;
     this.cancellationInFlight = active;
     try {
-      if (active.terminal?.sessionSettled === true) {
-        await active.done;
+      if (active.terminal === "settled") {
+        await active.promise;
         return;
       }
       active.abortState = "requested";
@@ -1006,9 +852,11 @@ export class OmpRpcConnection {
       this.dialogs.close({ dismissForms: true });
       await abort;
       active.abortState = "acknowledged";
-      if (active.terminal && active.terminal.sessionSettled !== false) void this.finishPrompt(active, active.terminal);
-      else if (active.pendingLegacyCancel) void this.finishPrompt(active, { status: "aborted" });
-      await active.done;
+      // The ACK confirms an earlier empty legacy end even if a local result
+      // settled in the meantime. Keep that evidence in the same outcome order.
+      if (active.pendingLegacyCancel) this.finishPrompt(active, "aborted");
+      else if (active.terminal && active.terminal !== "waiting") this.finishPrompt(active);
+      await active.promise;
     } catch (error) {
       if (active.abortState === "requested") this.rpc.close();
       throw error;
@@ -1018,23 +866,19 @@ export class OmpRpcConnection {
   }
 
   private beginTitleControl(sessionFile: string, title: string): Promise<acp.PromptResponse> {
-    const pending = deferred<acp.PromptResponse>();
     const control: TitleControl = {
-      resolve: pending.resolve,
-      reject: pending.reject,
-      done: pending.promise,
+      ...Promise.withResolvers<acp.PromptResponse>(),
       sessionFile,
       generation: this.sessionGeneration,
       cancelled: false,
       committed: false,
     };
-    this.titleControl = control;
-    this.sessionChanging = true;
-    void this.completeTitleControl(control, title);
-    return control.done;
+    void this.completeTitleControl(control, title).catch(control.reject);
+    return control.promise;
   }
 
   private async completeTitleControl(control: TitleControl, title: string): Promise<void> {
+    using change = this.beginSessionChange(control);
     let commandFailure: Error | undefined;
     try {
       if (this.failure) throw this.failure;
@@ -1049,8 +893,7 @@ export class OmpRpcConnection {
         commandFailure = this.promptError(error);
       }
       if (this.failure) throw this.failure;
-      control.identityProbe ??= this.verifyLocalIdentity(control);
-      const verified = await control.identityProbe;
+      const verified = this.verifyTitleFile(control, await this.readLocalSessionFile());
       if (this.failure) throw this.failure;
       if (!verified || commandFailure) throw commandFailure ?? new Error("OMP prompt failed");
       if (control.cancelled) {
@@ -1061,10 +904,11 @@ export class OmpRpcConnection {
       try {
         state = await this.rpc.request("get_state");
       } catch (error) {
-        this.verifySessionIdentity(control, undefined);
+        this.verifyTitleFile(control, undefined);
         throw error;
       }
-      if (!this.verifySessionIdentity(control, state)) throw new Error("OMP prompt failed");
+      const file = sessionIdentitySchema.safeParse(state).data?.sessionFile;
+      if (!this.verifyTitleFile(control, file)) throw new Error("OMP prompt failed");
       const expectedTitle = title.replace(nativeTitleControlCharacters, " ").replace(nativeTitleSpaces, " ").trim();
       const actual = sessionTitleSchema.safeParse(state);
       if (!actual.success || !expectedTitle || actual.data.sessionName !== expectedTitle) throw new Error("OMP prompt failed");
@@ -1095,45 +939,21 @@ export class OmpRpcConnection {
           },
         });
       });
-      for (;;) {
-        const observed = this.notificationTail;
-        await Promise.race([observed, control.done]);
+      let observed: Promise<void>;
+      do {
+        observed = this.notificationTail;
+        await this.drainSessionNotifications(observed);
         if (this.failure) throw this.failure;
-        if (this.notificationTail === observed) break;
-      }
+      } while (this.notificationTail !== observed);
       control.resolve({ stopReason: "end_turn" });
     } catch (error) {
       if (this.failure && this.titleControl === control) this.invalidateSession();
-      control.reject(commandFailure ?? this.promptError(error));
-    } finally {
-      if (this.titleControl === control) {
-        this.titleControl = undefined;
-        this.sessionChanging = false;
-      }
+      throw commandFailure ?? this.promptError(error);
     }
   }
 
   close(): void {
     this.rpc.close();
-  }
-
-  private async openExactSession(request: acp.ResumeSessionRequest | acp.LoadSessionRequest): Promise<acp.NewSessionResponse> {
-    const nativeSession = request.sessionId;
-    const startup = this.startupConfig(request._meta);
-    if (this.apps) startup.servers = servers(request.mcpServers);
-    if (!nativeSession) throw new Error("OMP native session id is required");
-    if (this.active || this.sessionChanging || this.goalChanging || this.cancellationInFlight) throw new Error("OMP work is still active");
-    this.sessionChanging = true;
-    try {
-      const origin = requestedProject(request._meta?.lody);
-      const project = origin ? await this.project(request.cwd, origin, nativeSession) : undefined;
-      if (this.apps) await this.apps.clear();
-      this.invalidateSession("single");
-      const state = await this.switchSession(nativeSession, project);
-      return await this.prepareSession(state, startup, project ? state.sessionId : undefined, project);
-    } finally {
-      this.sessionChanging = false;
-    }
   }
 
   private async requireSessionFile(sessionFile: string): Promise<void> {
@@ -1143,10 +963,9 @@ export class OmpRpcConnection {
   }
 
   private assertForkIdle(state: OmpState): void {
-    if (!this.ready || this.pendingStartupFork?.observedWork || state.isSettled !== true ||
-      state.queuedMessageCount !== 0 || state.hasPendingAsyncWork !== false ||
+    if (!this.ready || this.pendingStartupFork?.observedWork || !verifiedIdle.safeParse(state).success ||
       (state.queuedMessages !== undefined && !emptyForkQueue.safeParse(state.queuedMessages).success) ||
-      state.isStreaming !== false || state.isCompacting !== false || state.goal != null) {
+      state.goal != null) {
       throw new Error("OMP could not confirm an idle native session");
     }
   }
@@ -1173,8 +992,7 @@ export class OmpRpcConnection {
 
   /** Called only for a new, unpublished RPC worker started with the native --fork flag. */
   async adoptStartupFork({ snapshot, startup, project }: StartupFork): Promise<acp.ForkSessionResponse> {
-    if (!this.pristine || this.sessionChanging) throw new Error("OMP session already selected");
-    this.sessionChanging = true;
+    using change = this.beginSessionChange("startup-fork");
     this.invalidateSession();
     this.pendingStartupFork = { observedWork: false };
     try {
@@ -1190,7 +1008,6 @@ export class OmpRpcConnection {
       return response;
     } finally {
       this.pendingStartupFork = undefined;
-      this.sessionChanging = false;
     }
   }
 
@@ -1237,28 +1054,15 @@ export class OmpRpcConnection {
     return state;
   }
 
-  private startupConfig(metadata: acp.NewSessionRequest["_meta"]): Startup {
-    const lody = metadata?.lody;
-    if (!lody || typeof lody !== "object" || !("sessionConfig" in lody)) return {};
-    const parsed = startupSessionConfigSchema.safeParse(lody.sessionConfig);
-    if (!parsed.success) throw new Error("OMP startup session configuration is invalid");
-    const options = parsed.data.configOptionValues;
-    const plan = options?.[LODY_PLAN_MODE_CONFIG_ID];
-    if (plan !== undefined && !this.host.booleanConfig) {
-      throw new Error("OMP startup configuration option is not supported");
-    }
-    return { model: parsed.data.modelId ?? options?.model, plan };
-  }
-
   mcpApps(sessionId: string): OmpApps {
     this.assertSession(sessionId);
-    if (this.failure || this.sessionChanging || !this.apps) throw new Error("MCP app is unavailable");
+    if (this.failure || this.sessionChange || !this.apps) throw new Error("MCP app is unavailable");
     return this.apps;
   }
 
   subagentControls(sessionId: string): OmpSubagents {
     this.assertSession(sessionId);
-    if (this.sessionChanging || !this.subagents) throw new Error("OMP subagent control is unavailable");
+    if (this.sessionChange || !this.subagents) throw new Error("OMP subagent control is unavailable");
     return this.subagents;
   }
 
@@ -1317,34 +1121,32 @@ export class OmpRpcConnection {
       requiredNativeId = state.sessionId;
     }
     const choosingPlan = startup.plan !== undefined;
-    const registrations = this.rpc.chunked && state.sessionId?.trim() && idle(state)
+    const registrations = this.rpc.chunked && state.sessionId?.trim() && reportedIdle(state)
       ? await this.readSchedules(state.sessionFile) : undefined;
     const strict = choosingPlan || !!this.pendingStartupFork;
-    let current = await this.readState(startup.model === undefined && !choosingPlan, undefined, strict);
+    let current = await this.readState({ activation: startup.model === undefined && !choosingPlan, strict });
     if (current.sessionFile !== state.sessionFile || (requiredNativeId && current.sessionId !== requiredNativeId)) {
       throw new Error("OMP selected a different session");
     }
     if (this.pendingStartupFork) this.assertForkIdle(current);
     if (choosingPlan) this.plan.assertReady(current);
     if (startup.model !== undefined) {
-      const selected = this.modelCatalog(models).get(startup.model);
+      const selected = modelCatalog(models).get(startup.model);
       if (!selected) throw new Error("OMP startup model is not available");
-      if (
-        current.isStreaming || current.isCompacting || current.hasPendingAsyncWork ||
-        (current.queuedMessageCount ?? 0) > 0 || current.isSettled === false
-      ) throw new Error("OMP work is still active");
+      if (reportsWork(current)) throw new Error("OMP work is still active");
       ({ state: current, models } = await this.applyModel(state.sessionFile, selected, !choosingPlan, strict));
       if (this.pendingStartupFork) this.assertForkIdle(current);
       if (requiredNativeId && current.sessionId !== requiredNativeId) throw new Error("OMP selected a different session");
     }
+    const catalog = modelCatalog(models);
     if (startup.plan !== undefined) {
       // A rejected model selection must not be followed by another native mutation.
-      this.modelConfiguration(current, models);
-      current = await this.plan.apply(current, startup.plan, () => this.readState(true, true, true), true);
+      checkCurrentModel(catalog, current);
+      current = await this.plan.apply(current, startup.plan, () => this.readState({ activation: true, strict: true }), true);
     }
     if (project) await project.verify(current);
     if (this.pendingStartupFork) this.assertForkIdle(current);
-    const configuration = this.modelConfiguration(current, models);
+    const configuration = sessionConfiguration(catalog, current, this.plan.value(current));
     if (choosingPlan && configuration.plan !== startup.plan) throw new Error("OMP plan mode is unavailable");
     if (this.failure) throw this.failure;
     this.sessionId = state.sessionFile;
@@ -1355,19 +1157,16 @@ export class OmpRpcConnection {
     this.sessionGeneration += 1;
     this.usage = new SessionUsageAccumulator();
     this.usageModels.clear();
-    this.models = configuration.models;
-    this.modelChoices = configuration.modelChoices;
-    this.displayedPlan = configuration.plan;
+    this.configuration = configuration;
     if (this.rpc.chunked && this.nativeSessionId.trim()) {
       this.schedules = new ScheduleCursor();
-      if (registrations && state.sessionId === current.sessionId && idle(current)) this.reportSchedules(registrations);
+      if (registrations && state.sessionId === current.sessionId && reportedIdle(current)) this.reportSchedules(registrations);
     }
     const jobs = new Set<string>();
-    if (this.host.activity) {
-      this.activity = new OmpSessionActivity(this.sessionId, this.seenActivityCalls, jobs,
-        (level) => this.enqueueNotification(() => this.host.activity!(level)));
-      this.activity.begin(current.isStreaming === true, current.isCompacting === true);
-    }
+    // Tool pairing needs native activity even when the client doesn't subscribe to levels.
+    this.activity = new OmpSessionActivity(this.sessionId, this.seenActivityCalls, jobs,
+      this.host.activity && ((level) => this.enqueueNotification(() => this.host.activity!(level))));
+    this.activity.begin(current.isStreaming === true, current.isCompacting === true);
     this.background = new OmpBackground(this.sessionId, this.seenBackgroundCalls, jobs,
       (notification) => this.enqueueNotification(() => this.host.update(notification)));
     if (this.subagentSubscription) {
@@ -1377,7 +1176,7 @@ export class OmpRpcConnection {
       this.subagents = new OmpSubagents(file, this.rpc, this.seenTaskCalls, async () => {
         const state = await this.readState();
         if (state.sessionFile !== file || (nativeId && state.sessionId !== nativeId)) {
-          if (this.sessionGeneration === generation && this.sessionId === file && !this.sessionChanging) {
+          if (this.sessionGeneration === generation && this.sessionId === file && !this.sessionChange) {
             this.invalidateSession();
             if (this.active) this.rpc.close();
           }
@@ -1394,7 +1193,7 @@ export class OmpRpcConnection {
     for (const frame of buffered ?? []) this.event(frame);
     const restored = readGoal(current.goal);
     if (restored) this.publishGoal(restored);
-    if (restored || this.activity || this.host.rateLimits || registrations?.pending.length) {
+    if (restored || this.host.activity || this.host.rateLimits || registrations?.pending.length) {
       await this.drainSessionNotifications();
       if (this.failure) throw this.failure;
     }
@@ -1409,7 +1208,7 @@ export class OmpRpcConnection {
       throw new Error("OMP selected a different model");
     }
     const models = await this.readModels();
-    const state = await this.readState(activation, true, exact);
+    const state = await this.readState({ activation, selection: true, strict: exact });
     if (state.sessionFile !== sessionFile) throw new Error("OMP selected a different session");
     if (!state.model || state.model.provider !== selected.provider || state.model.id !== selected.id) {
       throw new Error("OMP selected a different model");
@@ -1424,45 +1223,10 @@ export class OmpRpcConnection {
     return result.data.models;
   }
 
-  private modelCatalog(models: OmpModel[]): Map<string, OmpModel> {
-    const modelChoices = new Map<string, OmpModel>();
-    for (const model of models) {
-      const value = `${model.provider}/${model.id}`;
-      const previous = modelChoices.get(value);
-      if (previous && (previous.provider !== model.provider || previous.id !== model.id)) {
-        throw new Error("OMP model catalog contains ambiguous values");
-      }
-      if (!previous) modelChoices.set(value, model);
-    }
-    return modelChoices;
-  }
-
-  private modelConfiguration(state: OmpState, models: OmpModel[]) {
-    const modelChoices = this.modelCatalog(models);
-    const plan = this.plan.value(state);
-    const configOptions: acp.SessionConfigOption[] = plan === undefined ? [] : [createPlanModeConfigOption(plan)];
-    if (!state.model) {
-      modelChoices.clear();
-      return { configOptions, modelChoices, plan, models };
-    }
-    const currentValue = `${state.model.provider}/${state.model.id}`;
-    const current = modelChoices.get(currentValue);
-    if (!current || current.provider !== state.model.provider || current.id !== state.model.id) {
-      throw new Error("OMP current model is not available in the catalog");
-    }
-    configOptions.unshift({
-      id: "model",
-      name: "Model",
-      category: "model",
-      type: "select",
-      currentValue,
-      options: Array.from(modelChoices, ([value, model]) => ({ value, name: model.name })),
-    });
-    return { configOptions, modelChoices, plan, models };
-  }
-
-  private clearManualCompaction(): void {
-    this.manualCompaction?.activity.settle(false);
+  private clearManualCompaction(owner?: string): void {
+    if (!this.manualCompaction || (owner !== undefined && this.manualCompaction.promptId !== owner)) return;
+    this.activity?.releaseCompactions(this.manualCompaction);
+    this.manualCompaction.settle(false);
     this.manualCompaction = undefined;
   }
 
@@ -1487,17 +1251,17 @@ export class OmpRpcConnection {
     this.currentGoal = undefined;
     this.sessionId = "";
     this.nativeSessionId = "";
-    this.models = [];
-    this.modelChoices.clear();
+    this.configuration = undefined;
     this.plan.reset();
-    this.displayedPlan = undefined;
   }
 
-  private async readState(activation = false, selection = activation, strict = false): Promise<OmpState> {
+  private async readState({ activation = false, selection = activation, strict = false }: {
+    activation?: boolean; selection?: boolean; strict?: boolean;
+  } = {}): Promise<OmpState> {
     const state = asState(await this.rpc.request("get_state", {}, (raw, exact) => {
       if (strict && !exact) throw new Error("OMP did not identify the state response");
       if (strict) this.plan.markState();
-      if (activation && this.host.activity) this.activationFrames = [];
+      if (activation) this.activationFrames = [];
       if (selection && this.host.rateLimits) this.limits.prepare(raw);
     }));
     if (state.sessionName !== undefined) this.preserveTitle();
@@ -1521,8 +1285,8 @@ export class OmpRpcConnection {
     this.seenUiIds.add(frame.id);
     const active = this.active;
     if (!this.ready || !this.nativeSessionId || !this.sessionId || !active || active.goal ||
-      active.abortState || active.commandFailure || active.completion || active.terminal?.sessionSettled ||
-      active.sessionFile !== this.sessionId || this.sessionChanging) return;
+      active.abortState || active.commandFailure || active.completion || active.terminal === "settled" ||
+      active.sessionFile !== this.sessionId || this.sessionChange) return;
     const hint = editorPrefill.safeParse(frame).data;
     if (!hint || (hint.sessionFile !== undefined && hint.sessionFile !== this.sessionId) ||
       (hint.sessionId !== undefined && hint.sessionId !== this.nativeSessionId && hint.sessionId !== this.sessionId) ||
@@ -1535,10 +1299,10 @@ export class OmpRpcConnection {
   private publishNotice(frame: Record<string, unknown>): void {
     const active = this.active;
     const sessionId = this.sessionId;
-    if (!this.ready || !this.nativeSessionId?.trim() || !sessionId || this.sessionChanging ||
+    if (!this.ready || !this.nativeSessionId?.trim() || !sessionId || this.sessionChange ||
       !active?.admitted || active.noticeRun !== "open" || active.goal || active.localHandled ||
       active.sessionFile !== sessionId || active.generation !== this.sessionGeneration ||
-      active.abortState || active.commandFailure || active.completion || active.terminal?.sessionSettled === true) return;
+      active.abortState || active.commandFailure || active.completion || active.terminal === "settled") return;
     const notice = runNotice(frame, sessionId, this.nativeSessionId, this.acceptUnscopedUi);
     if (!notice) return;
     this.enqueueNotification(() => {
@@ -1581,10 +1345,10 @@ export class OmpRpcConnection {
     const owner = this.active;
     this.apps?.observe(frame, !!owner?.admitted && owner.rootRun === "active" && owner.noticeRun === "open" &&
       !owner.abortState && !owner.commandFailure && !owner.goal && !owner.terminal && !owner.completion &&
-      !this.sessionChanging && owner.sessionFile === this.sessionId);
+      !this.sessionChange && owner.sessionFile === this.sessionId);
     if (this.failure) return;
     if (frame.type === "title_change" || frame.type === "session_title_changed" ||
-      (frame.type === "session_info_update" && hasOwn(frame, "title")) ||
+      (frame.type === "session_info_update" && Object.hasOwn(frame, "title")) ||
       (frame.type === "extension_ui_request" && frame.method === "setTitle")) this.preserveTitle();
     if (this.host.suggestion && frame.type === "extension_ui_request") this.prefill(frame);
     // Only the verified final state may anchor events between its reply and activation.
@@ -1597,21 +1361,30 @@ export class OmpRpcConnection {
       this.ready = true;
       return;
     }
-    const wrongSession =
-      (typeof frame.sessionId === "string" && !!this.nativeSessionId &&
-        frame.sessionId !== this.nativeSessionId && frame.sessionId !== this.sessionId) ||
-      (hasOwn(frame, "sessionFile") && frame.sessionFile !== this.sessionId);
-    const unbound = wrongSession || (hasOwn(frame, "sessionId") &&
-      frame.sessionId !== this.nativeSessionId && frame.sessionId !== this.sessionId);
-    const child = "parentToolCallId" in frame || "subagentId" in frame || "parentTaskId" in frame;
+    // A failed readback can invalidate the selected file while notifications
+    // drain. Only settlement still belongs to the original, immutable binding.
+    const settling = frame.type === "session_settled" ? owner : undefined;
+    const file = settling?.sessionFile ?? this.sessionId;
+    const nativeId = settling?.nativeSessionId ?? this.nativeSessionId;
+    const foreignId = frame.sessionId !== nativeId && frame.sessionId !== file;
+    const wrongSession = (typeof frame.sessionId === "string" && !!nativeId && foreignId) ||
+      (Object.hasOwn(frame, "sessionFile") && frame.sessionFile !== file);
+    const unbound = wrongSession || (Object.hasOwn(frame, "sessionId") && foreignId);
+    const child = isChildFrame(frame);
     const retry = frame.type === "auto_retry_start" || frame.type === "auto_retry_end";
-    // Check ownership before either activity consumer or the terminal handlers can act.
-    // A steering ticket has its own prompt_result ID, distinct from the root prompt.
-    if (retry || frame.type === "agent_start" || frame.type === "agent_end" ||
+    const manual = frame.type === "manual_compaction_start" || frame.type === "manual_compaction_end";
+    const compaction = manual || frame.type === "auto_compaction_start" || frame.type === "auto_compaction_end";
+    if (retry || compaction || frame.type === "agent_start" || frame.type === "agent_end" ||
       frame.type === "prompt_result" || frame.type === "session_settled") {
-      const id = frame.type === "prompt_result" ? frame.id : owner?.id;
-      if (child || unbound || (hasOwn(frame, "sessionId") && !frame.sessionId) ||
-        (hasOwn(frame, "promptId") && frame.promptId !== id) || (hasOwn(frame, "id") && frame.id !== id)) return;
+      // Check raw session and child scope before validation strips them. Compaction
+      // keeps promptId through validation because a native pair can outlive its turn.
+      if (child || unbound || (Object.hasOwn(frame, "sessionId") && !frame.sessionId)) return;
+      if (!compaction) {
+        // Steering tickets have their own result ID.
+        const id = frame.type === "prompt_result" ? frame.id : owner?.id;
+        if ((Object.hasOwn(frame, "promptId") && frame.promptId !== id) ||
+          (Object.hasOwn(frame, "id") && frame.id !== id)) return;
+      }
     }
     if (this.host.rateLimits) this.limits.event(frame, this.active?.id);
     if (frame.type === "notice") return this.publishNotice(frame);
@@ -1627,7 +1400,7 @@ export class OmpRpcConnection {
       const eligible = owner?.admitted && this.ready && this.nativeSessionId.trim() && !unbound &&
         owner.rootRun === "active" && owner.noticeRun === "open" && !owner.goal && !owner.localHandled &&
         !owner.abortState && !owner.commandFailure && !owner.completion && !owner.terminal &&
-        !this.sessionChanging && owner.sessionFile === this.sessionId && owner.generation === this.sessionGeneration && !child;
+        !this.sessionChange && owner.sessionFile === this.sessionId && owner.generation === this.sessionGeneration && !child;
       // Check both aliases before acceptMessage records the new native origin.
       const start = eligible && !reused && frame.type === "message_start" ? this.imageStart(owner, frame) : undefined;
       const matches = owner?.images?.matches(frame, (id) => this.messageGenerations.has("response:" + id));
@@ -1641,16 +1414,16 @@ export class OmpRpcConnection {
       if (owner && start) owner.images = start;
     } else if (wrongSession) return;
     const active = this.active;
-    if (!this.sessionId && frame.type === "extension_ui_request" && !hasOwn(frame, "sessionId")) {
+    if (!this.sessionId && frame.type === "extension_ui_request" && !Object.hasOwn(frame, "sessionId")) {
       // A native dialog may block session preparation. No prompt owns it yet.
       this.dialogs.observe(frame);
       return;
     }
-    if (this.sessionId && (!hasOwn(frame, "sessionId") ||
+    if (this.sessionId && (!Object.hasOwn(frame, "sessionId") ||
       frame.sessionId === this.nativeSessionId || frame.sessionId === this.sessionId)) {
+      const activity = retry || compaction ? activityFrame.safeParse(frame).data : undefined;
       if (active && !child) {
-        if (active.terminal?.sessionSettled === true && (frame.type === "agent_start" ||
-          (frame.type === "auto_retry_start" && activityFrame.safeParse(frame).success))) {
+        if (active.terminal === "settled" && (frame.type === "agent_start" || activity?.type === "auto_retry_start")) {
           active.superseded = true;
           active.activities.interruptRetry();
         }
@@ -1666,8 +1439,8 @@ export class OmpRpcConnection {
           }
         }
         // A yielded abort can precede the corresponding terminal response.
-        if (frame.type === "agent_end" && frame.yielded === true && Array.isArray(frame.messages) &&
-          lastAssistantMessage(frame.messages)?.stopReason === "aborted") active.noticeRun = "cancelled";
+        if (frame.type === "agent_end" && frame.yielded === true &&
+          assistantStatus(frame.messages) === "aborted") active.noticeRun = "cancelled";
         if (frame.type === "agent_end" || frame.type === "session_settled") active.rootRun = "ended";
         if (active.rootRun === "ended") {
           this.flushImages(active);
@@ -1675,19 +1448,29 @@ export class OmpRpcConnection {
         }
         if (frame.type === "session_settled" && active.noticeRun === "open") active.noticeRun = "settled";
       }
-      // A new root still fences the old prompt's text and usage when retry projection is disabled.
-      const retryOwner = active && (!this.ready || active.admittedRoot) && !active.superseded ? active.activities : undefined;
-      if (retry && !this.retries.accept(frame, retryOwner)) return;
+      if (retry || compaction) {
+        if (!activity) return;
+        let target = active?.activities;
+        if (activity.type === "auto_retry_start" || activity.type === "auto_retry_end") {
+          if (active?.superseded || (this.ready && !active?.admittedRoot)) target = undefined;
+          if (!this.retries.accept(activity, target)) return;
+        } else if (active?.completion || active?.activityReleased || active?.terminal === "settled") target = undefined;
+        const reserved = manual ? this.manualCompaction : undefined;
+        const started = reserved?.manualRunning;
+        this.activity?.observeActivity(activity, this.background?.wakeCount ?? 0, reserved ?? target);
+        if (started && !reserved.manualRunning) this.clearManualCompaction();
+        return;
+      }
       if (!active && frame.type === "session_settled") this.retries.abandon();
       this.steering.observe(frame, reused);
       if (this.failure) return;
       const allowTool = !!active && !active.commandFailure && !active.abortState &&
-        active.goal?.phase !== "checking" && active.terminal?.sessionSettled !== true && !active.completion;
+        active.goal?.phase !== "checking" && active.terminal !== "settled" && !active.completion;
       const observeRoot = allowTool || (this.activity?.running === true &&
         (!active || active.activityReleased || !!active.commandFailure));
       this.background?.observe(frame, observeRoot);
       if (frame.type === "session_settled") this.background?.settle();
-      this.activity?.observe(frame, observeRoot, this.background?.wakeCount ?? 0);
+      if (!child) this.activity?.observe(frame, observeRoot, this.background?.wakeCount ?? 0);
       this.subagents?.observe(frame, allowTool);
       if (active?.goal?.phase !== "checking") this.dialogs.observe(frame);
       if (frame.type === "goal_updated") {
@@ -1700,110 +1483,37 @@ export class OmpRpcConnection {
         return;
       }
       if (active?.goal && active.goal.phase !== "checking" && this.receiveGoalTurn(active, frame)) return;
-      const manual = this.manualCompaction?.activity;
-      if (manual && (frame.type === "manual_compaction_start" || frame.type === "manual_compaction_end")) {
-        const started = manual.manualRunning;
-        manual.accept(frame);
-        if (started && !manual.manualRunning) this.clearManualCompaction();
-      } else if (!retry || retryOwner) {
-        active?.activities.accept(frame);
-      }
     }
     if (frame.type === "agent_end" && active) {
-      if (active.commandFailure || active.terminal?.sessionSettled === true) return;
-      if (hasOwn(frame, "yielded")) {
-        if (typeof frame.yielded !== "boolean") {
-          throw new Error("OMP root yield does not provide a verified yield marker");
-        }
+      if (active.commandFailure || active.terminal === "settled") return;
+      const end = agentEnd(frame, active.terminal === "waiting" ? "waiting" : active.legacyTerminal ? "legacy" : "current");
+      if (!end) return;
+      if (end.kind === "yield") {
         active.legacyTerminal = false;
-        const terminal = active.terminal;
-        if (!frame.yielded || terminal?.sessionSettled !== false) return;
-        if (!hasOwn(frame, "messages") || !Array.isArray(frame.messages)) {
-          throw new Error("OMP root yield does not provide verified messages");
-        }
-        const assistantMessage = lastAssistantMessage(frame.messages);
-        const stopReason = assistantMessage?.stopReason;
-        if (assistantMessage && (typeof stopReason !== "string" || !hasOwn(assistantStopReasons, stopReason))) {
-          throw new Error("OMP root yield does not provide a verified stop reason");
-        }
-        // Only a true yield contributes; retry errors have yielded:false.
-        absorbPromptOutcome(active, stopReason === "error" || stopReason === "aborted" ? stopReason : "completed");
-        return;
-      }
-      if (!active.legacyTerminal) return;
-      if (hasOwn(frame, "isTerminal")) {
-        if (typeof frame.isTerminal !== "boolean") {
-          void this.finishPrompt(active, { status: "error" });
-          return;
-        }
-        if (frame.isTerminal === false) return;
-      }
-      if (hasOwn(frame, "messages") && !Array.isArray(frame.messages)) {
-        void this.finishPrompt(active, { status: "error" });
-        return;
-      }
-      const messages = hasOwn(frame, "messages") && Array.isArray(frame.messages) ? frame.messages : [];
-      const assistantMessage = lastAssistantMessage(messages);
-      if (!assistantMessage) {
-        if (active.abortState === "requested") {
-          active.pendingLegacyCancel = true;
-          return;
-        }
-        if (active.abortState === "acknowledged") {
-          void this.finishPrompt(active, { status: "aborted" });
-          return;
-        }
-        void this.finishPrompt(active, { status: "error" });
-        return;
-      }
-      const assistantStopReason = assistantMessage.stopReason;
-      if (typeof assistantStopReason !== "string" || !hasOwn(assistantStopReasons, assistantStopReason)) {
-        void this.finishPrompt(active, { status: "error" });
-        return;
-      }
-      if (assistantStopReason === "error") {
-        void this.finishPrompt(active, { status: "error" });
-        return;
-      }
-      void this.finishPrompt(active, {
-        status: assistantStopReason === "aborted" ? "aborted" : "completed",
-      });
+        if (end.status) absorbPromptOutcome(active, end.status);
+      } else if (end.status !== "empty") this.finishPrompt(active, end.status);
+      else if (active.abortState === "requested") active.pendingLegacyCancel = true;
+      else this.finishPrompt(active, active.abortState === "acknowledged" ? "aborted" : "error");
       return;
     }
-    if (frame.type === "prompt_result" && typeof frame.id === "string") {
-      if (!active || active.id !== frame.id) return;
+    if (frame.type === "prompt_result" && active && active.id === frame.id) {
       // A duplicate result cannot reopen an already settled success while notifications drain.
-      if (active.promptResultReceived && active.terminal?.sessionSettled === true && active.outcome === "completed" &&
+      if (active.promptResultReceived && active.terminal === "settled" && active.outcome === "completed" &&
         !active.abortState && !active.commandFailure) return;
       // A matching native result ends tool authority even when settlement is still pending.
       this.apps?.settle();
       this.steering.endRun();
-      if (this.failure) return;
-      if (frame.agentInvoked === false) active.localHandled = true;
-      const hasCurrentSettlement = hasOwn(frame, "status") || hasOwn(frame, "sessionSettled");
-      if (frame.agentInvoked === false && !hasCurrentSettlement) {
-        active.promptResultReceived = true;
-        void this.finishPrompt(active, { status: "completed" });
-        return;
-      }
-      applyCurrentPromptSettlement(
-        active,
-        frame,
-        "result",
-        (target, terminal) => {
-          void this.finishPrompt(target, terminal);
-        },
-        (error) => this.fail(error),
-      );
+      if (!this.failure) this.receiveResult(active, frame, "result");
       return;
     }
-    if (frame.type === "session_settled" && this.active?.terminal) {
-      void this.finishPrompt(this.active, { ...this.active.terminal, sessionSettled: true });
+    if (frame.type === "session_settled" && active?.terminal) {
+      active.terminal = "settled";
+      this.finishPrompt(active);
       return;
     }
     if (frame.type === "message_end" && active) {
       this.accountUsage(frame);
-      if (this.ready && !active.completion && active.terminal?.sessionSettled !== true) {
+      if (this.ready && !active.completion && active.terminal !== "settled") {
         const role = z.object({ role: z.string() }).safeParse(frame.message).data?.role;
         const id = typeof frame.messageId === "string" && frame.messageId ? frame.messageId : undefined;
         const fresh = id && !this.seenTurnMessages.has(id);
@@ -1823,7 +1533,7 @@ export class OmpRpcConnection {
   private acceptMessage(frame: Record<string, unknown>, wrongSession: boolean): boolean {
     const active = this.active;
     const generation =
-      active && !active.superseded && active.goal?.phase !== "checking" && this.sessionId && !this.sessionChanging && !wrongSession
+      active && !active.superseded && active.goal?.phase !== "checking" && this.sessionId && !this.sessionChange && !wrongSession
         ? active.generation
         : 0;
     const message = frame.message;
@@ -1850,7 +1560,7 @@ export class OmpRpcConnection {
         }
       }
       origin ??= { generation, usageId: messageId ?? responseId!, ids: [] };
-      if (this.modelChangeFailure || this.titleControl) origin.generation = 0;
+      if (this.sessionChange === "config" || this.titleControl) origin.generation = 0;
       if (messageId && !messageOrigin) {
         this.messageGenerations.set(messageId, origin);
         origin.ids.push(messageId);
@@ -1922,14 +1632,15 @@ export class OmpRpcConnection {
     if (usage) this.enqueueNotification(() => this.host.usage(usage));
   }
 
-  // Activation and history reads hold sessionChanging exclusively. A stalled client write
-  // must not hide a native stream failure from the request that owns the session.
-  private async drainSessionNotifications(): Promise<void> {
+  // EOF interrupts an exclusive owner's wait for one snapshot. For config and
+  // rename, recheck the tail in the caller: an await after the final comparison
+  // would let another notification arrive before that owner releases the session.
+  private async drainSessionNotifications(snapshot = this.notificationTail): Promise<void> {
     if (this.failure) return;
-    const failed = deferred<void>();
-    this.interruptSessionDrain = () => failed.resolve();
+    const failed = Promise.withResolvers<void>();
+    this.interruptSessionDrain = failed.resolve;
     try {
-      await Promise.race([this.notificationTail, failed.promise]);
+      await Promise.race([snapshot, failed.promise]);
     } finally {
       this.interruptSessionDrain = undefined;
     }
@@ -1948,16 +1659,36 @@ export class OmpRpcConnection {
     this.notificationTail = run.catch(() => undefined);
   }
 
-  private finishPrompt(active: ActivePrompt, frame: Record<string, unknown>): Promise<void> {
-    if (this.active !== active) return Promise.resolve();
+  private receiveResult(active: ActivePrompt, frame: Record<string, unknown>, source: "ack" | "result"): void {
+    if (frame.agentInvoked === false) active.localHandled = true;
+    const result = promptResult(frame);
+    if (!result) return this.fail(new Error("OMP terminal result does not provide verified status and settlement"));
+    // Validate even a late ACK. Only prior native results take precedence.
+    // A later result can refine settlement but cannot erase an earlier error or abort.
+    if (source === "ack" && active.promptResultReceived) return;
+    if (source === "result") active.promptResultReceived = true;
+    if (result.settled !== undefined) {
+      active.legacyTerminal = false;
+      active.terminal = result.settled ? "settled" : "waiting";
+      if (!result.settled) {
+        // A successful local ACK may already have prompted the one allowed
+        // identity read. It cannot prove which file a newly held run will settle on.
+        if (active.localIdentity && !active.commandFailure) active.localIdentity = "lost";
+        return absorbPromptOutcome(active, result.status);
+      }
+    }
+    this.finishPrompt(active, result.status);
+  }
+
+  private finishPrompt(active: ActivePrompt, status?: PromptStatus): void {
+    if (this.active !== active) return;
     this.flushImages(active);
-    absorbPromptOutcome(active, frame.status);
-    if (frame.sessionSettled === true) active.terminal = frame;
-    if (active.terminal?.sessionSettled !== false) {
+    if (status) absorbPromptOutcome(active, status);
+    if (active.terminal !== "waiting") {
       this.steering.endRun();
-      if (this.active !== active) return Promise.resolve();
+      if (this.active !== active) return;
       this.subagents?.settle();
-      if (!active.activityReleased && (active.terminal?.sessionSettled === true ||
+      if (!active.activityReleased && (active.terminal === "settled" ||
         (!active.commandFailure && !active.localHandled && active.legacyTerminal))) {
         active.activityReleased = true;
         this.background?.settle();
@@ -1966,66 +1697,68 @@ export class OmpRpcConnection {
       this.apps?.settle();
       this.dialogs.close();
       const waitForRetry = this.ready && !!this.nativeSessionId.trim() && active.admittedRoot &&
-        active.promptResultReceived && active.terminal?.sessionSettled === true && active.outcome === "completed" &&
+        active.promptResultReceived && active.terminal === "settled" && active.outcome === "completed" &&
         !active.localHandled && !active.abortState && !active.commandFailure && !active.goal &&
         active.generation === this.sessionGeneration && active.sessionFile === this.sessionId;
+      this.activity?.releaseCompactions(active.activities);
       active.activities.settle(active.outcome === "aborted", waitForRetry ? () => this.retries.abandon() : undefined);
       if (!active.activities.retryDrain) this.retries.abandon();
-      if (this.manualCompaction?.owner === active.id && (!active.localHandled || active.outcome !== "completed" || active.commandFailure)) {
-        this.clearManualCompaction();
-      }
+      // Failure revokes the reservation immediately, even while a local
+      // identity read is in flight. A successful result still needs its ACK.
+      if (active.outcome !== "completed" || active.commandFailure) this.clearManualCompaction(active.id);
     }
-    if (active.completion) return active.completion;
-    const completion: Promise<void> = this.completePrompt(active, frame).finally(() => {
+    if (active.completion) return;
+    const completion = this.completePrompt(active).finally(() => {
       if (active.completion !== completion) return;
       active.completion = undefined;
       // Settlement or abort ACK can arrive while the shared completion is returning.
       if (this.active === active && active.terminal &&
-        active.terminal.sessionSettled !== false && active.abortState !== "requested") {
-        void this.finishPrompt(active, active.terminal);
+        active.terminal !== "waiting" && active.abortState !== "requested") {
+        this.finishPrompt(active);
       }
     });
     active.completion = completion;
-    return completion;
   }
 
-  private async verifyLocalIdentity(operation: ActivePrompt | TitleControl): Promise<boolean> {
+  private async readLocalSessionFile(): Promise<string | undefined> {
     try {
-      return this.verifySessionIdentity(operation, await this.rpc.request("get_session_stats"));
+      const stats = await this.rpc.request("get_session_stats");
+      return sessionIdentitySchema.safeParse(stats).data?.sessionFile;
     } catch {
       // An unsupported/rejected query cannot prove the original file identity.
-      return this.verifySessionIdentity(operation, undefined);
+      return undefined;
     }
   }
 
-  private verifySessionIdentity(operation: ActivePrompt | TitleControl, value: unknown): boolean {
-    if (this.active !== operation && this.titleControl !== operation) return false;
-    const result = sessionIdentitySchema.safeParse(value);
-    if (result.success && result.data.sessionFile === operation.sessionFile) return true;
-    if (operation.generation === this.sessionGeneration) this.invalidateSession();
+  private verifyTitleFile(control: TitleControl, file: string | undefined): boolean {
+    if (this.titleControl !== control) return false;
+    if (file === control.sessionFile) return true;
+    if (control.generation === this.sessionGeneration) this.invalidateSession();
     return false;
+  }
+
+  // Recheck both after a native read and immediately before sending its
+  // derived update. Already accepted output and tool cleanup still drain.
+  private canPublishSnapshot(active: ActivePrompt): boolean {
+    return !this.failure && this.active === active && this.sessionId === active.sessionFile &&
+      this.sessionGeneration === active.generation && active.terminal !== "waiting" && active.localIdentity !== "lost";
   }
 
   private async publishSuggestion(active: ActivePrompt, draft: LodyPromptSuggestion): Promise<void> {
     const send = this.host.suggestion;
     if (!send) return;
     const raw = await this.rpc.optionalSnapshot("get_state").catch(() => undefined);
-    if (this.active !== active || active.sessionFile !== this.sessionId || this.failure ||
-      !raw || typeof raw !== "object") return;
+    if (!this.canPublishSnapshot(active) || !raw || typeof raw !== "object") return;
     if (("sessionFile" in raw && raw.sessionFile !== this.sessionId) ||
       ("sessionId" in raw && raw.sessionId !== this.nativeSessionId)) {
       this.invalidateSession();
       absorbPromptOutcome(active, "error");
       return;
     }
-    if (!("sessionFile" in raw && "sessionId" in raw) || active.abortState || active.commandFailure ||
-      active.outcome !== "completed") return;
+    if (!("sessionFile" in raw && "sessionId" in raw)) return;
     this.enqueueNotification(() => {
-      // A preceding write can keep the draft queued across Stop, invalidation or EOF.
-      if (this.failure || this.active !== active || active.sessionFile !== this.sessionId ||
-        active.generation !== this.sessionGeneration || active.abortState || active.commandFailure ||
-        active.outcome !== "completed" || active.terminal?.sessionSettled === false) return;
-      return send(draft);
+      if (this.canPublishSnapshot(active) && !active.abortState && !active.commandFailure &&
+        active.outcome === "completed") return send(draft);
     });
   }
 
@@ -2039,11 +1772,11 @@ export class OmpRpcConnection {
   }
 
   private reportSchedules(snapshot: Schedules): void {
-    const sessionId = this.sessionId;
-    const generation = this.sessionGeneration;
+    const { active, sessionId, sessionGeneration } = this;
     for (const update of this.schedules?.observe(snapshot) ?? []) {
       this.enqueueNotification(() => {
-        if (this.failure || this.sessionId !== sessionId || this.sessionGeneration !== generation) return;
+        if (active ? !this.canPublishSnapshot(active)
+          : this.failure || this.sessionId !== sessionId || this.sessionGeneration !== sessionGeneration) return;
         return this.host.update({ sessionId, update });
       });
     }
@@ -2052,10 +1785,10 @@ export class OmpRpcConnection {
   private async refreshSchedules(active: ActivePrompt): Promise<void> {
     try {
       const snapshot = await this.readSchedules(active.sessionFile);
-      if (!snapshot?.changes.length || this.active !== active) return;
+      if (!snapshot?.changes.length || !this.canPublishSnapshot(active)) return;
       await this.historyState(active.sessionFile, this.nativeSessionId, true);
-      if (this.active === active && !active.abortState && !active.commandFailure &&
-        active.generation === this.sessionGeneration && active.outcome === "completed") this.reportSchedules(snapshot);
+      if (this.canPublishSnapshot(active) && !active.abortState && !active.commandFailure &&
+        active.outcome === "completed") this.reportSchedules(snapshot);
     } catch {
       if (this.sessionId !== active.sessionFile) absorbPromptOutcome(active, "error");
     }
@@ -2069,8 +1802,8 @@ export class OmpRpcConnection {
       const turnId = completedTurn(file, entries, user, assistant);
       if (!turnId || this.issuedTurns.has(turnId) || this.active !== active) return;
       const state = await this.historyState(file, this.nativeSessionId, true);
-      if (this.active !== active || active.abortState || active.commandFailure || active.outcome !== "completed" ||
-        active.localHandled || this.sessionId !== file) return;
+      if (!this.canPublishSnapshot(active) || active.abortState || active.commandFailure ||
+        active.outcome !== "completed" || active.localHandled) return;
       const scheduled = this.schedules && schedules(file, all);
       if (scheduled) this.reportSchedules(scheduled);
       this.issuedTurns.add(turnId);
@@ -2082,7 +1815,7 @@ export class OmpRpcConnection {
           if (!active.title || !active.admitted || this.failure || this.active !== active ||
             this.cancellationInFlight === active || file !== this.sessionId ||
             active.abortState || active.commandFailure || active.localHandled || active.outcome !== "completed" ||
-            active.terminal?.sessionSettled !== true || this.currentGoal) return;
+            active.terminal !== "settled" || this.currentGoal) return;
           return this.host.update({
             sessionId: file, update: { sessionUpdate: "session_info_update", title: active.title,
               _meta: { lody: { titleSource: "generated" } } },
@@ -2100,18 +1833,18 @@ export class OmpRpcConnection {
       const state = asState(await this.rpc.optionalSnapshot("get_state", (_, exact) => {
         if (!exact) throw new Error("OMP did not identify the state response");
       }));
-      if (this.active !== active || this.failure || active.sessionFile !== this.sessionId) return;
+      if (!this.canPublishSnapshot(active)) return;
       if (state.sessionId !== this.nativeSessionId || state.sessionFile !== this.sessionId) {
         this.invalidateSession();
         absorbPromptOutcome(active, "error");
         return;
       }
-      if (this.plan.value(state) === this.displayedPlan) return;
-      const configuration = this.modelConfiguration(state, this.models);
-      this.modelChoices = configuration.modelChoices;
-      this.displayedPlan = configuration.plan;
+      const plan = this.plan.value(state);
+      if (!this.configuration || plan === this.configuration.plan) return;
+      const configuration = sessionConfiguration(this.configuration.catalog, state, plan);
+      this.configuration = configuration;
       this.enqueueNotification(() => {
-        if (this.failure || this.active !== active || this.sessionId !== active.sessionFile) return;
+        if (!this.canPublishSnapshot(active)) return;
         return this.host.update({ sessionId: active.sessionFile,
           update: { sessionUpdate: "config_option_update", configOptions: configuration.configOptions } });
       });
@@ -2120,68 +1853,86 @@ export class OmpRpcConnection {
     }
   }
 
-  private async completePrompt(active: ActivePrompt, frame: Record<string, unknown>): Promise<void> {
-    let identityVerified = true;
+  private async completePrompt(active: ActivePrompt): Promise<void> {
     for (;;) {
-      const retry = active.activities.retryDrain;
-      if (retry) {
-        await retry;
+      // A result can omit agentInvoked. Only the ACK may tell us to keep a
+      // /compact reservation or to verify local identity after settlement.
+      const compact = this.manualCompaction?.promptId === active.id;
+      const local = active.localHandled || active.commandFailure;
+      const pending = active.activities.retryDrain ?? (local || compact ? active.dispatch : undefined);
+      if (pending) {
+        await pending;
         if (this.active !== active) return;
         continue;
       }
-      if (active.localHandled || active.commandFailure) {
-        active.identityProbe ??= this.verifyLocalIdentity(active);
-        identityVerified = await active.identityProbe;
+      if (compact && !active.localHandled) this.clearManualCompaction();
+      if (local && !active.localIdentity) {
+        if (active.terminal === "waiting") return;
+        active.localIdentity = "checking";
+        const file = await this.readLocalSessionFile();
+        if (this.active !== active) return;
+        if (active.localIdentity === "checking") active.localIdentity = file === active.sessionFile ? "verified" : "lost";
+        continue;
       }
-      if (this.active !== active) return;
       const observed = this.notificationTail;
       await observed;
       if (this.active !== active) return;
       if (this.notificationTail !== observed) continue;
       // A local ACK or rejection may have arrived during notification drain.
-      if ((active.localHandled || active.commandFailure) && !active.identityProbe) continue;
-      if (!active.planChecked && identityVerified && !active.commandFailure && this.displayedPlan !== undefined &&
-        (this.displayedPlan || active.localHandled || /^\s*\/plan(?:\s|$)/i.test(active.submittedText ?? "")) &&
-        active.terminal?.sessionSettled !== false) {
+      if ((active.localHandled || active.commandFailure) && !active.localIdentity) continue;
+      if (active.terminal === "waiting") return;
+      // Keep the binding until settlement so scoped events can still reach it.
+      // Invalidating it can itself enqueue a final activity update.
+      if (active.localIdentity === "lost" && this.sessionId === active.sessionFile) {
+        this.invalidateSession();
+        continue;
+      }
+      if (!active.dispatch && !active.planChecked && !active.commandFailure && this.configuration?.plan !== undefined &&
+        (this.configuration.plan || active.localHandled || /^\s*\/plan(?:\s|$)/i.test(active.submittedText ?? ""))) {
         active.planChecked = true;
         await this.refreshPlan(active);
         continue;
       }
-      if (this.schedules && active.localHandled && !active.schedulesChecked && identityVerified && !active.abortState &&
-        !active.commandFailure && active.outcome === "completed" && active.terminal?.sessionSettled === true) {
+      if (this.schedules && active.localHandled && !active.schedulesChecked && !active.abortState &&
+        !active.commandFailure && active.outcome === "completed" && active.terminal === "settled") {
         active.schedulesChecked = true;
         await this.refreshSchedules(active);
         continue;
       }
       if (!active.cutChecked && !active.abortState && !active.localHandled && !active.commandFailure &&
-        active.outcome === "completed" && active.terminal?.sessionSettled === true && this.nativeSessionId &&
+        active.outcome === "completed" && active.terminal === "settled" && this.nativeSessionId &&
         active.userEvidence && active.assistantEvidence) {
         active.cutChecked = true;
         await this.publishCut(active, active.userEvidence, active.assistantEvidence);
         continue;
       }
-      if (active.suggestion && !active.abortState && !active.commandFailure && identityVerified &&
-        active.outcome === "completed" && active.terminal?.sessionSettled !== false &&
+      if (active.suggestion && !active.abortState && !active.commandFailure && active.localIdentity !== "lost" &&
+        active.outcome === "completed" &&
         (active.admitted || active.localHandled)) {
         const draft = active.suggestion;
         active.suggestion = undefined;
         await this.publishSuggestion(active, draft);
         continue;
       }
+      // History evidence can precede the ACK, but the turn cannot release its
+      // session yet. Recheck local identity, failures and any intervening writes.
+      if (active.dispatch) {
+        await active.dispatch;
+        if (this.active !== active) return;
+        continue;
+      }
       break;
     }
-    if (active.terminal?.sessionSettled === false) return;
-    const terminal = active.terminal ?? frame;
-    const status = active.commandFailure || !identityVerified ? "error" : active.outcome;
+    const status = active.commandFailure || active.localIdentity === "lost" ? "error" : active.outcome;
     if (this.cancellationInFlight === active && active.abortState === "requested") {
-      active.terminal = terminal;
+      active.terminal ??= "awaiting-abort";
       return;
     }
     this.active = undefined;
     if (this.cancellationInFlight === active) this.cancellationInFlight = undefined;
     if (status === "completed") active.resolve({ stopReason: "end_turn" });
     else if (status === "aborted") active.resolve({ stopReason: "cancelled" });
-    else active.reject(active.commandFailure ?? new Error(this.errorMessage(terminal)));
+    else active.reject(active.commandFailure ?? new Error("OMP prompt failed"));
   }
 
   private fail(error: Error): void {
@@ -2197,7 +1948,6 @@ export class OmpRpcConnection {
     this.activity = undefined;
     this.dialogs.close();
     this.interruptSessionDrain?.();
-    this.modelChangeFailure?.reject(safe);
     this.titleControl?.reject(safe);
     const active = this.active;
     this.active = undefined;
@@ -2214,10 +1964,6 @@ export class OmpRpcConnection {
 
   private cancelled(value: unknown): boolean {
     return z.object({ cancelled: z.literal(true) }).safeParse(value).success;
-  }
-
-  private errorMessage(_frame: Record<string, unknown>): string {
-    return "OMP prompt failed";
   }
 
   private promptError(error: unknown): Error {

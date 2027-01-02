@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
+import { verifiedIdle, type OmpState } from "./state.js";
 import type { OmpRpcTransport } from "./rpc-transport.js";
 
 const catalog = z.object({
@@ -16,23 +17,6 @@ function builtin(value: unknown): boolean {
   const namesPlan = (name: string) => name.trim().replace(/^\//, "").toLowerCase() === "plan";
   const matches = result.data.commands.filter((item) => namesPlan(item.name) || item.aliases?.some(namesPlan));
   return matches.length === 1 && matches[0].name === "plan" && matches[0].source === "builtin";
-}
-
-type State = {
-  sessionId?: string;
-  sessionFile?: string;
-  model?: { provider: string; id: string };
-  planModeEnabled?: unknown;
-  isSettled?: boolean;
-  isStreaming?: boolean;
-  isCompacting?: boolean;
-  queuedMessageCount?: number;
-  hasPendingAsyncWork?: boolean;
-};
-
-function idle(state: State): boolean {
-  return state.isSettled === true && state.isStreaming === false && state.isCompacting === false &&
-    state.hasPendingAsyncWork === false && state.queuedMessageCount === 0;
 }
 
 /** Stock RPC exposes only a local slash command. Never admit a model turn as a configuration change. */
@@ -78,17 +62,17 @@ export class OmpPlanMode {
     }
   }
 
-  value(state: State): boolean | undefined {
+  value(state: OmpState): boolean | undefined {
     if (this.available && state.sessionFile?.trim() && state.sessionId?.trim() &&
       typeof state.planModeEnabled === "boolean") return state.planModeEnabled;
   }
 
-  assertReady(state: State): void {
+  assertReady(state: OmpState): void {
     if (this.value(state) === undefined) throw new Error("OMP plan mode is unavailable");
-    if (this.interveningWork || !idle(state)) throw new Error("OMP work is still active");
+    if (this.interveningWork || !verifiedIdle.safeParse(state).success) throw new Error("OMP work is still active");
   }
 
-  async apply<T extends State>(before: T, enabled: boolean, readBack: () => Promise<T>, activation = false): Promise<T> {
+  async apply(before: OmpState, enabled: boolean, readBack: () => Promise<OmpState>, activation = false): Promise<OmpState> {
     this.assertReady(before);
     this.writing = before.planModeEnabled !== enabled;
     // Even a no-op at startup needs a final read at which the session can start receiving events.
@@ -105,7 +89,7 @@ export class OmpPlanMode {
       const after = await readBack();
       if (after.sessionFile !== before.sessionFile || after.sessionId !== before.sessionId ||
         after.model?.id !== before.model?.id || after.model?.provider !== before.model?.provider ||
-        this.interveningWork || !idle(after) || this.value(after) !== enabled) {
+        this.interveningWork || !verifiedIdle.safeParse(after).success || this.value(after) !== enabled) {
         throw new Error("OMP plan mode was not confirmed");
       }
       return after;

@@ -1,6 +1,6 @@
 import type { LodySessionActivityState, LodySessionActivityUpdate } from "acp-extension-core";
 import { z } from "zod";
-import { activityFrame } from "./activities.js";
+import type { ActivityEvent, CompactionKey, OmpActivities } from "./activities.js";
 
 const id = z.string().refine((s) => !!s.trim());
 const payload = z.object({ details: z.unknown() });
@@ -53,7 +53,10 @@ function apply(group: Group, report: Report, claimed: Set<string>): void {
 
 export class OmpSessionActivity {
   private readonly calls = new Map<string, Candidate>();
-  private readonly compactions = new Set<string>();
+  // A native pair can outlive a command. Remember who actually received its
+  // start so a late end cannot be credited to the next tool with the same name.
+  private readonly native = new Map<CompactionKey | "initial", string | undefined>();
+  private readonly bound = new Map<CompactionKey, OmpActivities>();
   private retrying = false;
   private waiting = false;
   private shells = 0;
@@ -65,14 +68,14 @@ export class OmpSessionActivity {
     private readonly sessionId: string,
     private readonly seen: Set<string>,
     private readonly claimed: Set<string>,
-    private readonly send: (level: LodySessionActivityUpdate) => void,
+    private readonly send?: (level: LodySessionActivityUpdate) => void,
   ) {}
 
   get running(): boolean { return this.root; }
 
   begin(streaming: boolean, compacting: boolean): void {
     this.root = streaming;
-    if (compacting) this.compactions.add("initial");
+    if (compacting) this.native.set("initial", undefined);
     this.publish();
   }
 
@@ -84,7 +87,8 @@ export class OmpSessionActivity {
   settle(): void {
     this.root = false;
     this.retrying = false;
-    this.compactions.clear();
+    this.native.clear();
+    this.bound.clear();
     this.shells = 0;
     for (const [id, call] of this.calls) {
       if (call.group) {
@@ -100,10 +104,44 @@ export class OmpSessionActivity {
     this.settle();
   }
 
+  releaseCompactions(owner: OmpActivities): void {
+    for (const [key, tool] of this.bound) if (tool === owner) this.bound.delete(key);
+    this.publish();
+  }
+
+  observeActivity(frame: ActivityEvent, shells: number, target?: OmpActivities): void {
+    this.shells = shells;
+    if (frame.type === "auto_retry_start") this.retrying = true;
+    else if (frame.type === "auto_retry_end") this.retrying = false;
+    else {
+      const key = "action" in frame ? frame.action : "manual";
+      const start = frame.type === "manual_compaction_start" || frame.type === "auto_compaction_start";
+      const original = this.native.get(key);
+      // The original ID can close a native pair after its tool has gone away.
+      // An unlabelled end prefers the older native pair over a fresh reservation.
+      const nativeEnd = frame.promptId === undefined
+        ? this.native.has(key) || this.native.has("initial") : frame.promptId === original;
+      if (!start && nativeEnd) {
+        if (target?.promptId !== original) target = undefined;
+        this.native.delete("initial");
+        this.native.delete(key);
+      } else if (frame.promptId !== undefined && frame.promptId !== target?.promptId) return;
+      else if (!start) {
+        if (target && this.bound.get(key) === target) this.bound.delete(key);
+      } else if (target && (frame.promptId !== undefined || target.scope === "manual")) {
+        if (original === target.promptId) this.native.delete(key);
+        this.bound.set(key, target);
+      } else {
+        if (this.native.has(key) || (target && this.bound.get(key) === target)) return;
+        if (this.native.has("initial")) target = undefined;
+        this.native.set(key, target?.promptId);
+      }
+    }
+    this.publish();
+    target?.accept(frame);
+  }
+
   observe(frame: Record<string, unknown>, allowStart: boolean, shells: number): void {
-    if ("parentToolCallId" in frame || "subagentId" in frame || "parentTaskId" in frame) return;
-    if (typeof frame.type === "string" && /^(?:auto_retry|(?:auto|manual)_compaction)_/.test(frame.type) &&
-      !activityFrame.safeParse(frame).success) return;
     this.shells = shells;
     switch (frame.type) {
       case "agent_start": this.root = true; break;
@@ -112,24 +150,10 @@ export class OmpSessionActivity {
           (frame.yielded === undefined && (frame.isTerminal === undefined || frame.isTerminal === true)))) this.root = false;
         break;
       case "session_settled": return this.settle();
-      case "auto_retry_start": this.retrying = true; break;
-      case "auto_retry_end": this.retrying = false; break;
-      case "manual_compaction_start": this.compactions.add("manual"); break;
-      case "manual_compaction_end":
-        this.compactions.delete("initial");
-        this.compactions.delete("manual");
-        break;
-      case "auto_compaction_start":
-        if (typeof frame.action === "string") this.compactions.add("auto:" + frame.action);
-        break;
-      case "auto_compaction_end":
-        this.compactions.delete("initial");
-        if (typeof frame.action === "string") this.compactions.delete("auto:" + frame.action);
-        break;
       case "tool_execution_start":
       case "tool_execution_end":
       case "tool_execution_update":
-        if (frame.toolName === "task" && typeof frame.toolCallId === "string" && frame.toolCallId.trim()) {
+        if (this.send && frame.toolName === "task" && typeof frame.toolCallId === "string" && frame.toolCallId.trim()) {
           this.task(frame.toolCallId, frame, allowStart);
         }
         break;
@@ -192,8 +216,9 @@ export class OmpSessionActivity {
   }
 
   private publish(): void {
+    if (!this.send) return;
     const state = this.waiting ? "requires_action" :
-      this.root || this.retrying || this.compactions.size ? "running" : "idle";
+      this.root || this.retrying || this.native.size || this.bound.size ? "running" : "idle";
     let count = this.shells;
     for (const call of this.calls.values()) count += call.group?.count ?? 0;
     if (this.previous === state && this.previousCount === count) return;
