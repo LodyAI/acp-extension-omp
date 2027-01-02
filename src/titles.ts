@@ -1,3 +1,4 @@
+import { isChildFrame } from "./frames.js";
 import { z } from "zod";
 import type { Entry } from "./history.js";
 
@@ -11,7 +12,7 @@ const message = z.object({ role: z.enum(["assistant", "toolResult"]) });
 
 // The durable cut intentionally hashes public content only. Inspect raw origins separately.
 export function supportsTitle(frame: Record<string, unknown>): boolean {
-  if ("parentToolCallId" in frame || "parentTaskId" in frame || "subagentId" in frame) return false;
+  if (isChildFrame(frame)) return false;
   const raw = frame.message;
   if (!raw || typeof raw !== "object" || !("role" in raw)) return false;
   return raw.role !== "user" || plainUser.safeParse(raw).success;

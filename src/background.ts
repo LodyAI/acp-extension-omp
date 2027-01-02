@@ -1,3 +1,4 @@
+import { isChildFrame } from "./frames.js";
 import { randomUUID } from "node:crypto";
 import type { SessionNotification } from "@agentclientprotocol/sdk";
 import type { LodyTaskMeta } from "acp-extension-core";
@@ -65,7 +66,7 @@ export class OmpBackground {
     const first = frame.type === "tool_execution_start";
     const returning = frame.type === "tool_execution_end";
     if (!first && !returning && frame.type !== "tool_execution_update") return;
-    if ("parentToolCallId" in frame || "subagentId" in frame || "parentTaskId" in frame) return;
+    if (isChildFrame(frame)) return;
     const parsed = owner.safeParse(frame);
     if (!parsed.success) return;
     const { toolName, toolCallId } = parsed.data;

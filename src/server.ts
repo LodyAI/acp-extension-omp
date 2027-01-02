@@ -8,6 +8,8 @@ import {
   LODY_EXTENSION_METHODS as methods, supportsLodyPromptSuggestions, supportsLodySubagentEvents,
   type LodyExtensionCapabilities, type LodyExtensionNotificationMap, type LodyExtensionRequestHandlers,
 } from "acp-extension-core";
+import type { ZodType } from "zod";
+import type { OmpApps } from "./mcp-apps.js";
 import { supportsApps, loadApp, readApp, callApp } from "./mcp-transport.js";
 import { limitsRequest } from "./rate-limits.js";
 import { projectSupported } from "./project.js";
@@ -19,7 +21,17 @@ import { formHost } from "./elicitation.js";
 import { goalCapability, goalRequest } from "./goals.js";
 import packageJson from "../package.json" with { type: "json" };
 
-import { isAbsolutePath, OmpRpcConnection, type StartupFork } from "./connection.js";
+import { isAbsolutePath } from "./state.js";
+import { OmpRpcConnection, type StartupFork } from "./connection.js";
+
+// The SDK supplies unknown parameters. Only pass a validated request to the operation.
+function validated<T, R>(schema: ZodType<T>, run: (request: T) => Promise<R>) {
+  return async (params: unknown) => {
+    const request = schema.safeParse(params);
+    if (!request.success) throw RequestError.invalidParams();
+    return run(request.data);
+  };
+}
 
 const FORK_STARTUP_MS = 30_000;
 const SHUTDOWN_GRACE_MS = 1_000;
@@ -367,74 +379,50 @@ export function serve(stream: Stream, options: ServeOptions) {
         handingOff = false;
       }
     };
-    const changeArchive = async (action: ArchiveAction, params: unknown) => {
+    const changeArchive = (action: ArchiveAction) => async (params: unknown) => {
       if (!runtime || !archive?.identity) throw RequestError.invalidRequest();
       const request = archiveRequest.safeParse(params);
       if (!request.success) throw RequestError.invalidParams();
       try { return await runtime.archive(archive, action, request.data); }
       catch { throw RequestError.invalidRequest(undefined, "OMP could not confirm the archive change"); }
     };
-    const withApp = async <T>(operation: (owner: OmpRpcConnection) => Promise<T>) => {
-      if (!supportsApps(capabilities)) throw RequestError.invalidRequest();
-      if (!runtime) throw RequestError.invalidParams();
-      try { return await operation(runtime); }
-      catch { throw RequestError.invalidParams(); }
-    };
+    const withApp = <T extends { sessionId: string }, R>(schema: ZodType<T>, run: (apps: OmpApps, request: T) => Promise<R>) =>
+      async (params: unknown) => {
+        if (!supportsApps(capabilities)) throw RequestError.invalidRequest();
+        if (!runtime) throw RequestError.invalidParams();
+        try {
+          const request = schema.parse(params);
+          return await run(runtime.mcpApps(request.sessionId), request);
+        } catch { throw RequestError.invalidParams(); }
+      };
 
-    // Keep the SDK boundary untrusted. Core checks the complete method set and response
-    // types, while each handler still validates its own wire payload and negotiated scope.
+    // Core checks exhaustiveness and return types. Method-specific negotiation,
+    // lazy startup and non-throwing steer failures stay at the protocol boundary.
     const requests = {
-      [methods.sessionArchive]: (params: unknown) => changeArchive("archive", params),
-      [methods.sessionUnarchive]: (params: unknown) => changeArchive("unarchive", params),
-      [methods.mcpAppsLoad]: (params: unknown) => withApp(async (owner) => {
-        const request = loadApp.parse(params);
-        return owner.mcpApps(request.sessionId).load(request);
-      }),
-      [methods.mcpAppsResourceRead]: (params: unknown) => withApp(async (owner) => {
-        const request = readApp.parse(params);
-        return owner.mcpApps(request.sessionId).read(request);
-      }),
-      [methods.mcpAppsToolCall]: (params: unknown) => withApp(async (owner) => {
-        const request = callApp.parse(params);
-        return owner.mcpApps(request.sessionId).call(request);
-      }),
-      [methods.rateLimitsGet]: async (params: unknown) => {
-        const request = limitsRequest.safeParse(params);
-        if (!request.success) throw RequestError.invalidParams();
-        // Without an observed OMP lane there is nothing to query. Do not pin cwd.
-        return runtime ? runtime.getRateLimits(request.data) : { rateLimits: [] };
-      },
+      [methods.sessionArchive]: changeArchive("archive"),
+      [methods.sessionUnarchive]: changeArchive("unarchive"),
+      [methods.mcpAppsLoad]: withApp(loadApp, (apps, request) => apps.load(request)),
+      [methods.mcpAppsResourceRead]: withApp(readApp, (apps, request) => apps.read(request)),
+      [methods.mcpAppsToolCall]: withApp(callApp, (apps, request) => apps.call(request)),
+      // Without an observed OMP lane there is nothing to query. Do not pin cwd.
+      [methods.rateLimitsGet]: validated(limitsRequest, async (request) =>
+        runtime ? runtime.getRateLimits(request) : { rateLimits: [] }),
       [methods.sessionSteer]: async (params: unknown) => {
         const request = steerRequest.safeParse(params);
         if (!request.success || !runtime) return { outcome: "failed" };
         return runtime.steer(request.data);
       },
-      [methods.sessionHistoryRead]: async (params: unknown) => {
-        const request = historyRequest.safeParse(params);
-        if (!request.success) throw RequestError.invalidParams();
+      [methods.sessionHistoryRead]: validated(historyRequest, async (request) => {
         const directory = cwd ?? process.cwd();
-        return (await get(directory, request.data.sessionId)).readHistory(request.data, directory);
-      },
-      [methods.subagentsList]: async (params: unknown) => {
-        const request = listRequest.safeParse(params);
-        if (!request.success) throw RequestError.invalidParams();
-        return (await get()).subagentControls(request.data.sessionId).list(request.data);
-      },
-      [methods.subagentsCancel]: async (params: unknown) => {
-        const request = cancelRequest.safeParse(params);
-        if (!request.success) throw RequestError.invalidParams();
-        return (await get()).subagentControls(request.data.sessionId).cancel(request.data);
-      },
-      [methods.subagentsOutput]: async (params: unknown) => {
-        const request = outputRequest.safeParse(params);
-        if (!request.success) throw RequestError.invalidParams();
-        return (await get()).subagentControls(request.data.sessionId).output(request.data);
-      },
-      [methods.sessionGoal]: async (params: unknown) => {
-        const request = goalRequest.safeParse(params);
-        if (!request.success) throw RequestError.invalidParams();
-        return (await get()).controlGoal(request.data);
-      },
+        return (await get(directory, request.sessionId)).readHistory(request, directory);
+      }),
+      [methods.subagentsList]: validated(listRequest, async (request) =>
+        (await get()).subagentControls(request.sessionId).list(request)),
+      [methods.subagentsCancel]: validated(cancelRequest, async (request) =>
+        (await get()).subagentControls(request.sessionId).cancel(request)),
+      [methods.subagentsOutput]: validated(outputRequest, async (request) =>
+        (await get()).subagentControls(request.sessionId).output(request)),
+      [methods.sessionGoal]: validated(goalRequest, async (request) => (await get()).controlGoal(request)),
     } satisfies Required<LodyExtensionRequestHandlers>;
     const accepts = (name: string): name is keyof typeof requests => Object.hasOwn(requests, name);
 

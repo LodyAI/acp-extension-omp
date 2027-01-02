@@ -1,71 +1,30 @@
-import { basename } from "node:path";
-import { appendFile, link, mkdir, readFile, realpath, symlink, truncate } from "node:fs/promises";
+import { setImmediate } from "node:timers/promises";
+import { appendFile, link, mkdir, readFile, realpath, rename, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { isLodyPromptSuggestion, type LodyPromptSuggestion, isLodySubagentEvent, type RateLimitsUpdate, type LodySteerRequest, type LodySessionActivityUpdate, type LodySessionMeta, type LodySubagentEvent } from "acp-extension-core";
 import type { OmpHost } from "../src/connection.js";
 import type { DialogHost } from "../src/dialogs.js";
-import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, win32 } from "node:path";
+import { basename, join, win32 } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type * as acp from "@agentclientprotocol/sdk";
 import type { SessionUsageUpdate } from "acp-extension-core";
-import { isAbsolutePath, OmpRpcConnection } from "../src/connection.js";
+import { startupConfig } from "../src/configuration.js";
+import { agentEnd } from "../src/settlement.js";
+import { isAbsolutePath } from "../src/state.js";
+import { rpcPeer, temporaryDirectory } from "./fixtures.js";
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (error: Error) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
-
-type Peer = {
-  connection: OmpRpcConnection;
-  emit(frame: Record<string, unknown>): void;
-  emitBatch(frames: Record<string, unknown>[]): void;
-  state: {
-    sessionFile: string;
-    sessionId?: string;
-    thinkingLevel: string;
-    model: { provider: string; id: string; name: string };
-    sessionName?: string;
-    planModeEnabled?: boolean;
-  };
-  models: { provider: string; id: string; name: string }[];
-  received: Record<string, unknown>[];
-  updates: acp.SessionNotification[];
-  usages: SessionUsageUpdate[];
-  failures: Error[];
-  reply(command: Record<string, unknown>, data?: unknown): void;
-  setState(handler: (command: Record<string, unknown>) => void): void;
-  setModels(handler: (command: Record<string, unknown>) => void): void;
-  setModel(handler: (command: Record<string, unknown>) => void): void;
-  onCommand(type: string, handler: (command: Record<string, unknown>) => void): void;
-  setFork(handler: (command: Record<string, unknown>) => void): void;
-  setName(handler: (command: Record<string, unknown>) => void): void;
-  setPrompt(handler: (command: Record<string, unknown>) => void): void;
-  setAbort(handler: (command: Record<string, unknown>) => void): void;
-  setSessionChange(handler: (command: Record<string, unknown>) => void): void;
-  setStats(handler: (command: Record<string, unknown>) => void): void;
-  setUpdate(handler: (notification: acp.SessionNotification) => Promise<void>): void;
-  setUsage(handler: (usage: SessionUsageUpdate) => void | Promise<void>): void;
-  close(): void;
-  exited: Promise<void>;
+type Peer = ReturnType<typeof peer>;
+type State = {
+  sessionFile: string;
+  sessionId?: string;
+  thinkingLevel: string;
+  model: { provider: string; id: string; name: string };
+  sessionName?: string;
+  planModeEnabled?: boolean;
 };
 
-function peer(dialogs: DialogHost & Pick<OmpHost, "activity" | "subagentEvent" | "steerApplied" | "rateLimits" | "suggestion" | "booleanConfig" | "mcp"> = {}): Peer {
-  let output!: ReadableStreamDefaultController<Uint8Array>;
-  let closed = false;
-  const received: Record<string, unknown>[] = [];
-  const exited = deferred<void>();
-  const readable = new ReadableStream<Uint8Array>({
-    start(controller) {
-      output = controller;
-    },
-  });
-  const state: Peer["state"] = {
+function peer(options: Omit<OmpHost, "update" | "usage" | "failure"> = {}) {
+  const state: State = {
     sessionFile: join(tmpdir(), "omp-session.jsonl"),
     sessionId: "native-omp-session",
     thinkingLevel: "high",
@@ -77,158 +36,37 @@ function peer(dialogs: DialogHost & Pick<OmpHost, "activity" | "subagentEvent" |
     { provider: "other", id: "family/x", name: "Fixture" },
     { provider: "org/branch", id: "leaf", name: "Branch" },
   ];
-  const emit = (frame: Record<string, unknown>) =>
-    output.enqueue(new TextEncoder().encode(`${JSON.stringify(frame)}\n`));
-  const emitBatch = (frames: Record<string, unknown>[]) =>
-    output.enqueue(new TextEncoder().encode(`${frames.map((frame) => JSON.stringify(frame)).join("\n")}\n`));
-  const reply = (command: Record<string, unknown>, data: unknown = {}) =>
-    emit({ type: "response", id: command.id, command: command.type, success: true, data });
-  let onPrompt = (command: Record<string, unknown>) => {
-    reply(command, {});
+  const p = rpcPeer(state, options);
+  const { onCommand, reply, emit } = p;
+  onCommand("get_session_stats", (command) => reply(command, { sessionFile: state.sessionFile }));
+  onCommand("get_available_models", (command) => reply(command, { models }));
+  onCommand("fork", (command) => reply(command, { cancelled: false }));
+  onCommand("prompt", (command) => {
+    reply(command);
     emit({ type: "message_update", messageId: "assistant-1", message: { role: "assistant" }, assistantMessageEvent: { type: "text_delta", delta: "hello" } });
     emit({ type: "prompt_result", id: command.id, agentInvoked: true, status: "completed", sessionSettled: true });
-  };
-  const updates: acp.SessionNotification[] = [];
-  let onUpdate = async (notification: acp.SessionNotification) => {
-    updates.push(notification);
-  };
-  let onAbort = (command: Record<string, unknown>) => {
-    reply(command, {});
-    const prompt = [...received].reverse().find((candidate) => candidate.type === "prompt");
+  });
+  onCommand("abort", (command) => {
+    reply(command);
+    const prompt = p.received.findLast((candidate) => candidate.type === "prompt");
     if (!prompt) throw new Error("Abort has no active prompt");
     emit({ type: "prompt_result", id: prompt.id, agentInvoked: true, status: "aborted", sessionSettled: true });
-  };
-  let onSessionChange = (command: Record<string, unknown>) => {
-    reply(command, { cancelled: false });
-  };
-  let onStats = (command: Record<string, unknown>) => {
-    reply(command, { sessionFile: state.sessionFile });
-  };
-  let onState = (command: Record<string, unknown>) => { reply(command, state); };
-  let onModels = (command: Record<string, unknown>) => { reply(command, { models }); };
-  let onModel = (command: Record<string, unknown>) => {
+  });
+  onCommand("set_model", (command) => {
     const selected = models.find((model) => model.provider === command.provider && model.id === command.modelId);
-    if (!selected) {
-      emit({ type: "response", id: command.id, command: command.type, success: false });
-      return;
-    }
+    if (!selected) return emit({ type: "response", id: command.id, command: command.type, success: false });
     state.model = selected;
     reply(command, selected);
-  };
-  const handlers = new Map<string, (command: Record<string, unknown>) => void>();
-  let onFork = (command: Record<string, unknown>) => { reply(command, { cancelled: false }); };
-  let onName = (command: Record<string, unknown>) => {
-    const name = String(command.name).replace(/\p{Cc}/gu, " ").replace(/ +/g, " ").trim();
-    if (!name) {
-      emit({ type: "response", id: command.id, command: command.type, success: false });
-      return;
-    }
-    state.sessionName = name;
-    emit({ type: "response", id: command.id, command: command.type, success: true });
-  };
-  const writable = new WritableStream<Uint8Array>({
-    write(bytes) {
-      const command = JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>;
-      received.push(command);
-      const custom = handlers.get(String(command.type));
-      if (custom) return custom(command);
-      switch (command.type) {
-        case "get_state":
-          onState(command);
-          break;
-        case "get_available_models":
-          onModels(command);
-          break;
-        case "set_model":
-          onModel(command);
-          break;
-        case "fork":
-          onFork(command);
-          break;
-        case "set_session_name":
-          onName(command);
-          break;
-        case "get_session_stats":
-          onStats(command);
-          break;
-        case "new_session":
-        case "switch_session":
-          onSessionChange(command);
-          break;
-        case "prompt":
-          onPrompt(command);
-          break;
-        case "abort":
-          onAbort(command);
-          break;
-        default:
-          throw new Error(`Unexpected command: ${String(command.type)}`);
-      }
-    },
   });
-  const usages: SessionUsageUpdate[] = [];
-  let onUsage = (usage: SessionUsageUpdate): void | Promise<void> => {
-    usages.push(usage);
-  };
-  const failures: Error[] = [];
-  const host = {
-    ...dialogs,
-    update: (notification: acp.SessionNotification) => onUpdate(notification),
-    usage: (usage: SessionUsageUpdate) => onUsage(usage),
-    failure: (error: Error) => { failures.push(error); },
-  };
-  return {
-    connection: new OmpRpcConnection({ readable, writable }, host),
-    emit,
-    emitBatch,
-    state,
-    models,
-    reply,
-    setState(handler: (command: Record<string, unknown>) => void) { onState = handler; },
-    setModels(handler: (command: Record<string, unknown>) => void) { onModels = handler; },
-    setModel(handler: (command: Record<string, unknown>) => void) { onModel = handler; },
-    onCommand(type, handler) { handlers.set(type, handler); },
-    setFork(handler: (command: Record<string, unknown>) => void) { onFork = handler; },
-    setName(handler: (command: Record<string, unknown>) => void) { onName = handler; },
-    received,
-    updates,
-    usages,
-    failures,
-    setPrompt(handler: (command: Record<string, unknown>) => void) {
-      onPrompt = handler;
-    },
-    setAbort(handler: (command: Record<string, unknown>) => void) {
-      onAbort = handler;
-    },
-    setSessionChange(handler: (command: Record<string, unknown>) => void) {
-      onSessionChange = handler;
-    },
-    setStats(handler: (command: Record<string, unknown>) => void) {
-      onStats = handler;
-    },
-    setUpdate(handler: (notification: acp.SessionNotification) => Promise<void>) {
-      onUpdate = handler;
-    },
-    setUsage(handler: (usage: SessionUsageUpdate) => void | Promise<void>) {
-      onUsage = handler;
-    },
-    close() {
-      if (closed) return;
-      closed = true;
-      output.close();
-      exited.resolve();
-    },
-    exited: exited.promise,
-  };
+  onCommand("set_session_name", (command) => {
+    const name = String(command.name).replace(/\p{Cc}/gu, " ").replace(/ +/g, " ").trim();
+    if (name) state.sessionName = name;
+    emit({ type: "response", id: command.id, command: command.type, success: !!name });
+  });
+  return { ...p, models };
 }
 
 describe("OMP RPC connection", () => {
-  const peers: Peer[] = [];
-  const directories: string[] = [];
-  afterEach(async () => {
-    for (const value of peers.splice(0)) value.close();
-    for (const directory of directories.splice(0)) await rm(directory, { recursive: true, force: true });
-  });
 
   describe("038 MCP Apps", () => {
     type Frame = Record<string, unknown>;
@@ -260,7 +98,6 @@ describe("OMP RPC connection", () => {
         },
         activity: (level) => { activity.push(level.state); },
       });
-      peers.push(p);
       Object.assign(p.state, idle);
       if (options.ready !== false) p.emit({ type: "ready" });
       p.onCommand("set_subagent_subscription", (c) => p.reply(c, { level: c.level }));
@@ -279,7 +116,7 @@ describe("OMP RPC connection", () => {
         const start = { type: "tool_execution_start", toolName, toolCallId: scope.toolCallId, args };
         const call = { type: "host_tool_call", toolName, id: "ticket-" + results.length,
           toolCallId: scope.toolCallId, arguments: args };
-        p.setPrompt((command) => {
+        p.onCommand("prompt", (command) => {
           p.onCommand("host_tool_result", (answer) => {
             results.push(answer);
             p.emitBatch([
@@ -298,14 +135,13 @@ describe("OMP RPC connection", () => {
 
     it.each(["new", "load", "resume", "fork"] as const)("registers a new alias after clearing the old owner on %s", async (op) => {
       const f = fixture();
-      const directory = await mkdtemp(join(tmpdir(), "omp-apps-"));
-      directories.push(directory);
+      const directory = await temporaryDirectory("omp-apps-");
       const source = join(directory, "source.jsonl");
       const target = join(directory, "target.jsonl");
       await Promise.all([source, target].map((path) => writeFile(path, '{"type":"session"}\n')));
       f.p.state.sessionFile = source;
       await f.open();
-      f.p.setFork((c) => {
+      f.p.onCommand("fork", (c) => {
         f.p.state.sessionFile = target;
         f.p.state.sessionId = "fork";
         f.p.reply(c, { cancelled: false });
@@ -385,7 +221,7 @@ describe("OMP RPC connection", () => {
       await f.turn();
       const old = f.app();
       if (problem === "partial uninstall") f.p.onCommand("set_host_tools", (c) => f.p.reply(c, { toolNames: ["old"] }));
-      if (problem === "new activation fails") f.p.setModels((c) => f.p.reply(c, { models: [] }));
+      if (problem === "new activation fails") f.p.onCommand("get_available_models", (c) => f.p.reply(c, { models: [] }));
       await expect(f.open(problem === "registration reuse" ? [{ ...alpha, name: "other" }] : [beta])).rejects.toThrow();
       await expect(old.load(f.scope)).rejects.toThrow("unavailable");
       expect(f.p.failures.length).toBe(problem === "registration reuse" ? 0 : 1);
@@ -520,8 +356,8 @@ describe("OMP RPC connection", () => {
     it.each(["prompt", "native", "timeout", "collision", "disconnect"] as const)("revokes an unanswered host call on %s", async (cause) => {
       vi.useFakeTimers();
       try {
-        const pending = deferred<unknown>();
-        const started = deferred<AbortSignal>();
+        const pending = Promise.withResolvers<unknown>();
+        const started = Promise.withResolvers<AbortSignal>();
         const f = fixture({ send: async ({ method }, signal) => {
           if (method === "tools/list") return complete({ tools: [tool] });
           started.resolve(signal);
@@ -553,8 +389,8 @@ describe("OMP RPC connection", () => {
     it("revokes the fallback permission, including a late selection, without waiting for a non-cooperative peer", async () => {
       vi.useFakeTimers();
       try {
-        const waiting = deferred<AbortSignal>();
-        const choice = deferred<acp.RequestPermissionResponse>();
+        const waiting = Promise.withResolvers<AbortSignal>();
+        const choice = Promise.withResolvers<acp.RequestPermissionResponse>();
         const f = fixture({ permission: async (_, signal) => { waiting.resolve(signal); return choice.promise; } });
         await f.open();
         const prompt = f.turn();
@@ -570,8 +406,8 @@ describe("OMP RPC connection", () => {
     });
 
     it.each(["resource", "tool"] as const)("aborts pending view %s on a same-file session change", async (kind) => {
-      const waiting = deferred<AbortSignal>();
-      const response = deferred<unknown>();
+      const waiting = Promise.withResolvers<AbortSignal>();
+      const response = Promise.withResolvers<unknown>();
       const f = fixture({ send: async (message, signal) => {
         if (message.method === "tools/list") return complete({ tools: [tool, embedded] });
         if (message.params.name === "show") return complete(done);
@@ -593,8 +429,8 @@ describe("OMP RPC connection", () => {
 
     it.each(["approval", "native permission", "catalog", "execution"] as const)(
       "withdraws %s at a matching aborted prompt result before session settlement", async (stage) => {
-        const waiting = deferred<AbortSignal>();
-        const release = deferred<void>();
+        const waiting = Promise.withResolvers<AbortSignal>();
+        const release = Promise.withResolvers<void>();
         let setup = true;
         const f = fixture({
           permission: async (_, signal) => {
@@ -622,7 +458,7 @@ describe("OMP RPC connection", () => {
         });
         const signal = await waiting.promise;
         const command = f.p.received.find((v) => v.type === "prompt")!;
-        const cancelled = deferred<void>();
+        const cancelled = Promise.withResolvers<void>();
         signal.addEventListener("abort", () => cancelled.resolve(), { once: true });
         f.p.emit({ type: "prompt_result", id: command.id, agentInvoked: true, status: "aborted", sessionSettled: false });
         await cancelled.promise;
@@ -636,18 +472,18 @@ describe("OMP RPC connection", () => {
       });
 
     it.each(["root replacement", "error", "completed"] as const)("drops outstanding approvals on %s, preserving unrelated events", async (cause) => {
-      const waiting = deferred<AbortSignal>();
-      const choice = deferred<acp.RequestPermissionResponse>();
+      const waiting = Promise.withResolvers<AbortSignal>();
+      const choice = Promise.withResolvers<acp.RequestPermissionResponse>();
       const f = fixture({ permission: async (_, signal) => { waiting.resolve(signal); return choice.promise; } });
       await f.open();
       const work = f.turn();
       const signal = await waiting.promise;
       const prompt = f.p.received.find((v) => v.type === "prompt")!;
       const result = { type: "prompt_result", id: prompt.id, status: cause, sessionSettled: false };
-      const cancelled = deferred<void>();
+      const cancelled = Promise.withResolvers<void>();
       signal.addEventListener("abort", () => cancelled.resolve(), { once: true });
-      const observed = deferred<void>();
-      f.p.setUpdate(async (notice) => { if (notice.update.sessionUpdate === "agent_message_chunk") observed.resolve(); });
+      const observed = Promise.withResolvers<void>();
+      f.p.host.update = async (notice) => { if (notice.update.sessionUpdate === "agent_message_chunk") observed.resolve(); };
       f.p.emitBatch([{ ...result, id: "unrelated" }, { type: "agent_start", parentToolCallId: "parent" },
         { type: "message_update", messageId: "after-child", message: { role: "assistant" },
           assistantMessageEvent: { type: "text_delta", delta: "progress" } }]);
@@ -664,8 +500,8 @@ describe("OMP RPC connection", () => {
     });
 
     it.each(["origin", "resource", "tool"] as const)("withholds a late %s result on native identity drift", async (kind) => {
-      const waiting = deferred<void>();
-      const response = deferred<unknown>();
+      const waiting = Promise.withResolvers<void>();
+      const response = Promise.withResolvers<unknown>();
       const f = fixture({ send: async (message) => {
         if (message.method === "tools/list") return complete({ tools: [tool, embedded] });
         if (message.params.name === "show" && kind !== "origin") return complete(done);
@@ -692,10 +528,10 @@ describe("OMP RPC connection", () => {
       vi.useFakeTimers();
       try {
         const signals: AbortSignal[] = [];
-        const stalled = deferred<acp.RequestPermissionResponse>();
+        const stalled = Promise.withResolvers<acp.RequestPermissionResponse>();
         const f = fixture({ permission: async (_, signal) => { signals.push(signal); return stalled.promise; } });
         await f.open();
-        const firstOverflow = deferred<void>();
+        const firstOverflow = Promise.withResolvers<void>();
         const dismissed: Frame[] = [];
         f.p.onCommand("extension_ui_response", (response) => {
           dismissed.push(response);
@@ -726,8 +562,8 @@ describe("OMP RPC connection", () => {
     it("limits native approval time and rejects a late allow even if OMP requests execution", async () => {
       vi.useFakeTimers();
       try {
-        const waiting = deferred<AbortSignal>();
-        const choice = deferred<acp.RequestPermissionResponse>();
+        const waiting = Promise.withResolvers<AbortSignal>();
+        const choice = Promise.withResolvers<acp.RequestPermissionResponse>();
         const f = fixture({ permission: async (_, signal) => { waiting.resolve(signal); return choice.promise; } });
         await f.open();
         const turn = f.turn((start, call) => {
@@ -761,7 +597,7 @@ describe("OMP RPC connection", () => {
       try {
         for (const start of [false, true]) {
           const f = fixture();
-          const written = deferred<void>();
+          const written = Promise.withResolvers<void>();
           f.p.onCommand("set_host_tools", () => {
             written.resolve();
             if (start) f.p.emit({ type: "agent_start" });
@@ -789,7 +625,7 @@ describe("OMP RPC connection", () => {
     it("does not dispatch when publishing the originating tool call fails", async () => {
       const f = fixture();
       await f.open();
-      f.p.setUpdate(async () => { throw new Error("private write failure"); });
+      f.p.host.update = async () => { throw new Error("private write failure"); };
       await expect(f.turn()).rejects.toThrow("closed");
       expect(f.invocations()).toEqual([]);
       expect(f.p.failures).toHaveLength(1);
@@ -798,9 +634,7 @@ describe("OMP RPC connection", () => {
 
   it.each(["new", "load", "resume"] as const)("accepts non-empty lody stdio MCP for %s without forwarding it", async (operation) => {
     const p = peer();
-    peers.push(p);
-    const directory = await mkdtemp(join(tmpdir(), "omp-mcp-session-test-"));
-    directories.push(directory);
+    const directory = await temporaryDirectory("omp-mcp-session-test-");
     const nativeSession = join(directory, "native-session.jsonl");
     await writeFile(nativeSession, '{"type":"session"}\n');
     p.state.sessionFile = nativeSession;
@@ -839,7 +673,6 @@ describe("OMP RPC connection", () => {
 
   it("preserves text joining and inline image order without rewriting data or mimeType", async () => {
     const p = peer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
     await expect(p.connection.prompt({
       sessionId: session.sessionId,
@@ -867,7 +700,6 @@ describe("OMP RPC connection", () => {
 
   it("submits image-only input with an empty native message", async () => {
     const p = peer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
     await expect(p.connection.prompt({
       sessionId: session.sessionId,
@@ -881,7 +713,6 @@ describe("OMP RPC connection", () => {
 
   it("translates resource links to name: uri text in block order next to inline images", async () => {
     const p = peer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
     await expect(p.connection.prompt({
       sessionId: session.sessionId,
@@ -902,7 +733,6 @@ describe("OMP RPC connection", () => {
 
   it("submits a resource-link-only prompt as text without an images field", async () => {
     const p = peer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
     await expect(p.connection.prompt({
       sessionId: session.sessionId,
@@ -915,7 +745,6 @@ describe("OMP RPC connection", () => {
 
   it("keeps the existing text-only payload and blank-block joining without an images field", async () => {
     const p = peer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
     await expect(p.connection.prompt({
       sessionId: session.sessionId,
@@ -931,7 +760,6 @@ describe("OMP RPC connection", () => {
     { type: "resource", resource: { uri: "file:///synthetic-context", text: "embedded context" } },
   ] satisfies acp.ContentBlock[])("rejects a mixed $type request atomically and remains usable", async (unsupported) => {
     const p = peer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
     await expect(p.connection.prompt({
       sessionId: session.sessionId,
@@ -953,9 +781,8 @@ describe("OMP RPC connection", () => {
 
   it("surfaces native image refusal without a text fallback and permits the next prompt", async () => {
     const p = peer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    p.setPrompt((command) => {
+    p.onCommand("prompt", (command) => {
       p.emit({
         type: "response", id: command.id, command: "prompt", success: false,
         error: "synthetic model does not support image input",
@@ -974,7 +801,7 @@ describe("OMP RPC connection", () => {
         message: "do not retry as text", images: [{ type: "image", data: "AAEC", mimeType: "image/png" }],
       });
     }
-    p.setPrompt((command) => {
+    p.onCommand("prompt", (command) => {
       p.emit({ type: "response", id: command.id, command: "prompt", success: true, data: {} });
       p.emit({ type: "prompt_result", id: command.id, status: "completed", sessionSettled: true });
     });
@@ -985,7 +812,6 @@ describe("OMP RPC connection", () => {
 
   it("streams a completed OMP prompt as ACP text and end_turn", async () => {
     const p = peer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
     await expect(
       p.connection.prompt({ sessionId: session.sessionId, prompt: [{ type: "text", text: "hello" }] })
@@ -1007,11 +833,10 @@ describe("OMP RPC connection", () => {
 
   it.each(["openai-responses", "openai-codex-responses"])("projects each %s delta from its own block", async (api) => {
     const p = peer();
-    peers.push(p);
     const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
     const message = phaseMessage([phasedText("commentary", "interim"), { type: "thinking", thinking: "private" },
       phasedText("final_answer", "final", "different-id"), phasedText("partial_answer", "other")], api);
-    p.setPrompt((c) => {
+    p.onCommand("prompt", (c) => {
       p.reply(c, { agentInvoked: true });
       const first = phaseFrame(message, 0, "inter");
       p.emitBatch([{ ...first, assistantMessageEvent: { ...first.assistantMessageEvent, partial: undefined } },
@@ -1028,7 +853,6 @@ describe("OMP RPC connection", () => {
 
   it("preserves text without inventing phases from incomplete or conflicting evidence", async () => {
     const p = peer();
-    peers.push(p);
     const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
     const block = phasedText("commentary");
     const msg = phaseMessage([block]);
@@ -1048,7 +872,7 @@ describe("OMP RPC connection", () => {
       phaseFrame(msg, 0, "visible", phaseMessage([phasedText("final_answer")])),
       phaseFrame(msg, 0, "visible", phaseMessage([phasedText("commentary", "visible", "other-id")])),
     ];
-    p.setPrompt((c) => {
+    p.onCommand("prompt", (c) => {
       p.reply(c, {});
       p.emitBatch([...frames, { type: "prompt_result", id: c.id, status: "completed", sessionSettled: true }]);
     });
@@ -1059,7 +883,6 @@ describe("OMP RPC connection", () => {
 
   it("separates text from consecutive assistant messages with a paragraph break", async () => {
     const p = peer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
     const text = (messageId: string, delta: string) => ({
       type: "message_update",
@@ -1068,7 +891,7 @@ describe("OMP RPC connection", () => {
       assistantMessageEvent: { type: "text_delta", delta },
     });
     let turn = 0;
-    p.setPrompt((command) => {
+    p.onCommand("prompt", (command) => {
       p.reply(command, {});
       turn += 1;
       if (turn === 1) {
@@ -1100,9 +923,8 @@ describe("OMP RPC connection", () => {
 
   it("finishes a locally handled prompt without waiting for a nonexistent terminal frame", async () => {
     const p = peer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    p.setPrompt((command) => {
+    p.onCommand("prompt", (command) => {
       p.emit({ type: "response", id: command.id, command: "prompt", success: true, data: { agentInvoked: false } });
     });
     await expect(p.connection.prompt({ sessionId: session.sessionId, prompt: [{ type: "text", text: "/help" }] }))
@@ -1112,9 +934,8 @@ describe("OMP RPC connection", () => {
   });
   it("completes a legacy agent prompt from agent_end", async () => {
     const p = peer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    p.setPrompt((command) => {
+    p.onCommand("prompt", (command) => {
       p.emit({ type: "response", id: command.id, command: "prompt", success: true });
       p.emit({ type: "message_update", messageId: "assistant-legacy", message: { role: "assistant" }, assistantMessageEvent: { type: "text_delta", delta: "legacy" } });
       p.emit({ type: "agent_end", messages: [{ role: "assistant", stopReason: "stop" }] });
@@ -1124,9 +945,8 @@ describe("OMP RPC connection", () => {
   });
   it("completes legacy agentInvoked prompts from agent_end", async () => {
     const p = peer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    p.setPrompt((command) => {
+    p.onCommand("prompt", (command) => {
       p.emit({ type: "response", id: command.id, command: "prompt", success: true, data: { agentInvoked: true } });
       p.emit({ type: "agent_end", messages: [{ role: "assistant", stopReason: "stop" }] });
     });
@@ -1146,8 +966,7 @@ describe("OMP RPC connection", () => {
     ];
     const setup = () => {
       const p = peer();
-      peers.push(p);
-      p.setState((c) => p.reply(c, { ...p.state, isSettled: true }));
+      p.onCommand("get_state", (c) => p.reply(c, { ...p.state, isSettled: true }));
       p.onCommand("get_entries", (c) => p.reply(c, valid));
       return p;
     };
@@ -1185,8 +1004,7 @@ describe("OMP RPC connection", () => {
       function fixture(rows: unknown[] = [], legacy = false) {
         const levels: LodySessionActivityUpdate[] = [];
         const p = peer({ activity: (level) => { levels.push(level); } });
-        peers.push(p);
-        p.setState((c) => p.reply(c, { ...p.state, isSettled: true }));
+        p.onCommand("get_state", (c) => p.reply(c, { ...p.state, isSettled: true }));
         p.onCommand("set_subagent_subscription", (c) => p.reply(c, { level: c.level }));
         p.onCommand("negotiate_protocol", (c) => p.reply(c, { protocolVersion: 2 }));
         p.emit(legacy ? { type: "ready" } : { type: "ready", protocolVersion: 1, supportedProtocolVersions: [1, 2],
@@ -1196,7 +1014,7 @@ describe("OMP RPC connection", () => {
         const open = () => p.connection.newSession(request);
         const read = () => p.connection.readHistory({ sessionId: p.state.sessionFile }, "/work");
         const prompt = () => p.connection.prompt({ sessionId: p.state.sessionFile, prompt: [{ type: "text", text: "/fixture" }] });
-        p.setPrompt((c) => p.reply(c, { agentInvoked: false, status: "completed", sessionSettled: true }));
+        p.onCommand("prompt", (c) => p.reply(c, { agentInvoked: false, status: "completed", sessionSettled: true }));
         return { p, open, read, prompt, levels, rows, snapshot };
       }
 
@@ -1228,6 +1046,29 @@ describe("OMP RPC connection", () => {
         expect(p.usages).toEqual([]);
         const prompts = p.received.filter((c) => c.type === "prompt").map((c) => c.message);
         expect(prompts).toEqual(Array(4).fill("/fixture"));
+      });
+
+      it("keeps a scoped settlement reachable when a scheduled-prompt readback loses its owner", async () => {
+        const { p, open, prompt, rows } = fixture();
+        const { sessionId } = await open();
+        rows.push(added);
+        const query = Promise.withResolvers<void>();
+        p.onCommand("get_state", (command) => {
+          const id = p.received.find((frame) => frame.type === "prompt")!.id;
+          p.emit({ type: "prompt_result", id, status: "completed", sessionSettled: false });
+          p.reply(command, { ...p.state, sessionFile: join(tmpdir(), "other.jsonl"), isSettled: true });
+          query.resolve();
+        });
+        let result = "pending";
+        const done = prompt().then(() => { result = "success"; }, () => { result = "failure"; });
+        await query.promise;
+        await setImmediate();
+        expect(result).toBe("pending");
+        p.emit({ type: "session_settled", sessionFile: sessionId });
+        await setImmediate();
+        expect(result).toBe("failure");
+        await done;
+        expect(taskRows(p)).toEqual([]);
       });
 
       it("restores only pending schedules, with stable file-scoped IDs across activations", async () => {
@@ -1290,10 +1131,10 @@ describe("OMP RPC connection", () => {
           if (mode === "refusal") p.onCommand("get_entries", (c) => p.emit({
             type: "response", id: c.id, command: c.type, success: false, error: "private failure",
           }));
-          p.setState((c) => p.reply(c, { ...p.state, isSettled: mode !== "unsettled", isStreaming: mode === "busy" }));
+          p.onCommand("get_state", (c) => p.reply(c, { ...p.state, isSettled: mode !== "unsettled", isStreaming: mode === "busy" }));
           await expect(prompt()).resolves.toEqual({ stopReason: "end_turn" });
           expect(taskRows(p).map((row) => row.status)).toEqual(["pending"]);
-          p.setState((c) => p.reply(c, { ...p.state, isSettled: true }));
+          p.onCommand("get_state", (c) => p.reply(c, { ...p.state, isSettled: true }));
           p.onCommand("get_entries", (c) => p.reply(c, snapshot()));
           rows.splice(0, rows.length, added, registration("clear", 2));
           await prompt();
@@ -1310,7 +1151,7 @@ describe("OMP RPC connection", () => {
         rows.push(added, { type: "message", id: "first", parentId: null, message: ask },
           { type: "message", id: "done", parentId: "first", message: answer });
         p.onCommand("get_entries", (c) => p.reply(c, { ...snapshot(), leafId: "done" }));
-        p.setPrompt((c) => {
+        p.onCommand("prompt", (c) => {
           p.reply(c);
           p.emitBatch([{ type: "message_end", messageId: "q", message: ask },
             { type: "message_end", messageId: "a", message: answer },
@@ -1327,7 +1168,7 @@ describe("OMP RPC connection", () => {
         "skips unverified activation snapshots (%s)", async (mode) => {
           const { p, open, snapshot } = fixture([added], mode === "legacy");
           if (mode === "no native ID") delete p.state.sessionId;
-          if (mode === "busy") p.setState((c) => p.reply(c, { ...p.state, isSettled: true, hasPendingAsyncWork: true }));
+          if (mode === "busy") p.onCommand("get_state", (c) => p.reply(c, { ...p.state, isSettled: true, hasPendingAsyncWork: true }));
           if (mode === "malformed tree") p.onCommand("get_entries", (c) => p.reply(c, { ...snapshot(), leafId: "gone" }));
           if (mode === "unbound") p.onCommand("get_entries", (c) => { p.state.sessionId = "other"; p.reply(c, snapshot()); });
           await open();
@@ -1350,13 +1191,13 @@ describe("OMP RPC connection", () => {
 
       it("rejects activation on EOF while delivery is blocked and retires the rest of the batch", async () => {
         const { p, open } = fixture([added, earlier]);
-        const entered = deferred<void>();
-        const release = deferred<void>();
-        p.setUpdate(async (item) => {
+        const entered = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        p.host.update = async (item) => {
           p.updates.push(item);
           entered.resolve();
           await release.promise;
-        });
+        };
         const pending = open();
         await entered.promise;
         p.close();
@@ -1366,23 +1207,23 @@ describe("OMP RPC connection", () => {
         } finally {
           release.resolve();
         }
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await setImmediate();
         expect(taskRows(p)).toHaveLength(1);
       });
 
       it.each(["activation", "local", "read"])("drains writes and closes on delivery failure at %s", async (mode) => {
         const { p, open, rows, prompt, read } = fixture();
         if (mode !== "activation") await open();
-        const entered = deferred<void>();
-        const release = deferred<void>();
+        const entered = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
         rows.push(added, earlier);
-        p.setUpdate(async (item) => {
+        p.host.update = async (item) => {
           if (item.update.sessionUpdate !== "tool_call") return;
           p.updates.push(item);
           entered.resolve();
           await release.promise;
           throw new Error("private");
-        });
+        };
         const pending = mode === "activation" ? open() : mode === "read" ? read() : prompt();
         await entered.promise;
         await expect(open()).rejects.toThrow("active");
@@ -1491,8 +1332,8 @@ describe("OMP RPC connection", () => {
         if (mode === "drift") p.state.sessionId = "changed";
         if (mode === "lost ID") delete p.state.sessionId;
         if (mode === "file") p.state.sessionFile = join(tmpdir(), "changed.jsonl");
-        if (mode === "busy") p.setState((command) => p.reply(command, { ...p.state, isSettled: true, isStreaming: true }));
-        if (mode === "unsettled") p.setState((command) => p.reply(command, { ...p.state, isSettled: false }));
+        if (mode === "busy") p.onCommand("get_state", (command) => p.reply(command, { ...p.state, isSettled: true, isStreaming: true }));
+        if (mode === "unsettled") p.onCommand("get_state", (command) => p.reply(command, { ...p.state, isSettled: false }));
         if (mode === "command" || mode === "refused") p.emit({ type: "response", id: c.id, success: mode !== "refused", data: valid });
         else p.reply(c, valid);
       });
@@ -1503,13 +1344,13 @@ describe("OMP RPC connection", () => {
 
     it("holds the session through notification drain and does not reorder history", async () => {
       const { p, sessionId, read } = await active();
-      const entered = deferred<void>();
-      const release = deferred<void>();
-      p.setUpdate(async (notification) => {
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      p.host.update = async (notification) => {
         p.updates.push(notification);
         entered.resolve();
         await release.promise;
-      });
+      };
       const pending = read();
       await entered.promise;
       await expect(p.connection.newSession({ cwd: "/work", mcpServers: [] })).rejects.toThrow("active");
@@ -1523,9 +1364,9 @@ describe("OMP RPC connection", () => {
 
     it("releases a blocked read on native EOF without resuming the batch", async () => {
       const { p, read } = await active();
-      const entered = deferred<void>();
-      const release = deferred<void>();
-      p.setUpdate(async (item) => { p.updates.push(item); entered.resolve(); await release.promise; });
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      p.host.update = async (item) => { p.updates.push(item); entered.resolve(); await release.promise; };
       const pending = read();
       await entered.promise;
       p.close();
@@ -1536,7 +1377,7 @@ describe("OMP RPC connection", () => {
 
     it("stops delivery on host failure and closes without exposing diagnostics", async () => {
       const { p, read } = await active();
-      p.setUpdate(async (item) => { p.updates.push(item); throw new Error("private"); });
+      p.host.update = async (item) => { p.updates.push(item); throw new Error("private"); };
       await expect(read()).rejects.toThrow("history delivery failed");
       expect(p.updates).toHaveLength(1);
       expect(p.failures.map((e) => e.message)).toEqual(["OMP RPC connection closed"]);
@@ -1545,8 +1386,7 @@ describe("OMP RPC connection", () => {
     describe.skipIf(process.platform === "win32")("read-only native journal", () => {
       async function fixture() {
         const p = setup();
-        const cwd = await realpath(await mkdtemp(join(tmpdir(), "omp-read-test-")));
-        directories.push(cwd);
+        const cwd = await realpath(await temporaryDirectory("omp-read-test-"));
         const id = "00000000-1111-2222-3333-000000000001";
         const sessionId = join(cwd, "2026-10-11T00-00-00-123Z_" + id + ".jsonl");
         p.state.sessionId = id.replace(/1$/, "2");
@@ -1611,7 +1451,7 @@ describe("OMP RPC connection", () => {
           await rename(sessionId, path);
         }
         if (mode === "invalidated") {
-          p.setSessionChange((c) => p.reply(c, { cancelled: true }));
+          p.onSessionChange((c) => p.reply(c, { cancelled: true }));
           await expect(p.connection.newSession({ cwd, mcpServers: [] })).rejects.toThrow();
         }
         await expect(read(path)).rejects.toThrow(mode === "invalidated" ? "identity" : "history is unavailable");
@@ -1628,8 +1468,7 @@ describe("OMP RPC connection", () => {
     const meta = (originProjectPath: string) => ({ lody: { worktreeProject: { version: 1, originProjectPath } } });
 
     async function checkout(nested = false) {
-      const base = await realpath(await mkdtemp(join(tmpdir(), "omp-project-")));
-      directories.push(base);
+      const base = await realpath(await temporaryDirectory("omp-project-"));
       const origin = join(base, "original");
       const root = join(base, "checkout");
       const common = join(origin, ".git");
@@ -1655,17 +1494,16 @@ describe("OMP RPC connection", () => {
       await save(source, firstId);
       await save(fork, nextId);
       const p = peer();
-      peers.push(p);
       p.state.sessionFile = join(dir, name(anchorId));
       p.state.sessionId = anchorId;
-      p.setState((c) => p.reply(c, { ...p.state, isSettled: true }));
+      p.onCommand("get_state", (c) => p.reply(c, { ...p.state, isSettled: true }));
       const select = (file: string, id: string) => {
         p.state.sessionFile = file;
         p.state.sessionId = id;
       };
-      p.setSessionChange((c) => { select(source, firstId); p.reply(c, { cancelled: false }); });
+      p.onSessionChange((c) => { select(source, firstId); p.reply(c, { cancelled: false }); });
       p.onCommand("get_session_lease", (c) => p.reply(c, { held: [], unknown: [] }));
-      p.setFork((c) => { select(fork, nextId); p.reply(c, { cancelled: false }); });
+      p.onCommand("fork", (c) => { select(fork, nextId); p.reply(c, { cancelled: false }); });
       const request = { cwd, sessionId: source, mcpServers: [], _meta: meta(alias) };
       return { p, request, base, root, common, admin, origin, project, cwd, dir, alias, select, source, fork, save };
     }
@@ -1696,7 +1534,7 @@ describe("OMP RPC connection", () => {
 
     it.each(["cwd", "backlink"])("refuses a cold source changed during its lease check (%s)", async (mode) => {
       const { p, request, source, origin, admin, save } = await checkout();
-      const checking = deferred<Record<string, unknown>>();
+      const checking = Promise.withResolvers<Record<string, unknown>>();
       p.onCommand("get_session_lease", (command) => checking.resolve(command));
       const pending = p.connection.forkSession(request);
       const lease = await checking.promise;
@@ -1770,7 +1608,7 @@ describe("OMP RPC connection", () => {
         await save(file, firstId);
         await save(target, nextId);
         if (mode === "later switch") await p.connection.newSession(request);
-        p.setSessionChange((c) => {
+        p.onSessionChange((c) => {
           select(file, firstId);
           p.reply(c, { cancelled: mode === "failed switch" });
         });
@@ -1844,8 +1682,8 @@ describe("OMP RPC connection", () => {
         const { p, request, admin, origin, alias, cwd, source, fork, save, base } = await checkout();
         if (mode === "identity") await save(source, nextId);
         if (mode === "fork") await save(fork, nextId, { cwd: origin });
-        const reading = deferred<Record<string, unknown>>();
-        if (mode !== "fork" && mode !== "identity") p.setModels((c) => reading.resolve(c));
+        const reading = Promise.withResolvers<Record<string, unknown>>();
+        if (mode !== "fork" && mode !== "identity") p.onCommand("get_available_models", (c) => reading.resolve(c));
         const pending = mode === "fork" ? p.connection.forkSession(request) : p.connection.newSession(request);
         if (mode !== "fork" && mode !== "identity") {
           const models = await reading.promise;
@@ -1903,14 +1741,13 @@ describe("OMP RPC connection", () => {
     }
     async function setup(ready = true) {
       const p = peer();
-      peers.push(p);
       if (ready) p.emit({ type: "ready" });
       p.onCommand("set_subagent_subscription", (c) => p.reply(c, { level: c.level }));
-      p.setState((c) => p.reply(c, { ...p.state, isSettled: true }));
+      p.onCommand("get_state", (c) => p.reply(c, { ...p.state, isSettled: true }));
       const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
       const prompt = () => p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "paint" }] });
       const run = (frames: Frame[], root: Frame[] = [begin]) => {
-        p.setPrompt((c) => {
+        p.onCommand("prompt", (c) => {
           p.reply(c, { agentInvoked: true });
           p.emitBatch([...root, ...frames, terminal(c.id)]);
         });
@@ -2065,10 +1902,10 @@ describe("OMP RPC connection", () => {
 
     it("drops queued images on cancel but drains already received public text", async () => {
       const { p, sessionId, prompt } = await setup();
-      const waiting = deferred<void>();
-      const release = deferred<void>();
-      p.setUpdate(async (notification) => { p.updates.push(notification); waiting.resolve(); await release.promise; });
-      p.setPrompt((c) => {
+      const waiting = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      p.host.update = async (notification) => { p.updates.push(notification); waiting.resolve(); await release.promise; };
+      p.onCommand("prompt", (c) => {
         p.reply(c);
         p.emitBatch([begin, phaseFrame(phaseMessage([phasedText("commentary")]), 0, "first", undefined),
           ...Object.values(parts(imageReply(), "other"))]);
@@ -2085,9 +1922,9 @@ describe("OMP RPC connection", () => {
 
     it("fails pending delivery when the host rejects a generated image", async () => {
       const { p, run } = await setup();
-      p.setUpdate(async ({ update }) => {
+      p.host.update = async ({ update }) => {
         if (update.sessionUpdate === "tool_call") throw new Error("host failure");
-      });
+      };
       await expect(run(Object.values(parts()))).rejects.toThrow("closed");
       expect(p.failures).toHaveLength(1);
     });
@@ -2107,13 +1944,12 @@ describe("OMP RPC connection", () => {
     });
     async function setup(ready = true) {
       const p = peer();
-      peers.push(p);
       if (ready) p.emit({ type: "ready" });
       p.onCommand("set_subagent_subscription", (c) => p.reply(c, { level: c.level }));
       await p.connection.newSession(create);
       const prompt = () => p.connection.prompt({ sessionId: p.state.sessionFile, prompt: [{ type: "text", text: "one" }] });
       const run = (frames: Frame[]) => {
-        p.setPrompt((c) => {
+        p.onCommand("prompt", (c) => {
           p.reply(c, { agentInvoked: true });
           p.emitBatch([begin, ...frames, completed(c.id)]);
         });
@@ -2149,19 +1985,19 @@ describe("OMP RPC connection", () => {
 
     it("keeps the post-yield notice in order through final settlement and host drain", async () => {
       const { p, prompt } = await setup();
-      const waiting = deferred<void>();
-      const release = deferred<void>();
+      const waiting = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
       const text = (delta: string) => ({ type: "message_update", messageId: "m",
         message: { role: "assistant" }, assistantMessageEvent: { type: "text_delta", delta } });
-      p.setPrompt((c) => {
+      p.onCommand("prompt", (c) => {
         p.reply(c);
         p.emitBatch([begin, text("first"), completed(c.id, false), begin, text("second"),
           { type: "agent_end", yielded: false }, limit, { type: "session_settled" }, saving]);
       });
-      p.setUpdate(async (n) => {
+      p.host.update = async (n) => {
         p.updates.push(n);
         if (n.update.sessionUpdate === "session_info_update") { waiting.resolve(); await release.promise; }
-      });
+      };
       const pending = prompt();
       await waiting.promise;
       await expect(p.connection.newSession(create)).rejects.toThrow("active");
@@ -2195,7 +2031,7 @@ describe("OMP RPC connection", () => {
     it.each(["not ready", "before ack", "early start", "local", "legacy ack", "no start", "child start", "tool start", "request start", "settled", "late"])(
       "does not accept notices without a live admitted root (%s)", async (mode) => {
         const { p, prompt } = await setup(mode !== "not ready");
-        p.setPrompt((c) => {
+        p.onCommand("prompt", (c) => {
           const ack = { type: "response", id: c.id, command: mode === "legacy ack" ? undefined : c.type,
             success: true, data: { agentInvoked: mode !== "local" } };
           if (mode === "before ack") return p.emitBatch([saving, ack, begin, completed(c.id)]);
@@ -2215,12 +2051,12 @@ describe("OMP RPC connection", () => {
 
     it("revokes notifications at the native abort yield before a delayed result", async () => {
       const { p, prompt } = await setup();
-      p.setPrompt((c) => {
-        p.setUpdate(async (notification) => {
+      p.onCommand("prompt", (c) => {
+        p.host.update = async (notification) => {
           if (notification.update.sessionUpdate === "session_info_update") throw new Error("unexpected notice");
           p.updates.push(notification);
           p.emit({ ...completed(c.id), status: "aborted" });
-        });
+        };
         p.reply(c);
         p.emitBatch([begin, { type: "agent_end", yielded: true, messages: [{ role: "assistant", stopReason: "aborted" }] },
           saving, { type: "message_update", message: { role: "assistant" },
@@ -2232,11 +2068,11 @@ describe("OMP RPC connection", () => {
 
     it.each(["result", "yield"])("revokes queued and later notices after a native aborted %s", async (mode) => {
       const { p, prompt } = await setup();
-      const waiting = deferred<void>();
-      const release = deferred<void>();
+      const waiting = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
       let id: unknown;
-      p.setUpdate(async (n) => { p.updates.push(n); waiting.resolve(); await release.promise; });
-      p.setPrompt((c) => {
+      p.host.update = async (n) => { p.updates.push(n); waiting.resolve(); await release.promise; };
+      p.onCommand("prompt", (c) => {
         id = c.id;
         p.reply(c);
         p.emitBatch([{ ...begin, resumedToolCallIds: ["tail"] }, limit, saving]);
@@ -2255,10 +2091,10 @@ describe("OMP RPC connection", () => {
 
     it("drops queued notices on cancellation and ignores events from the abort path", async () => {
       const { p } = await setup();
-      const waiting = deferred<void>();
-      const release = deferred<void>();
-      p.setUpdate(async (n) => { p.updates.push(n); waiting.resolve(); await release.promise; });
-      p.setPrompt((c) => { p.reply(c); p.emitBatch([begin, limit, saving]); });
+      const waiting = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      p.host.update = async (n) => { p.updates.push(n); waiting.resolve(); await release.promise; };
+      p.onCommand("prompt", (c) => { p.reply(c); p.emitBatch([begin, limit, saving]); });
       const pending = p.connection.prompt({ sessionId: p.state.sessionFile, prompt: [{ type: "text", text: "one" }] });
       await waiting.promise;
       const cancelled = p.connection.cancel({ sessionId: p.state.sessionFile });
@@ -2271,7 +2107,7 @@ describe("OMP RPC connection", () => {
 
     it("fails pending work when the host refuses a notice", async () => {
       const { p, run } = await setup();
-      p.setUpdate(async () => { throw new Error("private host error"); });
+      p.host.update = async () => { throw new Error("private host error"); };
       await expect(run([limit])).rejects.toThrow("closed");
       expect(p.failures).toHaveLength(1);
     });
@@ -2284,11 +2120,10 @@ describe("OMP RPC connection", () => {
     function setup(send?: (hint: LodyPromptSuggestion) => Promise<void>) {
       const hints: LodyPromptSuggestion[] = [];
       const p = peer({ suggestion: (hint) => { hints.push(hint); return send?.(hint); } });
-      peers.push(p);
       p.emit({ type: "ready" });
       p.onCommand("set_subagent_subscription", (c) => p.reply(c, { level: c.level }));
       const run = (frames: Frame[], mode = "completed") => {
-        p.setPrompt((c) => {
+        p.onCommand("prompt", (c) => {
           const ack = { type: "response", command: "prompt", id: c.id, success: true };
           if (mode === "local") p.emitBatch([...frames, { ...ack, data: { agentInvoked: false } }]);
           else p.emitBatch([ack, ...frames, {
@@ -2334,7 +2169,7 @@ describe("OMP RPC connection", () => {
       const { p, run, hints } = setup();
       p.onCommand("extension_ui_response", () => {});
       p.emit(draft("before"));
-      p.setSessionChange((c) => { p.emit(draft("during")); p.reply(c, { cancelled: false }); });
+      p.onSessionChange((c) => { p.emit(draft("during")); p.reply(c, { cancelled: false }); });
       await p.connection.newSession(create);
       p.emit(draft("idle"));
       await p.connection.getRateLimits({}); // Cross the RPC reader while no prompt is active.
@@ -2350,12 +2185,11 @@ describe("OMP RPC connection", () => {
     it.each(["failed", "switch", "cold-fork"])("rejects ambiguous unscoped suggestions after a %s selection", async (first) => {
       const { p, run, hints } = setup();
       if (first === "cold-fork") {
-        const cwd = await mkdtemp(join(tmpdir(), "omp-draft-"));
-        directories.push(cwd);
+        const cwd = await temporaryDirectory("omp-draft-");
         const source = p.state.sessionFile = join(cwd, "parent.jsonl");
         const target = join(cwd, "child.jsonl");
         await Promise.all([source, target].map((file) => writeFile(file, '{"type":"session"}\n')));
-        p.setFork((c) => {
+        p.onCommand("fork", (c) => {
           p.state.sessionFile = target;
           p.state.sessionId = "child";
           p.reply(c, { cancelled: false });
@@ -2363,9 +2197,9 @@ describe("OMP RPC connection", () => {
         await p.connection.forkSession({ cwd, sessionId: source, mcpServers: [] });
       } else {
         if (first === "failed") {
-          p.setSessionChange((c) => p.reply(c, { cancelled: true }));
+          p.onSessionChange((c) => p.reply(c, { cancelled: true }));
           await expect(p.connection.newSession(create)).rejects.toThrow("cancelled");
-          p.setSessionChange((c) => p.reply(c, { cancelled: false }));
+          p.onSessionChange((c) => p.reply(c, { cancelled: false }));
         } else {
           await p.connection.newSession(create);
         }
@@ -2391,7 +2225,7 @@ describe("OMP RPC connection", () => {
     it.each(["sessionFile", "sessionId"])("invalidates a conflicting %s instead of publishing on the wrong file", async (key) => {
       const { p, run, hints } = setup();
       await p.connection.newSession(create);
-      p.setState((c) => p.reply(c, { [key]: "wrong" }));
+      p.onCommand("get_state", (c) => p.reply(c, { [key]: "wrong" }));
       await expect(run([draft()])).rejects.toThrow();
       await expect(run([])).rejects.toThrow("identity");
       expect(hints).toEqual([]);
@@ -2400,15 +2234,15 @@ describe("OMP RPC connection", () => {
     it.each(["missing", "rejected"])("suppresses drafts without breaking a prompt if identity evidence is %s", async (mode) => {
       const { p, run, hints } = setup();
       await p.connection.newSession(create);
-      p.setState((c) => mode === "missing" ? p.reply(c, { sessionId: p.state.sessionId })
+      p.onCommand("get_state", (c) => mode === "missing" ? p.reply(c, { sessionId: p.state.sessionId })
         : p.emit({ type: "response", id: c.id, command: "get_state", success: false }));
       await expect(run([draft()])).resolves.toEqual({ stopReason: "end_turn" });
       expect(hints).toEqual([]);
     });
 
     it.each(["completed", "local"])("rejects a %s prompt on EOF during suggestion delivery", async (mode) => {
-      const sending = deferred<void>();
-      const release = deferred<void>();
+      const sending = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
       const { p, run, hints } = setup(async () => { sending.resolve(); await release.promise; });
       await p.connection.newSession(create);
       const result = run([draft()], mode);
@@ -2420,17 +2254,18 @@ describe("OMP RPC connection", () => {
       release.resolve();
     });
 
-    it.each(["stop", "eof"])("revokes a queued local suggestion on %s during an earlier write", async (mode) => {
+    it.each(["stop", "eof", "late hold", "lost binding"])("revokes a queued local suggestion on %s during an earlier write", async (mode) => {
       const { p, run, hints } = setup();
       const { sessionId } = await p.connection.newSession(create);
-      const sending = deferred<void>();
-      const release = deferred<void>();
-      const released = deferred<void>();
-      p.setUpdate(async () => { sending.resolve(); await release.promise; released.resolve(); });
-      p.setState((c) => p.emitBatch([
+      const sending = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const released = Promise.withResolvers<void>();
+      p.host.update = async () => { sending.resolve(); await release.promise; released.resolve(); };
+      p.onCommand("get_state", (c) => p.emitBatch([
         { type: "message_update", messageId: "late", message: { role: "assistant" },
           assistantMessageEvent: { type: "text_delta", delta: "earlier output" } },
-        { type: "response", id: c.id, command: "get_state", success: true, data: p.state },
+        { type: "response", id: c.id, command: "get_state", success: true,
+          data: mode === "lost binding" ? { ...p.state, sessionFile: join(tmpdir(), "other.jsonl") } : p.state },
       ]));
       const response = run([draft()], "local");
       void response.catch(() => {});
@@ -2439,6 +2274,14 @@ describe("OMP RPC connection", () => {
         if (mode === "eof") {
           p.close();
           await expect(response).rejects.toThrow("closed");
+        } else if (mode === "late hold" || mode === "lost binding") {
+          await setImmediate();
+          const id = p.received.find((command) => command.type === "prompt")!.id;
+          p.emitBatch([{ type: "prompt_result", id, status: "completed", sessionSettled: false },
+            { type: "session_settled", sessionFile: sessionId, sessionId: p.state.sessionId }]);
+          await setImmediate();
+          release.resolve();
+          await expect(response).rejects.toThrow("OMP prompt failed");
         } else {
           const cancelled = p.connection.cancel({ sessionId });
           release.resolve();
@@ -2455,15 +2298,15 @@ describe("OMP RPC connection", () => {
     it("discards the staged prefill when Stop races a nominally successful result", async () => {
       const { p, hints } = setup();
       const { sessionId } = await p.connection.newSession(create);
-      const written = deferred<void>();
+      const written = Promise.withResolvers<void>();
       let ticket: unknown;
-      p.setPrompt((c) => {
+      p.onCommand("prompt", (c) => {
         ticket = c.id;
         p.reply(c);
         p.emit(draft());
         written.resolve();
       });
-      p.setAbort((c) => {
+      p.onCommand("abort", (c) => {
         p.reply(c);
         p.emit({ type: "prompt_result", id: ticket, status: "completed", agentInvoked: true, sessionSettled: true });
       });
@@ -2491,9 +2334,8 @@ describe("OMP RPC connection", () => {
     async function open(initial?: unknown, published?: (snapshot: RateLimitsUpdate) => void) {
       const updates: RateLimitsUpdate[] = [];
       const p = peer({ rateLimits: (value) => { updates.push(value); published?.(value); } });
-      peers.push(p);
       p.state.model.provider = "anthropic";
-      const set = (usageLimit?: unknown) => p.setState((c) => p.reply(c, { ...p.state, usageLimit }));
+      const set = (usageLimit?: unknown) => p.onCommand("get_state", (c) => p.reply(c, { ...p.state, usageLimit }));
       set(initial);
       const { sessionId } = await p.connection.newSession(create);
       const query = () => p.connection.getRateLimits({});
@@ -2536,8 +2378,8 @@ describe("OMP RPC connection", () => {
     });
 
     it("reports a change and a complete empty snapshot during autonomous work without leaking notice text", async () => {
-      const first = deferred<void>();
-      const cleared = deferred<void>();
+      const first = Promise.withResolvers<void>();
+      const cleared = Promise.withResolvers<void>();
       const f = await open(undefined, (value) => (value.rateLimits.length ? first : cleared).resolve());
       f.set(low);
       f.p.emitBatch([{ ...notice, parentToolCallId: "child" }, { ...notice, sessionId: "other" }, notice]);
@@ -2550,12 +2392,12 @@ describe("OMP RPC connection", () => {
     });
 
     it("coalesces notices and rereads changes that arrived during a slow refresh", async () => {
-      const done = deferred<void>();
+      const done = Promise.withResolvers<void>();
       const f = await open(undefined, (value) => {
         if (value.rateLimits[0]?.windows.length === 2) done.resolve();
       });
-      const read = deferred<Frame>();
-      f.p.setState((c) => read.resolve(c));
+      const read = Promise.withResolvers<Frame>();
+      f.p.onCommand("get_state", (c) => read.resolve(c));
       f.p.emitBatch([notice, notice, notice]);
       const request = await read.promise;
       f.set({ ...low, allowanceLeftPercent: 55 });
@@ -2566,14 +2408,13 @@ describe("OMP RPC connection", () => {
 
     it.each(["query", "model-change", "notice"])(
       "follows a session with no initial model when the first selection is observed through %s", async (event) => {
-        const published = deferred<RateLimitsUpdate>();
+        const published = Promise.withResolvers<RateLimitsUpdate>();
         const p = peer({ rateLimits: published.resolve });
-        peers.push(p);
-        p.setState((c) => p.reply(c, { ...p.state, model: undefined }));
+        p.onCommand("get_state", (c) => p.reply(c, { ...p.state, model: undefined }));
         const { sessionId } = await p.connection.newSession(create);
         await expect(p.connection.getRateLimits({ sessionId })).resolves.toEqual({ rateLimits: [] });
         p.state.model.provider = "anthropic";
-        p.setState((c) => p.reply(c, { ...p.state, usageLimit: low }));
+        p.onCommand("get_state", (c) => p.reply(c, { ...p.state, usageLimit: low }));
         if (event === "query") {
           const next = await p.connection.getRateLimits({ sessionId, modelId: "anthropic/model" });
           expect(next.rateLimits[0].windows[0].usedPercent).toBe(100);
@@ -2586,19 +2427,18 @@ describe("OMP RPC connection", () => {
     it.each(["activation", "config"])(
       "does not publish the superseded quota from a %s state response followed by a model change", async (when) => {
         const updates: RateLimitsUpdate[] = [];
-        const delivered = deferred<void>();
+        const delivered = Promise.withResolvers<void>();
         const p = peer({ rateLimits: (value) => {
           updates.push(value);
           if (value.rateLimits[0]?.windows[0].resetsAtEpochSeconds === low.resetsAtSec) delivered.resolve();
         } });
-        peers.push(p);
         const sessionId = p.state.sessionFile;
         if (when === "config") {
           p.models[1].provider = "anthropic";
           await p.connection.newSession(create);
         } else p.state.model.provider = "anthropic";
         let before = true;
-        p.setState((c) => {
+        p.onCommand("get_state", (c) => {
           if (before) {
             before = false;
             return p.reply(c, p.state);
@@ -2608,10 +2448,10 @@ describe("OMP RPC connection", () => {
             { type: "model_changed", sessionId: p.state.sessionId },
           ]);
           p.state.model = p.models[when === "config" ? 0 : 1];
-          p.setState((next) => {
+          p.onCommand("get_state", (next) => {
             p.reply(next, p.state);
             p.state.model = p.models[when === "config" ? 1 : 0];
-            p.setState((later) => p.reply(later, { ...p.state, usageLimit: low }));
+            p.onCommand("get_state", (later) => p.reply(later, { ...p.state, usageLimit: low }));
             p.emit(notice);
           });
         });
@@ -2625,13 +2465,12 @@ describe("OMP RPC connection", () => {
 
     it.each(["activation", "config"])(
       "observes a new provider even when model_changed immediately follows the %s snapshot", async (when) => {
-        const published = deferred<RateLimitsUpdate>();
+        const published = Promise.withResolvers<RateLimitsUpdate>();
         const p = peer({ rateLimits: published.resolve });
-        peers.push(p);
         p.models[2].provider = "anthropic";
         if (when === "config") await p.connection.newSession(create);
         let before = true;
-        p.setState((c) => {
+        p.onCommand("get_state", (c) => {
           if (before) {
             before = false;
             return p.reply(c, p.state);
@@ -2641,7 +2480,7 @@ describe("OMP RPC connection", () => {
             { type: "model_changed" },
           ]);
           p.state.model = p.models[2];
-          p.setState((next) => p.reply(next, { ...p.state, usageLimit: low }));
+          p.onCommand("get_state", (next) => p.reply(next, { ...p.state, usageLimit: low }));
         });
         if (when === "config") {
           await p.connection.setSessionConfigOption({ sessionId: p.state.sessionFile, configId: "model", value: "other/family/x" });
@@ -2652,14 +2491,14 @@ describe("OMP RPC connection", () => {
     );
 
     it("invalidates a pre-change read and discovers a provider selected by OMP itself", async () => {
-      const change = deferred<void>();
+      const change = Promise.withResolvers<void>();
       const f = await open(undefined, (snapshot) => {
         if (snapshot.rateLimits.length) change.resolve();
       });
       f.p.state.model = f.p.models[1];
       await expect(f.query()).resolves.toEqual({ rateLimits: [] });
-      const read = deferred<Frame>();
-      f.p.setState((c) => read.resolve(c));
+      const read = Promise.withResolvers<Frame>();
+      f.p.onCommand("get_state", (c) => read.resolve(c));
       const old = f.query();
       const request = await read.promise;
       const stale = { ...f.p.state, usageLimit: reached };
@@ -2675,8 +2514,8 @@ describe("OMP RPC connection", () => {
 
     it.each(["session", "model"])("discards a previous %s read, even at an identical path", async (change) => {
       const f = await open(reached);
-      const pending = deferred<Frame>();
-      f.p.setState((c) => pending.resolve(c));
+      const pending = Promise.withResolvers<Frame>();
+      f.p.onCommand("get_state", (c) => pending.resolve(c));
       const read = f.query();
       const command = await pending.promise;
       f.set();
@@ -2695,8 +2534,8 @@ describe("OMP RPC connection", () => {
 
     it("does not delay prompt settlement for a failed background read, or replace it with cached data", async () => {
       const f = await open(reached);
-      const read = deferred<Frame>();
-      f.p.setState((c) => read.resolve(c));
+      const read = Promise.withResolvers<Frame>();
+      f.p.onCommand("get_state", (c) => read.resolve(c));
       await expect(f.prompt()).resolves.toEqual({ stopReason: "end_turn" });
       const pending = await read.promise;
       const again = f.query();
@@ -2712,7 +2551,7 @@ describe("OMP RPC connection", () => {
       { sessionFile: "other", sessionId: undefined }, { sessionId: "other", sessionFile: undefined },
     ])("fails closed on any conflicting identity during a quota query %#", async (change) => {
       const f = await open();
-      f.p.setState((c) => f.p.reply(c, { ...f.p.state, usageLimit: low, ...change }));
+      f.p.onCommand("get_state", (c) => f.p.reply(c, { ...f.p.state, usageLimit: low, ...change }));
       await expect(f.query()).rejects.toThrow("different session");
       await expect(f.query()).rejects.toThrow("closed");
       await expect(f.prompt()).rejects.toThrow();
@@ -2761,24 +2600,23 @@ describe("OMP RPC connection", () => {
         events.push("applied");
         await publish?.();
       } });
-      peers.push(p);
       p.emit({ type: "ready" });
       p.onCommand("set_subagent_subscription", (c) => p.reply(c, { level: c.level }));
       const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
       const input = { sessionId, steerId: "unique", prompt: blocks };
       const submit = (other: Partial<LodySteerRequest> = {}) => p.connection.steer({ ...input, ...other });
-      const begun = deferred<void>();
-      const written = deferred<Frame>();
-      const later = deferred<void>();
+      const begun = Promise.withResolvers<void>();
+      const written = Promise.withResolvers<Frame>();
+      const later = Promise.withResolvers<void>();
       let parentId: unknown;
-      p.setUpdate(async ({ update }) => {
+      p.host.update = async ({ update }) => {
         if (update.sessionUpdate !== "agent_message_chunk" || update.content.type !== "text") return;
         events.push(update.content.text.trim());
         if (events.length === 1) begun.resolve();
         else later.resolve();
-      });
-      p.setState((c) => p.reply(c, { ...p.state, ...state }));
-      p.setPrompt((c) => {
+      };
+      p.onCommand("get_state", (c) => p.reply(c, { ...p.state, ...state }));
+      p.onCommand("prompt", (c) => {
         if (c.streamingBehavior || !holdParent) p.reply(c);
         if (c.streamingBehavior) return written.resolve(c);
         parentId = c.id;
@@ -2811,8 +2649,8 @@ describe("OMP RPC connection", () => {
     it.each(["ok", "rejected", "local", "wrong", "missing", "late", "omitted", "bad-data"])(
       "checks the exact steering ticket at its wire position with %s ACK", async (mode) => {
         const f = await open();
-        const admitted = deferred<Frame>();
-        f.p.setPrompt((c) => admitted.resolve(c));
+        const admitted = Promise.withResolvers<Frame>();
+        f.p.onCommand("prompt", (c) => admitted.resolve(c));
         const answer = f.submit();
         void answer.catch(() => {});
         const wire = await admitted.promise;
@@ -2849,7 +2687,7 @@ describe("OMP RPC connection", () => {
           f.p.emitBatch([drained, result(wire.id, "aborted")]);
           f.p.reply(c, { steering: [{ text: message }], followUp: [] });
         });
-        f.p.setAbort((c) => {
+        f.p.onCommand("abort", (c) => {
           f.p.reply(c);
           f.p.emitBatch([end, result(wire.id, "aborted"), result(f.parentId, "aborted")]);
         });
@@ -2873,8 +2711,8 @@ describe("OMP RPC connection", () => {
     it.each(["aborted", "completed", "not-invoked", "wrong-ticket", "no-drain", "no-ack"])(
       "never treats a restored row alone as a retryable refusal, result %s", async (mode) => {
         const f = await open();
-        const admitted = deferred<Frame>();
-        f.p.setPrompt((c) => {
+        const admitted = Promise.withResolvers<Frame>();
+        f.p.onCommand("prompt", (c) => {
           if (mode !== "no-ack") f.p.reply(c);
           admitted.resolve(c);
         });
@@ -2883,21 +2721,19 @@ describe("OMP RPC connection", () => {
         const wire = await admitted.promise;
         f.p.emitBatch([queued, delta("queued")]);
         await f.later;
-        const released = deferred<void>();
+        const released = Promise.withResolvers<void>();
         f.p.onCommand("abort_and_restore_queue", (c) => {
           if (mode !== "no-drain") f.p.emit(drained);
           f.p.reply(c, { steering: [{ text: message }], followUp: [] });
           f.p.emit(result(f.parentId, "aborted"));
           f.p.emit(delta("after-restore"));
         });
-        f.p.setUpdate(async () => { released.resolve(); });
+        f.p.host.update = async () => { released.resolve(); };
         const stop = f.stop();
         void stop.catch(() => {});
         if (mode !== "no-ack") {
           await released.promise;
-          let pending = true;
-          void answer.finally(() => { pending = false; }).catch(() => {});
-          await Promise.resolve();
+          const pending = await Promise.race([answer.then(() => false, () => false), setImmediate(true)]);
           expect(pending).toBe(true);
           if (mode === "wrong-ticket") {
             f.p.emit(result("other", "aborted"));
@@ -2921,8 +2757,8 @@ describe("OMP RPC connection", () => {
     );
 
     it("confirms actual consumption exactly once before subsequent output, independently of both prompt tickets", async () => {
-      const sending = deferred<void>();
-      const release = deferred<void>();
+      const sending = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
       const f = await open(async () => { sending.resolve(); await release.promise; });
       const answer = f.submit();
       const duplicate = f.submit();
@@ -2963,7 +2799,7 @@ describe("OMP RPC connection", () => {
       { queuedMessages: { ...empty, followUp: [message] } }, { queuedMessages: { ...empty, liveSteered: 1 } },
       { queuedMessages: undefined }])("declines stale or incomplete active state %#", async (extra) => {
       const f = await open();
-      f.p.setState((c) => f.p.reply(c, { ...f.p.state, ...state, ...extra }));
+      f.p.onCommand("get_state", (c) => f.p.reply(c, { ...f.p.state, ...state, ...extra }));
       await expect(f.submit()).resolves.toEqual({ outcome: "failed" });
       f.finish();
       await f.parent;
@@ -2972,8 +2808,8 @@ describe("OMP RPC connection", () => {
 
     it.each(["stop", "end", "queued", "replace"])("does not submit after %s during the admission read", async (mode) => {
       const f = await open();
-      const read = deferred<Frame>();
-      f.p.setState((c) => read.resolve(c));
+      const read = Promise.withResolvers<Frame>();
+      f.p.onCommand("get_state", (c) => read.resolve(c));
       const answer = f.submit();
       const command = await read.promise;
       if (mode === "stop") await f.stop();
@@ -2988,7 +2824,7 @@ describe("OMP RPC connection", () => {
 
     it.each(["sessionId", "sessionFile"])("rejects and retires a changed native %s before writing", async (key) => {
       const f = await open();
-      f.p.setState((c) => f.p.reply(c, { ...f.p.state, ...state, [key]: key === "sessionFile" ? join(tmpdir(), "foreign.jsonl") : "foreign" }));
+      f.p.onCommand("get_state", (c) => f.p.reply(c, { ...f.p.state, ...state, [key]: key === "sessionFile" ? join(tmpdir(), "foreign.jsonl") : "foreign" }));
       await expect(f.submit()).resolves.toEqual({ outcome: "failed" });
       await expect(f.parent).rejects.toThrow("closed");
       expect(f.p.received.some((c) => c.streamingBehavior)).toBe(false);
@@ -3019,7 +2855,7 @@ describe("OMP RPC connection", () => {
       "never reports a retryable refusal after an attempted steer and %s", async (mode) => {
         const f = await open(mode === "write" ? async () => { throw new Error("wire failure"); } : undefined);
         if (mode === "reused") f.p.emit({ ...start, message: { role: "assistant" } });
-        if (mode === "rejected") f.p.setPrompt((c) => f.p.emit({
+        if (mode === "rejected") f.p.onCommand("prompt", (c) => f.p.emit({
           type: "response", command: c.type, id: c.id, success: false, error: "private error",
         }));
         const answer = f.submit();
@@ -3093,10 +2929,9 @@ describe("OMP RPC connection", () => {
     async function setup(host: DialogHost = {}, changed?: (level: LodySessionActivityUpdate) => void) {
       const levels: LodySessionActivityUpdate[] = [];
       const p = peer({ ...host, activity: (level) => { levels.push(level); changed?.(level); } });
-      peers.push(p);
       const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
       const run = (frames: Frame[]) => {
-        p.setPrompt((command) => {
+        p.onCommand("prompt", (command) => {
           p.reply(command);
           p.emitBatch([...frames, { type: "prompt_result", id: command.id, status: "completed", sessionSettled: true }]);
         });
@@ -3115,6 +2950,52 @@ describe("OMP RPC connection", () => {
       await run([]);
       expect(codes()).toEqual([["running", 0], ["idle", 0], ["running", 0], ["idle", 0]]);
       expect(levels.every((level) => level.version === 1 && level.sessionId === sessionId)).toBe(true);
+    });
+
+    it.each([true, false])("hands activity and message ownership to the next run in the local ACK batch (settled=%s)", async (sessionSettled) => {
+      const { p, sessionId, codes } = await setup();
+      p.onCommand("prompt", (command) => p.emitBatch([
+        { type: "response", command: "prompt", id: command.id, success: true,
+          data: { agentInvoked: false, status: "completed", sessionSettled } },
+        ...(sessionSettled ? [] : [settled]),
+        begin,
+        { type: "message_update", messageId: "next", assistantMessageEvent: { type: "text_delta", delta: "other run" } },
+        { type: "message_end", messageId: "next", message: { role: "assistant", provider: "fixture", model: "model",
+          usage: { input: 4, output: 2, cacheRead: 0, cacheWrite: 0 } } },
+      ]));
+      await expect(p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "/help" }] }))
+        .resolves.toEqual({ stopReason: "end_turn" });
+      expect(p.updates).toEqual([]);
+      expect(p.usages).toEqual([]);
+      expect(codes()).toEqual([["running", 0]]);
+    });
+
+    it.each(["success", "failure", "overlap"])("releases only the command's scoped compaction on %s", async (mode) => {
+      const running = Promise.withResolvers<void>();
+      const idle = Promise.withResolvers<void>();
+      const { p, sessionId, codes } = await setup({}, ({ state }) => {
+        if (state === "running") running.resolve();
+        if (state === "idle") idle.resolve();
+      });
+      const start = { type: "auto_compaction_start", action: "shake", reason: "idle" };
+      const end = { type: "auto_compaction_end", action: "shake", aborted: false, willRetry: false };
+      if (mode === "overlap") {
+        p.emit(start);
+        await running.promise;
+      }
+      p.onCommand("prompt", (c) => p.emitBatch([
+        { ...start, promptId: c.id },
+        { type: "response", id: c.id, command: c.type, success: mode !== "failure", data: { agentInvoked: false } },
+      ]));
+      const response = p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "/help" }] });
+      if (mode === "failure") await expect(response).rejects.toThrow("command failed");
+      else await expect(response).resolves.toEqual({ stopReason: "end_turn" });
+      if (mode === "overlap") {
+        expect(codes()).toEqual([["running", 0]]);
+        p.emit(end);
+        await idle.promise;
+      }
+      expect(codes()).toEqual([["running", 0], ["idle", 0]]);
     });
 
     it("ignores malformed activity frames and reports overlapping compactions without idle gaps", async () => {
@@ -3175,7 +3056,7 @@ describe("OMP RPC connection", () => {
     });
 
     it("balances overlapping approvals, ignoring unsupported requests, duplicates and stale replies", async () => {
-      const held = deferred<acp.RequestPermissionResponse>();
+      const held = Promise.withResolvers<acp.RequestPermissionResponse>();
       const { p, codes, run } = await setup({ permission: async () => held.promise });
       const ask = (id: string) => ({
         type: "extension_ui_request", method: "select", approval: true, id, title: "Approve fixture?",
@@ -3191,7 +3072,7 @@ describe("OMP RPC connection", () => {
     });
 
     it("retires activity on a switch and reports initial streaming and compaction from native state", async () => {
-      const received = deferred<void>();
+      const received = Promise.withResolvers<void>();
       const { p, sessionId, levels, run, codes } = await setup({}, (level) => {
         if (level.backgroundTaskCount === 1) received.resolve();
       });
@@ -3199,7 +3080,7 @@ describe("OMP RPC connection", () => {
       await received.promise;
       p.state.sessionFile = join(tmpdir(), "another.jsonl");
       p.state.sessionId = "another";
-      p.setState((c) => p.reply(c, { ...p.state, isStreaming: true, isCompacting: true }));
+      p.onCommand("get_state", (c) => p.reply(c, { ...p.state, isStreaming: true, isCompacting: true }));
       await p.connection.newSession({ cwd: "/work", mcpServers: [] });
       await run([job("a", "bash", "j", "completed", false), yieldTurn, { type: "manual_compaction_end", aborted: false }]);
       expect(codes()).toEqual([["running", 0], ["running", 1], ["idle", 0], ["running", 0], ["idle", 0]]);
@@ -3209,8 +3090,7 @@ describe("OMP RPC connection", () => {
     it.each([true, false])("keeps same-batch activity after the final streaming=%s state reply", async (streaming) => {
       const levels: LodySessionActivityUpdate[] = [];
       const p = peer({ activity: (level) => { levels.push(level); } });
-      peers.push(p);
-      p.setState((c) => p.emitBatch([{ type: "response", command: c.type, id: c.id, success: true,
+      p.onCommand("get_state", (c) => p.emitBatch([{ type: "response", command: c.type, id: c.id, success: true,
         data: { ...p.state, isStreaming: streaming } },
         ...(streaming ? [yieldTurn, settled] : [begin]),
         { ...yieldTurn, sessionFile: "other" }]));
@@ -3223,9 +3103,8 @@ describe("OMP RPC connection", () => {
     it("replays jobs admitted in the final get_state batch without publishing an unverified binding", async () => {
       const levels: LodySessionActivityUpdate[] = [];
       const p = peer({ activity: (level) => { levels.push(level); } });
-      peers.push(p);
       let calls = 0;
-      p.setState((c) => {
+      p.onCommand("get_state", (c) => {
         if (++calls === 1) return p.reply(c, p.state);
         p.emitBatch([{ type: "response", command: c.type, id: c.id, success: true, data: { ...p.state, sessionFile: join(tmpdir(), "foreign.jsonl") } },
           begin, tool("a", "bash"), job("a", "bash", "one", "running", true),
@@ -3235,7 +3114,7 @@ describe("OMP RPC connection", () => {
       expect(levels).toEqual([]);
       expect(p.updates).toEqual([]);
       calls = 0;
-      p.setState((c) => {
+      p.onCommand("get_state", (c) => {
         if (++calls === 1) return p.reply(c, p.state);
         p.emitBatch([{ type: "response", command: c.type, id: c.id, success: true, data: p.state },
           begin, tool("a", "bash"), job("a", "bash", "one", "running", true),
@@ -3249,20 +3128,20 @@ describe("OMP RPC connection", () => {
     });
 
     it("does not settle an autonomous run when a new prompt is refused", async () => {
-      const started = deferred<void>();
+      const started = Promise.withResolvers<void>();
       const { p, sessionId, codes } = await setup({}, (level) => {
         if (level.backgroundTaskCount === 1) started.resolve();
       });
       p.emitBatch([begin, tool("a", "bash"), job("a", "bash", "j", "running", true)]);
       await started.promise;
-      p.setPrompt((c) => p.emit({ type: "response", command: c.type, id: c.id, success: false }));
+      p.onCommand("prompt", (c) => p.emit({ type: "response", command: c.type, id: c.id, success: false }));
       await expect(p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "busy" }] })).rejects.toThrow();
       expect(codes()).toEqual([["running", 0], ["running", 1]]);
     });
 
     it("observes a new native run during the previous prompt's notification drain", async () => {
       const { p, sessionId, codes } = await setup();
-      p.setPrompt((c) => {
+      p.onCommand("prompt", (c) => {
         p.reply(c);
         p.emitBatch([{ type: "prompt_result", id: c.id, status: "completed", sessionSettled: true },
           begin, tool("a", "bash"), job("a", "bash", "j", "running", true), yieldTurn]);
@@ -3312,9 +3191,8 @@ describe("OMP RPC connection", () => {
 
     it("fails the parent before ACK if an activity notification rejects", async () => {
       const p = peer({ activity: async () => { throw new Error("private wire fault"); } });
-      peers.push(p);
       const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-      p.setPrompt(() => p.emit(begin));
+      p.onCommand("prompt", () => p.emit(begin));
       await expect(p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "test" }] })).rejects.toThrow("closed");
       expect(p.failures).toHaveLength(1);
     });
@@ -3344,10 +3222,9 @@ describe("OMP RPC connection", () => {
 
     async function setup() {
       const p = peer();
-      peers.push(p);
       const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
       const turn = (frames: Record<string, unknown>[]) => {
-        p.setPrompt((command) => {
+        p.onCommand("prompt", (command) => {
           p.reply(command);
           p.emitBatch([...frames, { type: "prompt_result", id: command.id, status: "completed", sessionSettled: true }]);
         });
@@ -3454,18 +3331,18 @@ describe("OMP RPC connection", () => {
 
     it("waits for a late job terminal after parent abort and settlement, without inventing cancellation", async () => {
       const { p, sessionId } = await setup();
-      const visible = deferred<void>();
-      const terminal = deferred<void>();
-      p.setUpdate(async (item) => {
+      const visible = Promise.withResolvers<void>();
+      const terminal = Promise.withResolvers<void>();
+      p.host.update = async (item) => {
         p.updates.push(item);
         if (task(item.update)?.status === "completed") terminal.resolve();
         else visible.resolve();
-      });
-      p.setPrompt((command) => {
+      };
+      p.onCommand("prompt", (command) => {
         p.reply(command);
         p.emitBatch([start(), detached, { type: "prompt_result", id: command.id, status: "completed", sessionSettled: false }]);
       });
-      p.setAbort((command) => {
+      p.onCommand("abort", (command) => {
         p.reply(command);
         p.emitBatch([{ type: "agent_end", yielded: true, messages: [{ role: "assistant", stopReason: "aborted" }] },
           { type: "session_settled" }]);
@@ -3482,8 +3359,8 @@ describe("OMP RPC connection", () => {
 
     it("closes on a failed task notification before native ACK", async () => {
       const { p, sessionId } = await setup();
-      p.setUpdate(async () => { throw new Error("private write error"); });
-      p.setPrompt(() => p.emitBatch([start(), detached]));
+      p.host.update = async () => { throw new Error("private write error"); };
+      p.onCommand("prompt", () => p.emitBatch([start(), detached]));
       await expect(p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "run" }] })).rejects.toThrow("closed");
       expect(p.failures).toHaveLength(1);
       expect(JSON.stringify(p.failures)).not.toContain("private");
@@ -3500,7 +3377,6 @@ describe("OMP RPC connection", () => {
     async function setup(subscription: "progress" | "off" | "legacy" | "no bus" = "progress",
       subagentEvent?: OmpHost["subagentEvent"]) {
       const p = peer({ subagentEvent });
-      peers.push(p);
       p.emit({ type: "ready" });
       p.onCommand("set_subagent_subscription", (c) => {
         if (subscription === "legacy" || subscription === "no bus") {
@@ -3522,8 +3398,8 @@ describe("OMP RPC connection", () => {
       }));
       const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
       const drive = async (frames: Record<string, unknown>[]) => {
-        const begun = deferred<void>();
-        p.setPrompt((command) => {
+        const begun = Promise.withResolvers<void>();
+        p.onCommand("prompt", (command) => {
           p.reply(command);
           p.emitBatch([{ type: "prompt_result", id: command.id, status: "completed", sessionSettled: false }, ...frames]);
           begun.resolve();
@@ -3662,7 +3538,7 @@ describe("OMP RPC connection", () => {
       const { p, controls, key, finish } = await started(send);
       p.emit(lifecycle("completed"));
       await finish();
-      const reading = deferred<Record<string, unknown>>();
+      const reading = Promise.withResolvers<Record<string, unknown>>();
       p.onCommand("get_subagent_messages", (command) => reading.resolve(command));
       const pending = controls.output(key);
       const command = await reading.promise;
@@ -3696,7 +3572,7 @@ describe("OMP RPC connection", () => {
       const { p, controls, sessionId, key, finish, roster } = await started(send);
       p.emit(lifecycle("completed"));
       await finish();
-      const recheck = deferred<Record<string, unknown>>();
+      const recheck = Promise.withResolvers<Record<string, unknown>>();
       p.onCommand("get_subagents", (c) => recheck.resolve(c));
       p.emit(lifecycle("started"));
       const command = await recheck.promise;
@@ -3793,7 +3669,7 @@ describe("OMP RPC connection", () => {
       if (change === "file") roster[0].sessionFile = "/tmp/other.jsonl";
       if (change === "empty") roster.length = 0;
       if (change === "duplicate") roster.push(roster[0]);
-      if (change === "state") p.setState((c) => p.reply(c, { ...p.state, sessionFile: join(tmpdir(), "other.jsonl") }));
+      if (change === "state") p.onCommand("get_state", (c) => p.reply(c, { ...p.state, sessionFile: join(tmpdir(), "other.jsonl") }));
       if (change === "terminal") p.onCommand("get_subagents", (c) => p.emitBatch([
         { type: "response", command: c.type, success: true, id: c.id, data: { subagents: roster } },
         lifecycle("completed"),
@@ -3825,7 +3701,7 @@ describe("OMP RPC connection", () => {
 
     it("revokes in-flight reads and old controls after a session change even if paths repeat", async () => {
       const { p, sessionId, key, controls, finish } = await started();
-      const reading = deferred<Record<string, unknown>>();
+      const reading = Promise.withResolvers<Record<string, unknown>>();
       p.onCommand("get_subagent_messages", (c) => reading.resolve(c));
       const pending = controls.output(key);
       const command = await reading.promise;
@@ -3841,7 +3717,7 @@ describe("OMP RPC connection", () => {
       const { p, controls, key, sessionId, finish, roster } = await started();
       p.emit(lifecycle("completed"));
       await finish();
-      const query = deferred<Record<string, unknown>>();
+      const query = Promise.withResolvers<Record<string, unknown>>();
       p.onCommand("get_subagents", (c) => query.resolve(c));
       p.emitBatch([lifecycle("started", { detached: true }), lifecycle("started")]);
       const command = await query.promise;
@@ -3891,7 +3767,6 @@ describe("OMP RPC connection", () => {
     async function harness(dialogs: DialogHost = {}, frames = [tool, request] as Record<string, unknown>[],
       optIn: "yes" | "no" | "legacy" | "malformed" = "yes") {
       const p = peer(dialogs);
-      peers.push(p);
       if (dialogs.forms?.core) p.onCommand("set_ask_dialog", (command) => {
         if (optIn === "legacy") p.emit({ type: "response", command: command.type, id: command.id, success: false,
           error: "Unknown command: set_ask_dialog" });
@@ -3899,10 +3774,10 @@ describe("OMP RPC connection", () => {
       });
       const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
       const replies: Record<string, unknown>[] = [];
-      const response = deferred<Record<string, unknown>>();
-      const admitted = deferred<unknown>();
+      const response = Promise.withResolvers<Record<string, unknown>>();
+      const admitted = Promise.withResolvers<unknown>();
       p.onCommand("extension_ui_response", (frame) => { replies.push(frame); response.resolve(frame); });
-      p.setPrompt((command) => {
+      p.onCommand("prompt", (command) => {
         p.reply(command);
         p.emitBatch(frames);
         admitted.resolve(command.id);
@@ -3921,7 +3796,7 @@ describe("OMP RPC connection", () => {
       ["once", "Approve", "Approve"], ["once", "Approve Once", "Approve Once"], ["deny", "Approve", "Deny"],
       ["always", "Approve", undefined], ["error", "Approve", undefined], ["cancelled", "Approve", undefined],
     ])("translates %s only for the exact one-shot %s option", async (choice, label, value) => {
-      const seen = deferred<acp.RequestPermissionRequest>();
+      const seen = Promise.withResolvers<acp.RequestPermissionRequest>();
       const { response, sessionId, finish } = await harness({ permission: async (params) => {
         seen.resolve(params);
         if (choice === "error") throw new Error("private host diagnostic");
@@ -3949,9 +3824,9 @@ describe("OMP RPC connection", () => {
     });
 
     it.each(["cancel", "end", "settled", "abort", "disconnect", "duplicate"])("revokes ownership on %s before any late answer", async (event) => {
-      const asked = deferred<AbortSignal>();
-      const answer = deferred<acp.RequestPermissionResponse>();
-      const revoked = deferred<void>();
+      const asked = Promise.withResolvers<AbortSignal>();
+      const answer = Promise.withResolvers<acp.RequestPermissionResponse>();
+      const revoked = Promise.withResolvers<void>();
       const { p, sessionId, prompt, terminal, replies, response, finish } = await harness({ permission: async (_, signal) => {
         signal.addEventListener("abort", () => revoked.resolve(), { once: true });
         asked.resolve(signal);
@@ -3990,7 +3865,7 @@ describe("OMP RPC connection", () => {
     const accept = (content: Record<string, string | string[]>): acp.CreateElicitationResponse => ({ action: "accept", content });
 
     it("preserves ordered question ids, alternatives, free text and option metadata through a Core form", async () => {
-      const sent = deferred<acp.CreateElicitationRequest>();
+      const sent = Promise.withResolvers<acp.CreateElicitationRequest>();
       const { response, sessionId, finish } = await harness({ forms: { core: true, request: async (params) => {
         sent.resolve(params);
         return accept({ question_1: ["Y", "X"], question_2: "free", custom_0: "alternative" });
@@ -4033,7 +3908,7 @@ describe("OMP RPC connection", () => {
       [{ ...input, method: "confirm", message: "Continue?" }, "Yes", { confirmed: true }],
       [input, "plain", { value: "plain" }],
     ] as const)("uses standard form-only negotiation for dialog %#", async (frame, value, expected) => {
-      const sent = deferred<acp.CreateElicitationRequest>();
+      const sent = Promise.withResolvers<acp.CreateElicitationRequest>();
       const { p, response, finish } = await harness({ forms: { core: false, request: async (params) => {
         sent.resolve(params);
         return accept({ answer: value });
@@ -4047,7 +3922,7 @@ describe("OMP RPC connection", () => {
     });
 
     it("marks secret input only for a negotiated Core client and respects decline", async () => {
-      const sent = deferred<acp.CreateElicitationRequest>();
+      const sent = Promise.withResolvers<acp.CreateElicitationRequest>();
       const { response, finish } = await harness({ forms: { core: true, request: async (params) => {
         sent.resolve(params);
         return { action: "decline" };
@@ -4084,14 +3959,14 @@ describe("OMP RPC connection", () => {
     });
 
     it("dismisses an unsignalled extension after abort and respects its actual local terminal", async () => {
-      const asked = deferred<AbortSignal>();
-      const answer = deferred<acp.CreateElicitationResponse>();
+      const asked = Promise.withResolvers<AbortSignal>();
+      const answer = Promise.withResolvers<acp.CreateElicitationResponse>();
       const { p, sessionId, prompt, terminal, replies } = await harness({ forms: { core: true, request: async (_, signal) => {
         asked.resolve(signal);
         return answer.promise;
       } } }, [input]);
       const signal = await asked.promise;
-      p.setAbort((command) => p.reply(command));
+      p.onCommand("abort", (command) => p.reply(command));
       p.onCommand("extension_ui_response", (reply) => { replies.push(reply); p.emit({ ...terminal, agentInvoked: false }); });
       await p.connection.cancel({ sessionId });
       expect(signal.aborted).toBe(true);
@@ -4106,8 +3981,8 @@ describe("OMP RPC connection", () => {
       const { vi } = await import("vitest");
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       try {
-        const asked = deferred<AbortSignal>();
-        const answer = deferred<acp.RequestPermissionResponse>();
+        const asked = Promise.withResolvers<AbortSignal>();
+        const answer = Promise.withResolvers<acp.RequestPermissionResponse>();
         const { response, replies, finish } = await harness({ permission: async (_, signal) => {
           asked.resolve(signal);
           return answer.promise;
@@ -4128,7 +4003,7 @@ describe("OMP RPC connection", () => {
       const { p, sessionId, finish, response } = await harness({ permission: async () => selected("once") });
       expect(await response).toMatchObject({ value: "Approve" });
       await finish();
-      p.setPrompt((command) => {
+      p.onCommand("prompt", (command) => {
         p.reply(command);
         p.emitBatch([{ ...tool, toolCallId: "second" }, { ...request, toolCallId: "second" }]);
         p.onCommand("extension_ui_response", (frame) => {
@@ -4153,7 +4028,7 @@ describe("OMP RPC connection", () => {
     });
 
     it("fails the active prompt when the response cannot be sent", async () => {
-      const answer = deferred<acp.RequestPermissionResponse>();
+      const answer = Promise.withResolvers<acp.RequestPermissionResponse>();
       const { p, prompt } = await harness({ permission: () => answer.promise });
       p.onCommand("extension_ui_response", () => { throw new Error("synthetic write failure"); });
       answer.resolve(selected("once"));
@@ -4162,9 +4037,9 @@ describe("OMP RPC connection", () => {
     });
 
     it("keeps prompts with pending native work and separate dialogs distinct", async () => {
-      const first = deferred<acp.RequestPermissionResponse>();
-      const second = deferred<acp.RequestPermissionResponse>();
-      const ready = deferred<void>();
+      const first = Promise.withResolvers<acp.RequestPermissionResponse>();
+      const second = Promise.withResolvers<acp.RequestPermissionResponse>();
+      const ready = Promise.withResolvers<void>();
       const { p, terminal, response, replies, prompt } = await harness({ permission: async ({ toolCall }) => {
         if (toolCall.toolCallId === tool.toolCallId) return first.promise;
         ready.resolve();
@@ -4175,7 +4050,7 @@ describe("OMP RPC connection", () => {
       await ready.promise;
       second.resolve(selected("deny"));
       expect(await response).toMatchObject({ value: "Deny", id: "dialog-2" });
-      const next = deferred<void>();
+      const next = Promise.withResolvers<void>();
       p.onCommand("extension_ui_response", (frame) => { replies.push(frame); next.resolve(); });
       first.resolve(selected("once"));
       await next.promise;
@@ -4198,10 +4073,9 @@ describe("OMP RPC connection", () => {
 
     async function setup(initial: typeof goal | null = null) {
       const p = peer();
-      peers.push(p);
       const state = { current: initial, settled: true };
       const snapshot = () => ({ ...p.state, isSettled: state.settled, goal: state.current && { goal: state.current } });
-      p.setState((command) => p.reply(command, snapshot()));
+      p.onCommand("get_state", (command) => p.reply(command, snapshot()));
       p.onCommand("goal", (command) => {
         switch (command.op) {
           case "create": case "resume": state.current = goal; break;
@@ -4237,13 +4111,13 @@ describe("OMP RPC connection", () => {
 
     it("keeps an automatic goal turn owned through yield, supports a live pause and waits for settlement", async () => {
       const { p, state, drive, control } = await setup();
-      const activated = deferred<void>();
+      const activated = Promise.withResolvers<void>();
       p.onCommand("goal", (command) => {
         if (command.op === "create") { state.current = goal; state.settled = false; p.emit(start); }
         if (command.op === "pause") state.current = { ...goal, status: "paused" };
         p.reply(command, { goal: state.current });
       });
-      p.setUpdate(async (u) => { p.updates.push(u); activated.resolve(); });
+      p.host.update = async (u) => { p.updates.push(u); activated.resolve(); };
       const pending = drive(set);
       await activated.promise;
       await expect(control("pause")).resolves.toMatchObject({ goal: { status: "paused" } });
@@ -4256,16 +4130,16 @@ describe("OMP RPC connection", () => {
 
     it("holds a native turn starting in the same batch as an earlier idle read-back", async () => {
       const { p, state, snapshot, drive, control } = await setup();
-      const activated = deferred<void>();
+      const activated = Promise.withResolvers<void>();
       p.onCommand("goal", (command) => {
         if (command.op === "create") state.current = goal;
         if (command.op === "pause") state.current = { ...goal, status: "paused" };
         p.reply(command, { goal: state.current });
       });
-      p.setUpdate(async ({ update }) => {
+      p.host.update = async ({ update }) => {
         if (update.sessionUpdate === "session_info_update") activated.resolve();
-      });
-      p.setState((command) => {
+      };
+      p.onCommand("get_state", (command) => {
         if (!state.current || !state.settled) return p.reply(command, snapshot());
         const idle = snapshot();
         state.settled = false;
@@ -4320,8 +4194,8 @@ describe("OMP RPC connection", () => {
 
     it.each(["before", "after"])("retires live work when a control loses its session %s mutation", async (timing) => {
       const { p, state, drive, control, snapshot } = await setup();
-      const activated = deferred<void>();
-      p.setUpdate(async () => { activated.resolve(); });
+      const activated = Promise.withResolvers<void>();
+      p.host.update = async () => { activated.resolve(); };
       p.onCommand("goal", (command) => {
         if (command.op === "create") { state.current = goal; state.settled = false; p.emit(start); }
         if (command.op === "pause") state.current = { ...goal, status: "paused" };
@@ -4330,7 +4204,7 @@ describe("OMP RPC connection", () => {
       const pending = drive(set);
       const rejected = expect(pending).rejects.toThrow("connection closed");
       await activated.promise;
-      p.setState((command) => {
+      p.onCommand("get_state", (command) => {
         const drift = timing === "before" || state.current?.status === "paused";
         p.reply(command, drift ? { ...snapshot(), sessionId: "other" } : snapshot());
       });
@@ -4341,15 +4215,15 @@ describe("OMP RPC connection", () => {
 
     it("delivers a newer drop while the pause notification is draining", async () => {
       const { p, control } = await setup(goal);
-      const paused = deferred<void>();
-      const release = deferred<void>();
-      const clear = deferred<void>();
-      p.setUpdate(async (notification) => {
+      const paused = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const clear = Promise.withResolvers<void>();
+      p.host.update = async (notification) => {
         if (notification.update.sessionUpdate !== "session_info_update") return;
         const lody = notification.update._meta?.lody as { goal: unknown };
         if (lody.goal === null) clear.resolve();
         else { paused.resolve(); await release.promise; }
-      });
+      };
       const pending = control("pause");
       await paused.promise;
       p.emit({ type: "goal_updated", goal: { ...goal, status: "dropped" } });
@@ -4365,8 +4239,8 @@ describe("OMP RPC connection", () => {
         state.current = goal;
         p.reply(command, { goal });
       });
-      p.setUpdate(async () => { cancel = p.connection.cancel({ sessionId }); });
-      p.setAbort((command) => p.reply(command));
+      p.host.update = async () => { cancel = p.connection.cancel({ sessionId }); };
+      p.onCommand("abort", (command) => p.reply(command));
       await expect(drive(set)).resolves.toEqual({ stopReason: "cancelled" });
       await cancel;
       expect(p.received.some((r) => r.type === "prompt")).toBe(false);
@@ -4374,7 +4248,7 @@ describe("OMP RPC connection", () => {
 
     it.each(["paused", "dropped", "replaced", "accounting"])("checks a %s goal event in the same batch as the final read", async (change) => {
       const { p, state, snapshot, drive } = await setup();
-      p.setState((command) => {
+      p.onCommand("get_state", (command) => {
         const response = { type: "response", command: command.type, id: command.id, success: true, data: snapshot() };
         if (!state.current) return p.emit(response);
         const next = change === "replaced" ? { ...goal, id: "other" } :
@@ -4403,9 +4277,9 @@ describe("OMP RPC connection", () => {
 
     it.each(["before", "after"])("cancels a cold pause %s its native write", async (timing) => {
       const { p, sessionId, drive, state, snapshot } = await setup(goal);
-      const read = deferred<Record<string, unknown>>();
-      const write = deferred<Record<string, unknown>>();
-      if (timing === "before") p.setState((command) => read.resolve(command));
+      const read = Promise.withResolvers<Record<string, unknown>>();
+      const write = Promise.withResolvers<Record<string, unknown>>();
+      if (timing === "before") p.onCommand("get_state", (command) => read.resolve(command));
       p.onCommand("goal", (command) => {
         if (command.op === "pause") write.resolve(command);
         else p.reply(command, { goal: state.current });
@@ -4426,10 +4300,10 @@ describe("OMP RPC connection", () => {
 
     it("cancels during preflight without starting the goal or submitting the fallback", async () => {
       const { p, drive, sessionId, snapshot } = await setup();
-      const read = deferred<Record<string, unknown>>();
-      const aborted = deferred<void>();
-      p.setState((command) => read.resolve(command));
-      p.setAbort((command) => { p.reply(command); aborted.resolve(); });
+      const read = Promise.withResolvers<Record<string, unknown>>();
+      const aborted = Promise.withResolvers<void>();
+      p.onCommand("get_state", (command) => read.resolve(command));
+      p.onCommand("abort", (command) => { p.reply(command); aborted.resolve(); });
       const pending = drive(set);
       const stateRequest = await read.promise;
       const cancel = p.connection.cancel({ sessionId });
@@ -4449,9 +4323,8 @@ describe("OMP RPC connection", () => {
 
     async function setup(frames: (id: unknown) => Record<string, unknown>[]) {
       const p = peer();
-      peers.push(p);
       const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-      p.setPrompt((command) => {
+      p.onCommand("prompt", (command) => {
         p.reply(command);
         p.emitBatch(frames(command.id));
       });
@@ -4471,13 +4344,12 @@ describe("OMP RPC connection", () => {
         vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
         const states: string[] = [];
         const p = peer({ activity: (level) => { states.push(level.state); } });
-        peers.push(p);
         p.emit({ type: "ready" });
         p.onCommand("set_subagent_subscription", (c) => p.reply(c, { level: c.level }));
         const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
         const run = (tail: Record<string, unknown>[] = [], before: Record<string, unknown>[] = resume,
           status = "completed") => {
-          p.setPrompt((command) => {
+          p.onCommand("prompt", (command) => {
             p.reply(command, { agentInvoked: true });
             p.emitBatch([...before, { ...terminal(command.id), status }, settled, ...tail]);
           });
@@ -4501,15 +4373,15 @@ describe("OMP RPC connection", () => {
 
       it("waits through a separate read, cancel and notification delivery without admitting more work", async () => {
         const { p, run, sessionId, states } = await open();
-        const release = deferred<void>();
-        const result = deferred<acp.SessionNotification>();
-        p.setUpdate(async (notification) => {
+        const release = Promise.withResolvers<void>();
+        const result = Promise.withResolvers<acp.SessionNotification>();
+        p.host.update = async (notification) => {
           p.updates.push(notification);
           if (notification.update.sessionUpdate === "tool_call_update") {
             result.resolve(notification);
             await release.promise;
           }
-        });
+        };
         const pending = run([{ ...finish, sessionId: "other" }, { ...finish, sessionFile: "/elsewhere" },
           { ...finish, attempt: 2 }, { ...finish, success: 1 }, { ...finish, parentToolCallId: "child" },
           { ...begin, subagentId: "child" }, { ...retry, parentTaskId: "child" }, { ...finish, subagentId: "child" },
@@ -4573,7 +4445,7 @@ describe("OMP RPC connection", () => {
 
       it("lets an unsettled result wait for settlement first, then a matching retry end", async () => {
         const { p, sessionId } = await open();
-        p.setPrompt((command) => {
+        p.onCommand("prompt", (command) => {
           p.reply(command);
           p.emitBatch([...resume, { ...terminal(command.id), sessionSettled: false }]);
         });
@@ -4592,7 +4464,7 @@ describe("OMP RPC connection", () => {
       it.each([{ status: "completed", sessionSettled: false }, { status: "error", sessionSettled: true }])(
         "never reopens or overrides a successful native result with $status/$sessionSettled while waiting", async (extra) => {
           const { p, sessionId } = await open();
-          p.setPrompt((c) => {
+          p.onCommand("prompt", (c) => {
             p.reply(c);
             p.emitBatch([...resume, terminal(c.id), settled, { ...terminal(c.id), ...extra }, finish]);
           });
@@ -4618,7 +4490,7 @@ describe("OMP RPC connection", () => {
         const invalid = [{ parentTaskId: "child" }, { parentToolCallId: "child" }, { subagentId: "child" },
           { sessionId: null }, { sessionId: 42 }, { sessionId: "" }, { sessionId: "wrong" }, { sessionFile: "/other" },
           { promptId: "other" }];
-        p.setPrompt((c) => {
+        p.onCommand("prompt", (c) => {
           p.reply(c);
           const fake = type === "session_settled" ? settled : type === "prompt_result" ? terminal(c.id) :
             { type, yielded: true, messages: [{ role: "assistant", stopReason: "error" }] };
@@ -4638,7 +4510,7 @@ describe("OMP RPC connection", () => {
 
       it("does not adopt a retry from an autonomous run started before prompt admission", async () => {
         const { p, sessionId } = await open();
-        p.setPrompt((command) => {
+        p.onCommand("prompt", (command) => {
           p.emit(begin);
           p.reply(command);
           p.emitBatch([retry, terminal(command.id), settled, finish]);
@@ -4651,8 +4523,8 @@ describe("OMP RPC connection", () => {
 
       it.each(["EOF", "write", "close"])("releases the timer and fails the prompt on %s", async (cause) => {
         const { p, run } = await open();
-        const delivery = deferred<void>();
-        if (cause === "write") p.setUpdate(() => delivery.promise);
+        const delivery = Promise.withResolvers<void>();
+        if (cause === "write") p.host.update = () => delivery.promise;
         const pending = run();
         await vi.advanceTimersByTimeAsync(0);
         expect(vi.getTimerCount()).toBe(1);
@@ -4693,9 +4565,13 @@ describe("OMP RPC connection", () => {
     it("pairs overlapping compaction with one retry sequence across attempt resets, in delivery order", async () => {
       const { p, run } = await setup((id) => [
         { ...automatic, sessionId: "another" }, { ...manual, sessionFile: "/other" },
+        { ...automatic, parentTaskId: "child" }, { ...manual, subagentId: null },
         { type: "subagent_event", event: retry }, { ...retry, attempt: -1 },
         { type: "manual_compaction_end", aborted: true },
-        manual, automatic, automatic, retry, { ...retry, attempt: 3 }, retry,
+        { ...manual, promptId: id }, automatic, automatic, retry, { ...retry, attempt: 3 }, retry,
+        { type: "manual_compaction_end", parentToolCallId: "child", aborted: true },
+        { type: "manual_compaction_end", promptId: "other", aborted: true },
+        { type: "auto_compaction_end", action: "shake", promptId: "other", aborted: true, willRetry: false },
         { type: "auto_compaction_end", action: "remote", aborted: true, willRetry: false },
         { type: "auto_compaction_end", action: "shake", aborted: false, willRetry: true },
         { type: "message_update", messageId: "assistant", message: { role: "assistant" }, assistantMessageEvent: { type: "text_delta", delta: "ok" } },
@@ -4741,17 +4617,19 @@ describe("OMP RPC connection", () => {
       expect(JSON.stringify(p.updates)).not.toContain("private");
     });
 
-    it.each(["before", "after"] as const)("accepts one manual pair starting %s a local /compact ACK", async (timing) => {
+    it.each(["manual start", "no event", "terminal result"] as const)("pairs one /compact activity with %s before its local ACK", async (early) => {
       const p = peer();
-      peers.push(p);
       const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-      p.setPrompt((command) => {
-        if (timing === "before") p.emit(manual);
+      p.onCommand("prompt", (command) => {
+        if (early === "manual start") p.emit(manual);
+        if (early === "terminal result") p.emit(terminal(command.id));
         p.reply(command, { agentInvoked: false });
       });
       await p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "/compact" }] });
-      const end = { type: "manual_compaction_end", aborted: false, skipped: true };
-      p.emitBatch([automatic, retry, manual, { ...end, sessionFile: "/other" }, end, manual, end]);
+      const promptId = p.received.find((command) => command.type === "prompt")!.id;
+      const end = { type: "manual_compaction_end", aborted: false, skipped: true, promptId };
+      p.emitBatch([automatic, retry, manual, { ...end, sessionFile: "/other" },
+        { ...end, promptId: "other", aborted: true, skipped: false }, end, manual, end]);
       // A config round-trip drains prior notifications without opening another prompt.
       await p.connection.setSessionConfigOption({ sessionId, configId: "model", value: "fixture/model" });
       expect(p.updates).toMatchObject([
@@ -4761,11 +4639,84 @@ describe("OMP RPC connection", () => {
       ]);
     });
 
+    it.each(["initial", "manual", "auto", "duplicate"])("keeps an earlier %s compaction out of a later command", async (kind) => {
+      const running = Promise.withResolvers<void>();
+      const levels: string[] = [];
+      const p = peer({ activity: ({ state }) => {
+        levels.push(state);
+        if (state === "running") running.resolve();
+      } });
+      if (kind === "initial") p.onCommand("get_state", (c) => p.reply(c, { ...p.state, isCompacting: true }));
+      const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+      const auto = kind === "auto" || kind === "duplicate";
+      const start = auto ? automatic : manual;
+      const end = auto ? { type: "auto_compaction_end", action: "shake", willRetry: false, aborted: false }
+        : { type: "manual_compaction_end", aborted: false };
+      if (kind !== "initial") p.emit(start);
+      await running.promise;
+      p.onCommand("prompt", (c) => {
+        if (kind === "duplicate") p.emit(start);
+        else if (kind !== "initial") p.emit({ ...start, promptId: c.id });
+        p.emit({ ...end, result: { tokensBefore: 38 } });
+        if (kind !== "initial") p.emit({ ...end, promptId: c.id, result: { tokensBefore: 39 } });
+        p.reply(c, { agentInvoked: false });
+      });
+      await p.connection.prompt({ sessionId, prompt: [{ type: "text", text: auto ? "/help" : "/compact" }] });
+      expect(levels).toEqual(["running", "idle"]);
+      if (kind === "initial" || kind === "duplicate") expect(p.updates).toEqual([]);
+      else expect(p.updates).toMatchObject([
+        { update: { status: "in_progress" } },
+        { update: { status: "completed", _meta: { lody: { activity: { usedTokensBefore: 39 } } } } },
+      ]);
+    });
+
+    it.each(["start", "end", "late end"])("closes both activity views when only the %s has a prompt ID", async (label) => {
+      const levels: string[] = [];
+      const p = peer({ activity: ({ state }) => { levels.push(state); } });
+      const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+      p.onCommand("prompt", (c) => {
+        const end = { type: "auto_compaction_end", action: "shake", aborted: false, willRetry: false };
+        const start = label === "start" ? { ...automatic, promptId: c.id } : automatic;
+        const finish = label === "start" ? end : { ...end, promptId: c.id };
+        const ack = { type: "response", id: c.id, command: c.type, success: true, data: { agentInvoked: false } };
+        p.emitBatch(label === "late end" ? [start, ack, finish] : [start, finish, ack]);
+      });
+      await p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "/help" }] });
+      expect(levels).toEqual(["running", "idle"]);
+      expect(p.updates).toMatchObject([
+        { update: { sessionUpdate: "tool_call", status: "in_progress" } },
+        { update: { sessionUpdate: "tool_call_update", status: label === "late end" ? "failed" : "completed" } },
+      ]);
+    });
+
+    it.each(["error", "aborted"])("closes a manual activity when a late %s arrives during identity readback", async (status) => {
+      const levels: string[] = [];
+      const p = peer({ activity: (level) => { levels.push(level.state); } });
+      const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+      p.onCommand("prompt", (command) => {
+        p.reply(command, { agentInvoked: false, status: "completed", sessionSettled: true });
+        p.onCommand("get_session_stats", (query) => {
+          p.emit({ ...manual, promptId: command.id });
+          p.emit({ ...terminal(command.id), agentInvoked: false, status });
+          p.emit({ ...automatic, promptId: command.id });
+          p.emit({ ...manual, promptId: command.id });
+          p.reply(query, { sessionFile: sessionId });
+        });
+      });
+      const result = p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "/compact" }] });
+      if (status === "error") await expect(result).rejects.toThrow("OMP prompt failed");
+      else await expect(result).resolves.toEqual({ stopReason: "cancelled" });
+      expect(levels).toEqual(["running", "idle"]);
+      expect(p.updates.map(({ update }) => update)).toMatchObject([
+        { sessionUpdate: "tool_call", status: "in_progress" },
+        { sessionUpdate: "tool_call_update", status: "failed" },
+      ]);
+    });
+
     it("drops the previous local command's reservation on session change", async () => {
       const p = peer();
-      peers.push(p);
       const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-      p.setPrompt((command) => p.reply(command, { agentInvoked: false }));
+      p.onCommand("prompt", (command) => p.reply(command, { agentInvoked: false }));
       await p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "/compact handoff" }] });
       p.state.sessionFile = join(tmpdir(), "new-session.jsonl");
       const next = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
@@ -4777,14 +4728,14 @@ describe("OMP RPC connection", () => {
 
     it("holds admission until terminal cleanup drains and fails the connection on notification failure", async () => {
       const { p, run } = await setup((id) => [manual, { ...terminal(id), status: "aborted" }]);
-      const cleanup = deferred<acp.SessionNotification>();
-      const delivered = deferred<void>();
-      p.setUpdate(async (notification) => {
+      const cleanup = Promise.withResolvers<acp.SessionNotification>();
+      const delivered = Promise.withResolvers<void>();
+      p.host.update = async (notification) => {
         if (notification.update.sessionUpdate === "tool_call_update") {
           cleanup.resolve(notification);
           await delivered.promise;
         }
-      });
+      };
       const pending = run();
       expect((await cleanup.promise).update).toMatchObject({ status: "failed", _meta: { lody: { activity: { failureReason: "cancelled" } } } });
       await expect(run()).rejects.toThrow("still active");
@@ -4796,14 +4747,13 @@ describe("OMP RPC connection", () => {
 
   it("keeps a legacy prompt pending across a nonterminal agent_end", async () => {
     const p = peer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    const updateStarted = deferred<void>();
+    const updateStarted = Promise.withResolvers<void>();
     let settled = false;
-    p.setUpdate(async () => {
+    p.host.update = async () => {
       updateStarted.resolve(undefined);
-    });
-    p.setPrompt((command) => {
+    };
+    p.onCommand("prompt", (command) => {
       p.emit({ type: "response", id: command.id, command: "prompt", success: true });
       p.emit({ type: "agent_end", isTerminal: false, messages: [] });
       p.emit({ type: "message_update", messageId: "assistant-legacy", message: { role: "assistant" }, assistantMessageEvent: { type: "text_delta", delta: "still running" } });
@@ -4818,9 +4768,8 @@ describe("OMP RPC connection", () => {
 
   it("completes a legacy local prompt from prompt_result", async () => {
     const p = peer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    p.setPrompt((command) => {
+    p.onCommand("prompt", (command) => {
       p.emit({ type: "response", id: command.id, command: "prompt", success: true });
       p.emit({ type: "prompt_result", id: command.id, agentInvoked: false });
     });
@@ -4830,12 +4779,11 @@ describe("OMP RPC connection", () => {
 
   it("waits for a legacy agent_end before completing cancellation", async () => {
     const p = peer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    p.setPrompt((command) => {
+    p.onCommand("prompt", (command) => {
       p.emit({ type: "response", id: command.id, command: "prompt", success: true });
     });
-    p.setAbort((command) => {
+    p.onCommand("abort", (command) => {
       p.emit({ type: "response", id: command.id, command: "abort", success: true });
       p.emit({
         type: "agent_end",
@@ -4848,12 +4796,11 @@ describe("OMP RPC connection", () => {
   });
   it("confirms a message-less legacy cancel only after abort acknowledgement", async () => {
     const p = peer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    p.setPrompt((command) => {
+    p.onCommand("prompt", (command) => {
       p.emit({ type: "response", id: command.id, command: "prompt", success: true });
     });
-    p.setAbort((command) => {
+    p.onCommand("abort", (command) => {
       p.emitBatch([
         { type: "agent_end", messages: [] },
         { type: "response", id: command.id, command: "abort", success: true },
@@ -4866,12 +4813,11 @@ describe("OMP RPC connection", () => {
 
   it("does not turn a normal legacy stop into cancellation", async () => {
     const p = peer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    p.setPrompt((command) => {
+    p.onCommand("prompt", (command) => {
       p.emit({ type: "response", id: command.id, command: "prompt", success: true });
     });
-    p.setAbort((command) => {
+    p.onCommand("abort", (command) => {
       p.emit({ type: "response", id: command.id, command: "abort", success: true });
       p.emit({ type: "agent_end", messages: [{ role: "assistant", stopReason: "stop" }] });
     });
@@ -4879,103 +4825,82 @@ describe("OMP RPC connection", () => {
     await p.connection.cancel({ sessionId: session.sessionId });
     await expect(prompt).resolves.toEqual({ stopReason: "end_turn" });
   });
-  it("rejects a legacy terminal with a non-boolean isTerminal discriminator", async () => {
-    const p = peer();
-    peers.push(p);
-    const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    p.setPrompt((command) => {
-      p.emitBatch([
-        { type: "response", id: command.id, command: "prompt", success: true },
-        { type: "agent_end", isTerminal: "true", messages: [] },
-      ]);
-    });
-    await expect(p.connection.prompt({ sessionId: session.sessionId, prompt: [{ type: "text", text: "bad discriminator" }] }))
-      .rejects.toThrow("OMP prompt failed");
+
+  it.each([
+    { isTerminal: "true", messages: [] },
+    ...["future_reason", "constructor", "toString", "__proto__"].map((stopReason) => ({
+      messages: [{ role: "assistant", stopReason }],
+    })),
+  ])("distinguishes malformed legacy terminal %j from a message-less cancellation", (frame) => {
+    expect(agentEnd(frame, "legacy")).toEqual({ kind: "legacy", status: "error" });
   });
 
-  it("rejects a legacy terminal with an unknown assistant stop reason", async () => {
-    const p = peer();
-    peers.push(p);
-    const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    p.setPrompt((command) => {
-      p.emitBatch([
-        { type: "response", id: command.id, command: "prompt", success: true },
-        { type: "agent_end", messages: [{ role: "assistant", stopReason: "future_reason" }] },
-      ]);
-    });
-    await expect(p.connection.prompt({ sessionId: session.sessionId, prompt: [{ type: "text", text: "bad stop reason" }] }))
-      .rejects.toThrow("OMP prompt failed");
-  });
-  it.each(["constructor", "toString", "__proto__"])("rejects inherited legacy stop reason %s", async (stopReason) => {
-    const p = peer();
-    peers.push(p);
-    const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    p.setPrompt((command) => {
-      p.emitBatch([
-        { type: "response", id: command.id, command: "prompt", success: true },
-        { type: "agent_end", messages: [{ role: "assistant", stopReason }] },
-      ]);
-    });
-    await expect(p.connection.prompt({ sessionId: session.sessionId, prompt: [{ type: "text", text: "bad inherited reason" }] }))
-      .rejects.toThrow("OMP prompt failed");
-  });
-  it("ignores prototype-inherited yielded on agent_end and fails closed without messages", async () => {
-    const p = peer();
-    peers.push(p);
-    const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    p.setPrompt((command) => {
-      p.emit({ type: "response", id: command.id, command: "prompt", success: true });
-    });
-    const prompt = p.connection.prompt({ sessionId: session.sessionId, prompt: [{ type: "text", text: "proto yielded" }] });
-    await Promise.resolve();
-    await Promise.resolve();
-    const frame = Object.create({ yielded: true }) as Record<string, unknown>;
-    frame.type = "agent_end";
-    (p.connection as unknown as { event(frame: Record<string, unknown>): void }).event(frame);
-    await expect(prompt).rejects.toThrow("OMP prompt failed");
+  it.each([{ yielded: true }, { isTerminal: false }])("ignores inherited agent_end fields %j", (prototype) => {
+    expect(agentEnd(Object.create(prototype), "legacy")).toEqual({ kind: "legacy", status: "empty" });
   });
 
-  it("ignores prototype-inherited isTerminal:false and still requires a legacy terminal", async () => {
+  it.each(["before", "after"])("keeps a provider failure scoped to its prompt when ACK arrives %s the result", async (when) => {
     const p = peer();
-    peers.push(p);
-    const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    p.setPrompt((command) => {
-      p.emit({ type: "response", id: command.id, command: "prompt", success: true });
+    const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+    const submit = () => p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "work" }] });
+    const wire = Promise.withResolvers<Record<string, unknown>>();
+    p.onCommand("prompt", wire.resolve);
+    const failed = expect(submit()).rejects.toThrow("OMP prompt failed");
+    const command = await wire.promise;
+    if (when === "before") p.reply(command);
+    p.emitBatch([
+      { type: "agent_end", yielded: true, messages: [] },
+      { type: "prompt_result", id: command.id, agentInvoked: true, status: "error",
+        sessionSettled: true, error: { message: "synthetic provider failure" } },
+    ]);
+    if (when === "after") {
+      // Cross Node's unhandled-rejection checkpoint with the ACK still outstanding.
+      await setImmediate();
+      p.reply(command);
+    }
+    await failed;
+    p.onCommand("prompt", (next) => {
+      p.reply(next);
+      p.emit({ type: "prompt_result", id: next.id, status: "completed", sessionSettled: true });
     });
-    const prompt = p.connection.prompt({ sessionId: session.sessionId, prompt: [{ type: "text", text: "proto isTerminal" }] });
-    await Promise.resolve();
-    await Promise.resolve();
-    const frame = Object.create({ isTerminal: false }) as Record<string, unknown>;
-    frame.type = "agent_end";
-    (p.connection as unknown as { event(frame: Record<string, unknown>): void }).event(frame);
-    await expect(prompt).rejects.toThrow("OMP prompt failed");
+    await expect(submit()).resolves.toEqual({ stopReason: "end_turn" });
+    expect(p.failures).toEqual([]);
   });
 
-  it("waits for a current agent_end prompt_result before resolving", async () => {
-    const p = peer();
-    peers.push(p);
-    const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    p.setPrompt((command) => {
-      p.emit({ type: "response", id: command.id, command: "prompt", success: true });
-      p.emit({ type: "agent_end", yielded: true, messages: [] });
-      p.emit({
-        type: "prompt_result",
-        id: command.id,
-        agentInvoked: true,
-        status: "error",
-        sessionSettled: true,
-        error: { message: "synthetic provider failure" },
-      });
-    });
-    await expect(p.connection.prompt({ sessionId: session.sessionId, prompt: [{ type: "text", text: "fail" }] }))
-      .rejects.toThrow("OMP prompt failed");
-  });
+  it.each(["success", "refusal", "bad local ACK", "identity drift", "EOF"])(
+    "keeps a settled result provisional until the prompt ACK (%s)", async (mode) => {
+      const p = peer();
+      const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+      const wire = Promise.withResolvers<Record<string, unknown>>();
+      p.onCommand("prompt", wire.resolve);
+      const pending = p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "work" }] });
+      const command = await wire.promise;
+      p.emit({ type: "prompt_result", id: command.id, status: "completed", sessionSettled: true });
+      await setImmediate();
+      await expect(p.connection.setSessionConfigOption({
+        sessionId, configId: "model", value: "other/family/x",
+      })).rejects.toThrow("active");
+      if (mode === "success") {
+        p.reply(command);
+        await expect(pending).resolves.toEqual({ stopReason: "end_turn" });
+      } else {
+        if (mode === "EOF") p.close();
+        if (mode === "refusal") p.emit({ type: "response", id: command.id, command: "prompt", success: false });
+        if (mode === "bad local ACK") p.reply(command, { agentInvoked: false, status: "future", sessionSettled: true });
+        if (mode === "identity drift") {
+          p.state.sessionFile = join(tmpdir(), "other.jsonl");
+          p.reply(command, { agentInvoked: false, status: "completed", sessionSettled: true });
+        }
+        await expect(pending).rejects.toThrow();
+      }
+    },
+  );
+
   describe("013 held root yield", () => {
     async function heldPrompt(initialStatus = "completed") {
       const p = peer();
-      peers.push(p);
       const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-      p.setPrompt((command) => {
+      p.onCommand("prompt", (command) => {
         p.emitBatch([
           { type: "response", id: command.id, command: "prompt", success: true },
           { type: "prompt_result", id: command.id, status: initialStatus, sessionSettled: false },
@@ -4993,7 +4918,7 @@ describe("OMP RPC connection", () => {
           return { kind: "rejected" as const, error };
         },
       );
-      await new Promise<void>((resolve) => setImmediate(resolve));
+      await setImmediate();
       return { p, request, outcome, isSettled: () => settled };
     }
 
@@ -5003,7 +4928,7 @@ describe("OMP RPC connection", () => {
         type: "agent_end", yielded: true, isTerminal: false, awaitingAsyncWork: true,
         messages: [{ role: "assistant", stopReason }],
       });
-      await new Promise<void>((resolve) => setImmediate(resolve));
+      await setImmediate();
       expect(isSettled()).toBe(false);
       const commandsBefore = p.received.slice();
       await expect(p.connection.prompt(request)).rejects.toBeInstanceOf(Error);
@@ -5041,7 +4966,7 @@ describe("OMP RPC connection", () => {
         type: "agent_end", yielded: false, isTerminal: false,
         messages: [{ role: "assistant", stopReason: "error" }],
       });
-      await new Promise<void>((resolve) => setImmediate(resolve));
+      await setImmediate();
       expect(isSettled()).toBe(false);
       p.emitBatch([
         { type: "agent_end", yielded: true, messages: [
@@ -5071,7 +4996,7 @@ describe("OMP RPC connection", () => {
           partialResult: { content: [{ type: "text", text: "independent job failed" }],
             details: { async: { state: "failed", jobId: "background-job", type: "bash" } } } },
       ]);
-      await new Promise<void>((resolve) => setImmediate(resolve));
+      await setImmediate();
       expect(isSettled()).toBe(false);
       p.emitBatch([
         { type: "agent_end", yielded: true, messages: [{ role: "assistant", stopReason: "stop" }] },
@@ -5089,7 +5014,7 @@ describe("OMP RPC connection", () => {
     ])("accepts legal $label without bypassing settlement", async ({ messages }) => {
       const { p, outcome, isSettled } = await heldPrompt();
       p.emit({ type: "agent_end", yielded: true, messages });
-      await new Promise<void>((resolve) => setImmediate(resolve));
+      await setImmediate();
       expect(isSettled()).toBe(false);
       p.emit({ type: "session_settled" });
       await expect(outcome).resolves.toEqual({ kind: "resolved", result: { stopReason: "end_turn" } });
@@ -5120,7 +5045,7 @@ describe("OMP RPC connection", () => {
           ]);
         } else {
           p.emit({ type: "agent_end", yielded: "true", messages: [] });
-          await new Promise<void>((resolve) => setImmediate(resolve));
+          await setImmediate();
           if (p.failures.length === 0) p.emit({ type: "session_settled" });
         }
         await expect(outcome).resolves.toEqual({ kind: "rejected", error: expect.any(Error) });
@@ -5132,8 +5057,8 @@ describe("OMP RPC connection", () => {
 
     it("fails for invalid yielded while abort ACK follows settlement", async () => {
       const { p, request, outcome } = await heldPrompt();
-      const abortStarted = deferred<Record<string, unknown>>();
-      p.setAbort((command) => { abortStarted.resolve(command); });
+      const abortStarted = Promise.withResolvers<Record<string, unknown>>();
+      p.onCommand("abort", (command) => { abortStarted.resolve(command); });
       const cancellation = p.connection.cancel({ sessionId: request.sessionId }).then(
         () => ({ kind: "resolved" as const }),
         (error: unknown) => ({ kind: "rejected" as const, error }),
@@ -5145,7 +5070,7 @@ describe("OMP RPC connection", () => {
           { type: "agent_end", yielded: "true", messages: [] },
           { type: "session_settled" },
         ]);
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await setImmediate();
         if (p.failures.length === 0) {
           p.emit({ type: "response", id: abort.id, command: "abort", success: true });
         }
@@ -5165,10 +5090,9 @@ describe("OMP RPC connection", () => {
       { label: "valid assistant error", fields: { messages: [{ role: "assistant", stopReason: "error" }] } },
     ])("retains legacy $label failure against a later current completion", async ({ fields }) => {
       const p = peer();
-      peers.push(p);
       const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
       const request = { sessionId: session.sessionId, prompt: [{ type: "text" as const, text: "legacy error" }] };
-      p.setPrompt((command) => {
+      p.onCommand("prompt", (command) => {
         p.emitBatch([
           { type: "response", id: command.id, command: "prompt", success: true },
           { type: "agent_end", ...fields },
@@ -5182,7 +5106,7 @@ describe("OMP RPC connection", () => {
       try {
         await expect(outcome).resolves.toEqual({ kind: "rejected", error: expect.any(Error) });
         expect(p.failures).toEqual([]);
-        p.setPrompt((command) => {
+        p.onCommand("prompt", (command) => {
           p.emitBatch([
             { type: "response", id: command.id, command: "prompt", success: true },
             { type: "prompt_result", id: command.id, status: "completed", sessionSettled: true },
@@ -5197,10 +5121,9 @@ describe("OMP RPC connection", () => {
 
     it("preserves native legacy abort against same-chunk completed without a cancel request", async () => {
       const p = peer();
-      peers.push(p);
       const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
       const request = { sessionId: session.sessionId, prompt: [{ type: "text" as const, text: "native aborted" }] };
-      p.setPrompt((command) => {
+      p.onCommand("prompt", (command) => {
         p.emitBatch([
           { type: "response", id: command.id, command: "prompt", success: true, data: {} },
           { type: "agent_end", messages: [{ role: "assistant", stopReason: "aborted" }] },
@@ -5215,7 +5138,7 @@ describe("OMP RPC connection", () => {
         await expect(outcome).resolves.toEqual({ kind: "resolved", result: { stopReason: "cancelled" } });
         expect(p.received.some((command) => command.type === "abort")).toBe(false);
         expect(p.failures).toEqual([]);
-        p.setPrompt((command) => {
+        p.onCommand("prompt", (command) => {
           p.emitBatch([
             { type: "response", id: command.id, command: "prompt", success: true },
             { type: "prompt_result", id: command.id, status: "completed", sessionSettled: true },
@@ -5230,22 +5153,21 @@ describe("OMP RPC connection", () => {
 
     it.each(["ACK first", "drain first"] as const)("preserves native legacy abort with %s before delivery", async (timing) => {
       const p = peer();
-      peers.push(p);
       const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
       const request = { sessionId: session.sessionId, prompt: [{ type: "text" as const, text: "native aborted" }] };
       let promptCommand: Record<string, unknown> | undefined;
       let abortCommand: Record<string, unknown> | undefined;
-      p.setPrompt((command) => {
+      p.onCommand("prompt", (command) => {
         promptCommand = command;
         p.emit({ type: "response", id: command.id, command: "prompt", success: true, data: {} });
       });
-      p.setAbort((command) => { abortCommand = command; });
-      const drain = deferred<void>();
+      p.onCommand("abort", (command) => { abortCommand = command; });
+      const drain = Promise.withResolvers<void>();
       const delivered: string[] = [];
-      p.setUpdate(async () => {
+      p.host.update = async () => {
         await drain.promise;
         delivered.push("native notification");
-      });
+      };
       let completed = false;
       const outcome = p.connection.prompt(request).then(
         (result) => { completed = true; return { kind: "resolved" as const, result }; },
@@ -5253,13 +5175,13 @@ describe("OMP RPC connection", () => {
       );
       let cancellation: Promise<unknown> | undefined;
       try {
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await setImmediate();
         if (!promptCommand) throw new Error("Native prompt was not dispatched");
         cancellation = p.connection.cancel({ sessionId: request.sessionId }).then(
           () => ({ kind: "resolved" as const, result: undefined }),
           (error: unknown) => ({ kind: "rejected" as const, error }),
         );
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await setImmediate();
         if (!abortCommand) throw new Error("Native abort was not dispatched");
         p.emitBatch([
           { type: "message_update", messageId: "legacy-abort-drain",
@@ -5267,7 +5189,7 @@ describe("OMP RPC connection", () => {
           { type: "agent_end", messages: [{ role: "assistant", stopReason: "aborted" }] },
           { type: "prompt_result", id: promptCommand.id, status: "completed", sessionSettled: true },
         ]);
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await setImmediate();
         expect(completed).toBe(false);
         expect(delivered).toEqual([]);
         if (timing === "ACK first") {
@@ -5275,7 +5197,7 @@ describe("OMP RPC connection", () => {
         } else {
           drain.resolve(undefined);
         }
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await setImmediate();
         expect(completed).toBe(false);
         if (timing === "ACK first") drain.resolve(undefined);
         else p.emit({ type: "response", id: abortCommand.id, command: "abort", success: true });
@@ -5283,7 +5205,7 @@ describe("OMP RPC connection", () => {
         await expect(cancellation).resolves.toEqual({ kind: "resolved", result: undefined });
         expect(delivered).toEqual(["native notification"]);
         expect(p.failures).toEqual([]);
-        p.setPrompt((command) => {
+        p.onCommand("prompt", (command) => {
           p.emitBatch([
             { type: "response", id: command.id, command: "prompt", success: true },
             { type: "prompt_result", id: command.id, status: "completed", sessionSettled: true },
@@ -5314,8 +5236,8 @@ describe("OMP RPC connection", () => {
       { label: "unknown stopReason", fields: { messages: [{ role: "assistant", stopReason: "future_reason" }] } },
     ])("retains malformed $label failure when settlement precedes abort ACK", async ({ fields }) => {
       const { p, request, outcome, isSettled } = await heldPrompt();
-      const abortStarted = deferred<Record<string, unknown>>();
-      p.setAbort((command) => { abortStarted.resolve(command); });
+      const abortStarted = Promise.withResolvers<Record<string, unknown>>();
+      p.onCommand("abort", (command) => { abortStarted.resolve(command); });
       const cancellation = p.connection.cancel({ sessionId: request.sessionId }).then(
         () => ({ kind: "resolved" as const }),
         (error: unknown) => ({ kind: "rejected" as const, error }),
@@ -5328,7 +5250,7 @@ describe("OMP RPC connection", () => {
           { type: "agent_end", yielded: true, ...fields },
           { type: "session_settled" },
         ]);
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await setImmediate();
         // A protocol-close may already have rejected the pending abort.
         // Otherwise release the deliberately withheld ACK only after finish microtasks.
         if (p.failures.length === 0) {
@@ -5348,15 +5270,15 @@ describe("OMP RPC connection", () => {
       { reason: "stop", expected: "end_turn", lateReason: "error" },
     ])("freezes settled $reason while notifications drain and late cancel waits", async ({ reason, expected, lateReason }) => {
       const { p, request, outcome, isSettled } = await heldPrompt();
-      const updateStarted = deferred<void>();
-      const drain = deferred<void>();
+      const updateStarted = Promise.withResolvers<void>();
+      const drain = Promise.withResolvers<void>();
       const order: string[] = [];
-      p.setUpdate(async () => {
+      p.host.update = async () => {
         updateStarted.resolve(undefined);
         await drain.promise;
         order.push("update");
-      });
-      p.setAbort((command) => {
+      };
+      p.onCommand("abort", (command) => {
         p.emit({ type: "response", id: command.id, command: "abort", success: false, error: "Already settled" });
       });
       p.emitBatch([
@@ -5367,13 +5289,13 @@ describe("OMP RPC connection", () => {
       let cancellation: Promise<string> | undefined;
       try {
         await updateStarted.promise;
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await setImmediate();
         p.emit({ type: "agent_end", yielded: true, messages: [{ role: "assistant", stopReason: lateReason }] });
         cancellation = p.connection.cancel({ sessionId: request.sessionId }).then(
           () => { order.push("cancel"); return "done"; },
           () => { order.push("cancel"); return "error"; },
         );
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await setImmediate();
         expect(isSettled()).toBe(false);
         expect(order).toEqual([]);
         expect(p.received.some((command) => command.type === "abort")).toBe(false);
@@ -5400,7 +5322,7 @@ describe("OMP RPC connection", () => {
         { type: "session_settled" },
       ]);
       await expect(outcome).resolves.toEqual({ kind: "rejected", error: expect.any(Error) });
-      p.setPrompt((command) => {
+      p.onCommand("prompt", (command) => {
         p.emitBatch([
           { type: "response", id: command.id, command: "prompt", success: true },
           { type: "prompt_result", id: command.id, status: "completed", sessionSettled: false },
@@ -5416,15 +5338,13 @@ describe("OMP RPC connection", () => {
     const id = "01a99db9-79b8-71f9-8458-9ec11f6d6ecf";
     async function fixture(suggestion?: OmpHost["suggestion"]) {
       const p = peer({ suggestion });
-      peers.push(p);
-      const cwd = await mkdtemp(join(tmpdir(), "omp-owner-"));
-      directories.push(cwd);
+      const cwd = await temporaryDirectory("omp-owner-");
       const source = join(cwd, `2026-12-31T09-01-03-000Z_${id}.jsonl`);
       const fork = join(cwd, "native-fork.jsonl");
       await writeFile(source, "source\n");
       p.state.sessionFile = source;
       p.state.sessionId = id;
-      p.setFork((command) => {
+      p.onCommand("fork", (command) => {
         p.state.sessionFile = fork;
         p.state.sessionId = "fork";
         p.reply(command, { cancelled: false });
@@ -5455,11 +5375,11 @@ describe("OMP RPC connection", () => {
         const { p, request, fork } = f;
         p.emit({ type: "ready" });
         p.onCommand("set_subagent_subscription", (c) => p.reply(c, { level: c.level }));
-        p.setState((c) => p.reply(c, { ...p.state, isSettled: true }));
+        p.onCommand("get_state", (c) => p.reply(c, { ...p.state, isSettled: true }));
         p.onCommand("get_entries", (c) => p.reply(c, p.state.sessionFile === fork ? copied : initial));
         await p.connection.newSession(request);
         const prompt = async (mode = "normal") => {
-          p.setPrompt((command) => {
+          p.onCommand("prompt", (command) => {
             p.reply(command);
             p.emitBatch([
               ...(suggestion ? [{
@@ -5488,7 +5408,7 @@ describe("OMP RPC connection", () => {
           p.emit({ type: "ready" });
           p.onCommand("set_subagent_subscription", (c) => p.reply(c, { level: c.level }));
           let read = 0;
-          p.setState((c) => {
+          p.onCommand("get_state", (c) => {
             read++;
             p.reply(c, { ...p.state, isSettled: true,
               ...(mode === "initial" && read === 1 ? { sessionName: "Preserve" } : {}),
@@ -5524,7 +5444,7 @@ describe("OMP RPC connection", () => {
             const entries = [...prefix, message("u", prefix.length && mode !== "sibling" ? "a1" : null, durable),
               message("a", "u", response)];
             p.onCommand("get_entries", (c) => p.reply(c, { entries, leafId: "a" }));
-            p.setPrompt((command) => {
+            p.onCommand("prompt", (command) => {
               if (mode === "bad ack") p.reply(command, { agentInvoked: "yes" });
               else if (mode === "missing command") p.emit({ type: "response", id: command.id, success: true });
               else if (mode !== "late ack") p.reply(command);
@@ -5597,17 +5517,17 @@ describe("OMP RPC connection", () => {
 
         it("cannot publish from a completed ticket that has not been admitted", async () => {
           const { p, submit } = await untitled("late ack");
-          const cut = deferred<void>();
-          p.setUpdate(async ({ update }) => {
+          const cut = Promise.withResolvers<void>();
+          p.host.update = async ({ update }) => {
             p.updates.push({ sessionId: p.state.sessionFile, update });
             if ((update._meta?.lody as LodySessionMeta)?.turnId) cut.resolve();
-          });
+          };
           const outcome = submit("Inspect request");
           await cut.promise;
-          await new Promise<void>((resolve) => setImmediate(resolve));
+          await setImmediate();
           const prompt = p.received.find((item) => item.type === "prompt")!;
           p.emit({ type: "response", id: prompt.id, command: "prompt", success: false });
-          await outcome.catch(() => undefined);
+          await expect(outcome).rejects.toThrow("OMP RPC command failed");
           expect(stamps(p)).toHaveLength(1);
           expect(titleUpdates(p)).toEqual([]);
         });
@@ -5641,11 +5561,11 @@ describe("OMP RPC connection", () => {
 
         it.each(["rename", "cancel", "write", "hold"])("rechecks the queued title and drains it (%s)", async (mode) => {
           const { p, request, submit } = await untitled();
-          const entered = deferred<void>();
-          const release = deferred<void>();
+          const entered = Promise.withResolvers<void>();
+          const release = Promise.withResolvers<void>();
           const titles: string[] = [];
           let ended = false;
-          p.setUpdate(async ({ update }) => {
+          p.host.update = async ({ update }) => {
             if (update.sessionUpdate !== "session_info_update") return;
             if (update.title) {
               if (mode === "write") throw new Error("title not delivered");
@@ -5655,13 +5575,13 @@ describe("OMP RPC connection", () => {
               entered.resolve();
               await release.promise;
             }
-          });
+          };
           const outcome = submit("Deliver once").finally(() => { ended = true; });
           await entered.promise;
           expect(ended).toBe(false);
           if (mode === "rename") {
             p.emit({ type: "session_info_update", title: "User choice" });
-            await new Promise<void>((resolve) => setImmediate(resolve));
+            await setImmediate();
           }
           const cancellation = mode === "cancel" ? p.connection.cancel({ sessionId: request.sessionId }) : undefined;
           release.resolve();
@@ -5678,15 +5598,15 @@ describe("OMP RPC connection", () => {
         "keeps prompt suggestions behind cut verification and delivery (%s)", async (mode) => {
           const order: string[] = [];
           const { p, prompt } = await prepared(() => { order.push("suggestion"); });
-          p.setUpdate(async ({ update }) => {
+          p.host.update = async ({ update }) => {
             if (update.sessionUpdate !== "session_info_update") return;
             if (mode === "write") throw new Error("failed cut");
             order.push("cut");
-          });
+          };
           if (mode === "identity") {
             let entriesRead = false;
             p.onCommand("get_entries", (c) => { entriesRead = true; p.reply(c, initial); });
-            p.setState((c) => p.reply(c, { ...p.state, isSettled: true,
+            p.onCommand("get_state", (c) => p.reply(c, { ...p.state, isSettled: true,
               ...(entriesRead ? { sessionId: "different" } : {}) }));
           }
           if (mode === "normal") await expect(prompt()).resolves.toEqual({ stopReason: "end_turn" });
@@ -5725,7 +5645,7 @@ describe("OMP RPC connection", () => {
           const reply = replay ? answer : { ...answer, timestamp: 10, responseId: "new-response" };
           const next = [message("u3", "a1", ask), message("a3", "u3", reply)];
           p.onCommand("get_entries", (c) => p.reply(c, replay ? initial : { entries: [...first, ...next], leafId: "a3" }));
-          p.setPrompt((command) => {
+          p.onCommand("prompt", (command) => {
             p.reply(command);
             p.emitBatch([
               { type: "message_end", messageId: replay ? "msg-3" : "msg-5", message: ask },
@@ -5822,7 +5742,7 @@ describe("OMP RPC connection", () => {
         const { p, request, fork } = await prepared();
         await p.connection.readHistory(request, request.cwd);
         const [turnId] = stamps(p);
-        p.setModels((command) => {
+        p.onCommand("get_available_models", (command) => {
           if (p.state.sessionFile === fork && (stage.includes("catalog") || p.state.model.id === "family/x")) {
             p.state.sessionId = stage.includes("lost") ? undefined : "another";
           }
@@ -5864,7 +5784,7 @@ describe("OMP RPC connection", () => {
         const { vi } = await import("vitest");
         vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
         try {
-          const held = deferred<Record<string, unknown>>();
+          const held = Promise.withResolvers<Record<string, unknown>>();
           p.onCommand(command, (c) => held.resolve(c));
           const pending = prompt();
           const delayed = await held.promise;
@@ -5897,9 +5817,7 @@ describe("OMP RPC connection", () => {
 
       it.skipIf(process.platform === "win32")("proves a cold cut before activating, then checks ownership again", async () => {
         const p = peer();
-        peers.push(p);
-        const cwd = await realpath(await mkdtemp(join(tmpdir(), "omp-durable-cut-")));
-        directories.push(cwd);
+        const cwd = await realpath(await temporaryDirectory("omp-durable-cut-"));
         const file = (id: string) => join(cwd, "2026-12-31T09-01-03-000Z_" + id + ".jsonl");
         const sessionId = file(id);
         const request = { sessionId, cwd, mcpServers: [] };
@@ -5907,13 +5825,13 @@ describe("OMP RPC connection", () => {
         await writeFile(sessionId, [header, ...full].map((row) => JSON.stringify(row)).join("\n") + "\n");
         p.state.sessionId = id.replace(/^0/, "1");
         p.state.sessionFile = file(p.state.sessionId);
-        p.setState((c) => p.reply(c, { ...p.state, isSettled: true }));
+        p.onCommand("get_state", (c) => p.reply(c, { ...p.state, isSettled: true }));
         await p.connection.readHistory(request, cwd);
         const [turnId] = stamps(p);
         await expect(p.connection.forkSession({ ...request, ...point("omp-v1-" + "0".repeat(64)) })).rejects.toThrow("branch");
         expect(p.received.every((c) => c.type === "get_state")).toBe(true);
         p.onCommand("get_session_lease", (c) => p.reply(c, { held: [], unknown: [] }));
-        p.setSessionChange((c) => {
+        p.onSessionChange((c) => {
           p.state.sessionId = id;
           p.state.sessionFile = sessionId;
           p.reply(c, { cancelled: false });
@@ -5956,7 +5874,7 @@ describe("OMP RPC connection", () => {
             firstRead = false;
             p.reply(c, records);
           });
-          if (mode === "same native ID") p.setFork((c) => {
+          if (mode === "same native ID") p.onCommand("fork", (c) => {
             p.state.sessionFile = fork;
             p.reply(c, { cancelled: false });
           });
@@ -5976,7 +5894,7 @@ describe("OMP RPC connection", () => {
     it("snapshots the exact idle owner without reopening the source and retires the old identity", async () => {
       const { p, source, fork, request } = await fixture();
       await p.connection.newSession(request);
-      p.setSessionChange(() => { throw new Error("unexpected activation"); });
+      p.onSessionChange(() => { throw new Error("unexpected activation"); });
       expect((await p.connection.forkSession(request)).sessionId).toBe(fork);
       const prompt = [{ type: "text" as const, text: "continue" }];
       await expect(p.connection.prompt({ sessionId: source, prompt })).rejects.toThrow("identity");
@@ -6015,7 +5933,7 @@ describe("OMP RPC connection", () => {
           success: false, error: "Unknown command: get_session_lease" });
         else p.reply(command, { held: [], unknown: [] });
       });
-      p.setSessionChange((command) => {
+      p.onSessionChange((command) => {
         if (mode === "raced") p.state.sessionFile = join(tmpdir(), "different.jsonl");
         p.reply(command, { cancelled: false });
       });
@@ -6026,9 +5944,8 @@ describe("OMP RPC connection", () => {
 
   it("rejects a legacy terminal agent error", async () => {
     const p = peer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    p.setPrompt((command) => {
+    p.onCommand("prompt", (command) => {
       p.emit({ type: "response", id: command.id, command: "prompt", success: true });
       p.emit({
         type: "agent_end",
@@ -6055,7 +5972,7 @@ describe("OMP RPC connection", () => {
     }
 
     function normalAgent(p: Peer, usageInput?: number) {
-      p.setPrompt((command) => {
+      p.onCommand("prompt", (command) => {
         p.emitBatch([
           { type: "response", id: command.id, command: "prompt", success: true, data: { agentInvoked: true } },
           ...(usageInput === undefined ? [] : [{
@@ -6071,14 +5988,12 @@ describe("OMP RPC connection", () => {
 
     async function identityPeer() {
       const p = peer();
-      peers.push(p);
-      const cwd = await mkdtemp(join(tmpdir(), "omp-local-identity-"));
-      directories.push(cwd);
+      const cwd = await temporaryDirectory("omp-local-identity-");
       const source = join(cwd, "A.jsonl");
       const target = join(cwd, "B.jsonl");
       await writeFile(source, '{"type":"session","id":"native-omp-session"}\n');
       p.state.sessionFile = source;
-      p.setStats((command) => { statsReply(p, command, source); });
+      p.onCommand("get_session_stats", (command) => { statsReply(p, command, source); });
       const session = await p.connection.newSession({ cwd, mcpServers: [] });
       const request = { sessionId: session.sessionId, prompt: [{ type: "text" as const, text: "local operation" }] };
       return { p, cwd, source, target, request };
@@ -6093,13 +6008,13 @@ describe("OMP RPC connection", () => {
       const { p, source, target, request } = await identityPeer();
       const nativeId = p.state.sessionId;
       let command: Record<string, unknown> | undefined;
-      p.setPrompt((value) => { command = value; });
+      p.onCommand("prompt", (value) => { command = value; });
       // The stats identity is fixture-owned B, never copied from the query or ACP request.
-      p.setStats((query) => { statsReply(p, query, target); });
+      p.onCommand("get_session_stats", (query) => { statsReply(p, query, target); });
       const start = p.received.length;
       const outcome = observe(p.connection.prompt(request));
       try {
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await setImmediate();
         if (!command) throw new Error("Native prompt was not dispatched");
         await rename(source, target);
         p.state.sessionFile = target;
@@ -6123,22 +6038,22 @@ describe("OMP RPC connection", () => {
       }
     });
 
-    it("does not regress same-chunk settlement when a stale false ACK resumes after the result", async () => {
+    it.each([true, false])("keeps settlement in the ACK batch (second result=%s)", async (alsoResult) => {
       const { p, source, request } = await identityPeer();
       let query: Record<string, unknown> | undefined;
       const markers: string[] = [];
-      p.setStats((command) => { query = command; });
-      p.setUpdate(async (notification) => {
+      p.onCommand("get_session_stats", (command) => { query = command; });
+      p.host.update = async (notification) => {
         const update = notification.update;
         if (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") {
           markers.push(update.content.text);
         }
-      });
-      p.setPrompt((command) => {
+      };
+      p.onCommand("prompt", (command) => {
         const local = { agentInvoked: false, status: "completed", sessionSettled: false };
         p.emitBatch([
           { type: "response", id: command.id, command: "prompt", success: true, data: local },
-          { type: "prompt_result", id: command.id, ...local },
+          ...(alsoResult ? [{ type: "prompt_result", id: command.id, ...local }] : []),
           { type: "session_settled" },
           { type: "message_update", messageId: "same-chunk-settle",
             assistantMessageEvent: { type: "text_delta", delta: "settled-read" } },
@@ -6147,7 +6062,7 @@ describe("OMP RPC connection", () => {
       let completed = false;
       const outcome = observe(p.connection.prompt(request)).then((value) => { completed = true; return value; });
       try {
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await setImmediate();
         if (!query) throw new Error("Same-chunk settlement did not start the identity probe");
         expect(markers).toEqual(["settled-read"]);
         expect(completed).toBe(false);
@@ -6156,7 +6071,7 @@ describe("OMP RPC connection", () => {
           { type: "message_update", messageId: "same-chunk-settle",
             assistantMessageEvent: { type: "text_delta", delta: "probe-reply-read" } },
         ]);
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await setImmediate();
         expect(markers).toEqual(["settled-read", "probe-reply-read"]);
         // Fail on an observable still-held operation, not on awaiting its timeout.
         expect(completed).toBe(true);
@@ -6172,15 +6087,18 @@ describe("OMP RPC connection", () => {
       }
     });
 
-    it.each(["error", "aborted"] as const)("preserves absorbed root %s against stale completed ACK", async (stopReason) => {
+    it.each(["error", "aborted"].flatMap((stopReason) => [
+      { stopReason, alsoResult: true }, { stopReason, alsoResult: false },
+    ]))("preserves root $stopReason within a local ACK batch (second result=$alsoResult)", async ({ stopReason, alsoResult }) => {
       const { p, source, request } = await identityPeer();
       let query: Record<string, unknown> | undefined;
-      p.setStats((command) => { query = command; });
-      p.setPrompt((command) => {
+      p.onCommand("get_session_stats", (command) => { query = command; });
+      p.onCommand("prompt", (command) => {
         p.emitBatch([
           { type: "response", id: command.id, command: "prompt", success: true,
-            data: { agentInvoked: false, status: "completed", sessionSettled: true } },
-          { type: "prompt_result", id: command.id, agentInvoked: false, status: "completed", sessionSettled: false },
+            data: { agentInvoked: false, status: "completed", sessionSettled: alsoResult } },
+          ...(alsoResult ? [{ type: "prompt_result", id: command.id, agentInvoked: false,
+            status: "completed", sessionSettled: false }] : []),
           { type: "agent_end", yielded: true, messages: [{ role: "assistant", stopReason }] },
           { type: "session_settled" },
         ]);
@@ -6188,10 +6106,10 @@ describe("OMP RPC connection", () => {
       const outcome = observe(p.connection.prompt(request));
       let cancellation: Promise<unknown> | undefined;
       try {
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await setImmediate();
         if (!query) throw new Error("Settled root outcome did not start its identity query");
         cancellation = observe(p.connection.cancel({ sessionId: request.sessionId }));
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await setImmediate();
         expect(p.received.some((command) => command.type === "abort")).toBe(false);
         statsReply(p, query, source);
         await expect(outcome).resolves.toEqual(stopReason === "error"
@@ -6209,6 +6127,53 @@ describe("OMP RPC connection", () => {
       }
     });
 
+    it.each(["error", "aborted", "completed"])("applies a current %s ACK before later frames in the same read", async (status) => {
+      const { p, request } = await identityPeer();
+      p.onCommand("prompt", (command) => p.emitBatch([
+        { type: "response", id: command.id, command: "prompt", success: true,
+          data: { agentInvoked: false, status, sessionSettled: false } },
+        // Once current settlement is known, legacy ends no longer carry status.
+        ...(status === "completed" ? [{ type: "agent_end", messages: [{ role: "assistant", stopReason: "aborted" }] }] : []),
+        { type: "prompt_result", id: command.id, agentInvoked: false, status: "completed", sessionSettled: true },
+      ]));
+      const result = p.connection.prompt(request);
+      if (status === "error") await expect(result).rejects.toThrow("OMP prompt failed");
+      else await expect(result).resolves.toEqual({ stopReason: status === "aborted" ? "cancelled" : "end_turn" });
+    });
+
+    it("retains an earlier empty legacy stop when abort and local acknowledgements arrive together", async () => {
+      const { p, request } = await identityPeer();
+      const sent = Promise.withResolvers<Record<string, unknown>>();
+      p.onCommand("prompt", sent.resolve);
+      const pending = p.connection.prompt(request);
+      const command = await sent.promise;
+      p.onCommand("abort", (abort) => p.emitBatch([
+        { type: "agent_end", messages: [] },
+        { type: "response", id: abort.id, command: "abort", success: true },
+        { type: "response", id: command.id, command: "prompt", success: true,
+          data: { agentInvoked: false, status: "completed", sessionSettled: true } },
+      ]));
+      await p.connection.cancel({ sessionId: request.sessionId });
+      await expect(pending).resolves.toEqual({ stopReason: "cancelled" });
+    });
+
+    it("checks identity only after an unsettled local ACK supersedes an early legacy end", async () => {
+      const { p, request, target } = await identityPeer();
+      const wire = Promise.withResolvers<Record<string, unknown>>();
+      p.onCommand("prompt", wire.resolve);
+      const pending = observe(p.connection.prompt(request));
+      const command = await wire.promise;
+      p.emit({ type: "agent_end", messages: [{ role: "assistant", stopReason: "stop" }] });
+      await setImmediate();
+      p.reply(command, { agentInvoked: false, status: "completed", sessionSettled: false });
+      await setImmediate();
+      expect(p.received.some((c) => c.type === "get_session_stats")).toBe(false);
+      p.onCommand("get_session_stats", (c) => statsReply(p, c, target));
+      p.emit({ type: "session_settled" });
+      expect(await pending).toMatchObject({ kind: "rejected" });
+      await expect(p.connection.prompt(request)).rejects.toThrow("session identity");
+    });
+
     it("keeps same-file help successful and ignores stats accounting without changing usage scope", async () => {
       const { p, request } = await identityPeer();
       normalAgent(p, 3);
@@ -6216,7 +6181,7 @@ describe("OMP RPC connection", () => {
       const beforeUsage = p.usages.slice();
       const scope = p.usages.at(-1)?._meta?.lody?.usageScopeId;
       expect(scope).toBeDefined();
-      p.setPrompt((command) => {
+      p.onCommand("prompt", (command) => {
         p.emit({ type: "response", id: command.id, command: "prompt", success: true, data: { agentInvoked: false } });
       });
       await expect(p.connection.prompt({
@@ -6231,11 +6196,31 @@ describe("OMP RPC connection", () => {
       expect(p.received.filter((frame) => frame.type === "get_session_stats")).toHaveLength(1);
     });
 
+    it.each([true, false].flatMap((legacy) => [{ legacy, success: true }, { legacy, success: false }]))(
+      "rejects identity drift between a local result and its ACK (legacy=$legacy, success=$success)",
+      async ({ legacy, success }) => {
+        const { p, request, target } = await identityPeer();
+        const wire = Promise.withResolvers<Record<string, unknown>>();
+        p.onCommand("prompt", wire.resolve);
+        const pending = observe(p.connection.prompt(request));
+        const command = await wire.promise;
+        const local = { agentInvoked: false, ...(legacy ? {} : { status: "completed", sessionSettled: true }) };
+        p.emit({ type: "prompt_result", id: command.id, ...local });
+        await setImmediate();
+        p.onCommand("get_session_stats", (c) => statsReply(p, c, target));
+        p.emit({ type: "response", command: "prompt", id: command.id, success, data: local });
+        expect(await pending).toMatchObject({ kind: "rejected" });
+        normalAgent(p);
+        await expect(p.connection.prompt(request)).rejects.toThrow("session identity");
+        expect(p.received.filter((c) => c.type === "prompt")).toEqual([command]);
+      },
+    );
+
     it.each(["text rejection", "image rejection", "local error ACK", "local error result"] as const)(
       "preserves same-file %s and allows the next ordinary prompt",
       async (mode) => {
         const { p, request } = await identityPeer();
-        p.setPrompt((command) => {
+        p.onCommand("prompt", (command) => {
           if (mode === "text rejection" || mode === "image rejection") {
             p.emit({ type: "response", id: command.id, command: "prompt", success: false, error: "private-provider-failure" });
           } else {
@@ -6268,11 +6253,11 @@ describe("OMP RPC connection", () => {
       { label: "unsupported stats", data: undefined, localStatus: "error" },
     ])("invalidates identity for $label without adopting or restoring a session", async ({ data, localStatus }) => {
       const { p, source, request } = await identityPeer();
-      p.setStats((command) => {
+      p.onCommand("get_session_stats", (command) => {
         p.emit({ type: "response", id: command.id, command: "get_session_stats", success: data !== undefined,
           data, error: "private-stats-diagnostic" });
       });
-      p.setPrompt((command) => {
+      p.onCommand("prompt", (command) => {
         p.emitBatch([
           { type: "response", id: command.id, command: "prompt", success: true },
           { type: "prompt_result", id: command.id, agentInvoked: false, status: localStatus, sessionSettled: true },
@@ -6294,13 +6279,13 @@ describe("OMP RPC connection", () => {
 
     it("compares the raw file exactly and recovers only through explicit session preparation", async () => {
       const { p, cwd, source, request } = await identityPeer();
-      p.setStats((command) => { statsReply(p, command, ` ${source}`); });
-      p.setPrompt((command) => {
+      p.onCommand("get_session_stats", (command) => { statsReply(p, command, ` ${source}`); });
+      p.onCommand("prompt", (command) => {
         p.emit({ type: "response", id: command.id, command: "prompt", success: true, data: { agentInvoked: false } });
       });
       await expect(observe(p.connection.prompt(request))).resolves.toEqual({ kind: "rejected", error: expect.any(Error) });
       await expect(p.connection.prompt(request)).rejects.toBeInstanceOf(Error);
-      p.setStats((command) => { statsReply(p, command, source); });
+      p.onCommand("get_session_stats", (command) => { statsReply(p, command, source); });
       const prepared = await p.connection.newSession({ cwd, mcpServers: [] });
       expect(prepared.sessionId).toBe(source);
       normalAgent(p);
@@ -6310,8 +6295,8 @@ describe("OMP RPC connection", () => {
     it("waits for current settlement before probing and blocks all admissions during the query", async () => {
       const { p, cwd, source, request } = await identityPeer();
       let query: Record<string, unknown> | undefined;
-      p.setStats((command) => { query = command; });
-      p.setPrompt((command) => {
+      p.onCommand("get_session_stats", (command) => { query = command; });
+      p.onCommand("prompt", (command) => {
         const local = { agentInvoked: false, status: "completed", sessionSettled: false };
         p.emitBatch([
           { type: "response", id: command.id, command: "prompt", success: true, data: local },
@@ -6321,11 +6306,11 @@ describe("OMP RPC connection", () => {
       let completed = false;
       const outcome = observe(p.connection.prompt(request)).then((value) => { completed = true; return value; });
       try {
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await setImmediate();
         expect(completed).toBe(false);
         expect(query).toBeUndefined();
         p.emit({ type: "session_settled" });
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await setImmediate();
         if (!query) throw new Error("Post-local identity query was not dispatched at settlement");
         expect(completed).toBe(false);
         const commandsBefore = p.received.slice();
@@ -6347,17 +6332,17 @@ describe("OMP RPC connection", () => {
     it("preserves stable notification drain and late-cancel settlement while the query is pending", async () => {
       const { p, source, request } = await identityPeer();
       let query: Record<string, unknown> | undefined;
-      p.setStats((command) => { query = command; });
-      const drain = deferred<void>();
+      p.onCommand("get_session_stats", (command) => { query = command; });
+      const drain = Promise.withResolvers<void>();
       const delivered: string[] = [];
-      p.setUpdate(async (notification) => {
+      p.host.update = async (notification) => {
         await drain.promise;
         const update = notification.update;
         if (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") {
           delivered.push(update.content.text);
         }
-      });
-      p.setPrompt((command) => {
+      };
+      p.onCommand("prompt", (command) => {
         p.emitBatch([
           { type: "response", id: command.id, command: "prompt", success: true },
           { type: "message_update", messageId: "local-drain", assistantMessageEvent: { type: "text_delta", delta: "first" } },
@@ -6368,14 +6353,14 @@ describe("OMP RPC connection", () => {
       const outcome = observe(p.connection.prompt(request)).then((value) => { completed = true; return value; });
       let cancellation: Promise<unknown> | undefined;
       try {
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await setImmediate();
         if (!query) throw new Error("Post-local identity query did not start before notification drain");
         cancellation = observe(p.connection.cancel({ sessionId: request.sessionId }));
         expect(p.received.some((command) => command.type === "abort")).toBe(false);
         statsReply(p, query, source);
         p.emit({ type: "message_update", messageId: "local-drain",
           assistantMessageEvent: { type: "text_delta", delta: "late" } });
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await setImmediate();
         expect(completed).toBe(false);
         expect(delivered).toEqual([]);
         drain.resolve(undefined);
@@ -6394,22 +6379,22 @@ describe("OMP RPC connection", () => {
       const { p, source, request } = await identityPeer();
       let query: Record<string, unknown> | undefined;
       let abort: Record<string, unknown> | undefined;
-      p.setStats((command) => { query = command; });
-      p.setAbort((command) => { abort = command; });
-      p.setPrompt((command) => {
+      p.onCommand("get_session_stats", (command) => { query = command; });
+      p.onCommand("abort", (command) => { abort = command; });
+      p.onCommand("prompt", (command) => {
         p.emit({ type: "response", id: command.id, command: "prompt", success: true, data: { agentInvoked: false } });
       });
       let completed = false;
       const outcome = observe(p.connection.prompt(request)).then((value) => { completed = true; return value; });
       let cancellation: Promise<unknown> | undefined;
       try {
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await setImmediate();
         if (!query) throw new Error("Legacy local query was not dispatched");
         cancellation = observe(p.connection.cancel({ sessionId: request.sessionId }));
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await setImmediate();
         if (!abort) throw new Error("Legacy cancellation did not dispatch abort");
         statsReply(p, query, source);
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await setImmediate();
         expect(completed).toBe(false);
         p.emit({ type: "response", id: abort.id, command: "abort", success: true });
         await expect(outcome).resolves.toEqual({ kind: "resolved", value: { stopReason: "end_turn" } });
@@ -6421,24 +6406,46 @@ describe("OMP RPC connection", () => {
       }
     });
 
+    it.each([true, false])("rejects proof from before a late settlement requirement (legacy ACK=%s)", async (legacy) => {
+      const { p, request, source, target } = await identityPeer();
+      const queried = Promise.withResolvers<Record<string, unknown>>();
+      p.onCommand("get_session_stats", queried.resolve);
+      p.onCommand("prompt", (command) => p.reply(command, legacy ? { agentInvoked: false }
+        : { agentInvoked: false, status: "completed", sessionSettled: true }));
+      const outcome = observe(p.connection.prompt(request));
+      const query = await queried.promise;
+      const id = p.received.find((command) => command.type === "prompt")!.id;
+      p.emitBatch([
+        { type: "prompt_result", id, agentInvoked: false, status: "completed", sessionSettled: false },
+        { type: "response", id: query.id, command: "get_session_stats", success: true, data: { sessionFile: source } },
+      ]);
+      await setImmediate();
+      await expect(p.connection.prompt(request)).rejects.toThrow("work is still active");
+      p.state.sessionFile = target;
+      p.emit({ type: "session_settled", sessionFile: source });
+      expect(await outcome).toMatchObject({ kind: "rejected" });
+      await expect(p.connection.prompt(request)).rejects.toThrow("session identity");
+      expect(p.received.filter((command) => command.type === "get_session_stats")).toHaveLength(1);
+    });
+
     it("retains a late current false error result after command rejection without a second query", async () => {
       const { p, source, request } = await identityPeer();
       let query: Record<string, unknown> | undefined;
       let command: Record<string, unknown> | undefined;
-      p.setStats((value) => { query = value; });
-      p.setPrompt((value) => {
+      p.onCommand("get_session_stats", (value) => { query = value; });
+      p.onCommand("prompt", (value) => {
         command = value;
         p.emit({ type: "response", id: value.id, command: "prompt", success: false, error: "private-local-failure" });
       });
       let completed = false;
       const outcome = observe(p.connection.prompt(request)).then((value) => { completed = true; return value; });
       try {
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await setImmediate();
         if (!query || !command) throw new Error("Command failure did not reach its conditional identity query");
         p.emit({ type: "prompt_result", id: command.id, agentInvoked: false, status: "error", sessionSettled: false });
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await setImmediate();
         statsReply(p, query, source);
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await setImmediate();
         expect(completed).toBe(false);
         p.emit({ type: "session_settled" });
         await expect(outcome).resolves.toEqual({ kind: "rejected", error: expect.any(Error) });
@@ -6454,25 +6461,25 @@ describe("OMP RPC connection", () => {
     it.each(["EOF", "notification failure"] as const)("does not revive identity from a query after %s", async (failure) => {
       const { p, source, request } = await identityPeer();
       let query: Record<string, unknown> | undefined;
-      p.setStats((command) => { query = command; });
-      p.setPrompt((command) => {
+      p.onCommand("get_session_stats", (command) => { query = command; });
+      p.onCommand("prompt", (command) => {
         p.emit({ type: "response", id: command.id, command: "prompt", success: true, data: { agentInvoked: false } });
       });
       const outcome = observe(p.connection.prompt(request));
       try {
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await setImmediate();
         if (!query) throw new Error("Local identity query was not pending at failure");
         if (failure === "EOF") {
           // EOF rejects the pending query; its continuation must not restore the active or A.
           p.close();
         } else {
-          p.setUpdate(async () => { throw new Error("private-notification-failure"); });
+          p.host.update = async () => { throw new Error("private-notification-failure"); };
           p.emit({ type: "message_update", messageId: "query-failure", assistantMessageEvent: { type: "text_delta", delta: "fail" } });
-          await new Promise<void>((resolve) => setImmediate(resolve));
+          await setImmediate();
           statsReply(p, query, source);
         }
         await expect(outcome).resolves.toEqual({ kind: "rejected", error: expect.any(Error) });
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await setImmediate();
         const commandsBefore = p.received.slice();
         await expect(p.connection.prompt(request)).rejects.toBeInstanceOf(Error);
         expect(p.received).toEqual(commandsBefore);
@@ -6485,7 +6492,7 @@ describe("OMP RPC connection", () => {
 
     it.each([true, undefined, "false"])("does not probe normal outcomes with non-local marker %s", async (marker) => {
       const { p, request } = await identityPeer();
-      p.setPrompt((command) => {
+      p.onCommand("prompt", (command) => {
         p.emitBatch([
           { type: "response", id: command.id, command: "prompt", success: true, data: { agentInvoked: true } },
           { type: "prompt_result", id: "another-prompt", agentInvoked: false, status: "completed", sessionSettled: true },
@@ -6499,9 +6506,8 @@ describe("OMP RPC connection", () => {
 
   it("rejects a local result that also carries a current error status", async () => {
     const p = peer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    p.setPrompt((command) => {
+    p.onCommand("prompt", (command) => {
       p.emit({ type: "response", id: command.id, command: "prompt", success: true });
       p.emit({
         type: "prompt_result",
@@ -6517,13 +6523,12 @@ describe("OMP RPC connection", () => {
   });
   it("waits for session settlement when a local result carries current fields", async () => {
     const p = peer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    const usageSeen = deferred<void>();
-    p.setUsage(() => {
+    const usageSeen = Promise.withResolvers<void>();
+    p.host.usage = () => {
       usageSeen.resolve(undefined);
-    });
-    p.setPrompt((command) => {
+    };
+    p.onCommand("prompt", (command) => {
       p.emit({ type: "response", id: command.id, command: "prompt", success: true });
       p.emit({ type: "prompt_result", id: command.id, agentInvoked: false, status: "completed", sessionSettled: false });
       p.emit({
@@ -6546,15 +6551,14 @@ describe("OMP RPC connection", () => {
   });
   it("waits for queued notifications before resolving the terminal prompt", async () => {
     const p = peer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    const gate = deferred<void>();
-    const updateStarted = deferred<void>();
-    p.setUpdate(async (notification) => {
+    const gate = Promise.withResolvers<void>();
+    const updateStarted = Promise.withResolvers<void>();
+    p.host.update = async (notification) => {
       updateStarted.resolve(undefined);
       await gate.promise;
       p.updates.push(notification);
-    });
+    };
     let settled = false;
     const prompt = p.connection.prompt({
       sessionId: session.sessionId,
@@ -6581,17 +6585,16 @@ describe("OMP RPC connection", () => {
     ["usage-reject", true, true],
   ] as const)("fails promptly after %s (ACK: %s, terminal queued: %s)", async (mode, acknowledge, terminal) => {
     const p = peer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    const gate = deferred<void>();
-    const started = deferred<void>();
+    const gate = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
     const delivered: string[] = [];
     const failNotification = () => {
       started.resolve();
       if (mode === "text-throw") throw "synthetic-private-notification-error";
       return gate.promise;
     };
-    p.setUpdate((notification) => {
+    p.host.update = (notification) => {
       const update = notification.update;
       if (update.sessionUpdate !== "agent_message_chunk" || update.content.type !== "text") {
         throw new Error("Expected text notification");
@@ -6600,12 +6603,12 @@ describe("OMP RPC connection", () => {
       if (text === "fail") return failNotification();
       delivered.push(text);
       return Promise.resolve();
-    });
-    p.setUsage(() => {
+    };
+    p.host.usage = () => {
       if (mode === "usage-reject") return failNotification();
       delivered.push("usage");
-    });
-    p.setPrompt((command) => {
+    };
+    p.onCommand("prompt", (command) => {
       p.emitBatch([
         ...(acknowledge ? [{ type: "response", id: command.id, command: "prompt", success: true }] : []),
         { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "first" } },
@@ -6637,8 +6640,8 @@ describe("OMP RPC connection", () => {
       expect(p.failures).toEqual([]);
       gate.reject(new Error("synthetic-private-notification-error"));
     }
-    await expect.poll(() => outcome, { timeout: 1_000 }).toBe("rejected");
     await observed;
+    expect(outcome).toBe("rejected");
     expect(rejection?.message).not.toContain("synthetic-private");
     expect(p.failures).toHaveLength(1);
     expect(p.failures[0]?.message).not.toContain("synthetic-private");
@@ -6649,23 +6652,22 @@ describe("OMP RPC connection", () => {
   });
   it("drains notifications enqueued after settlement starts before resolving", async () => {
     const p = peer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    const gate = deferred<void>();
-    const firstStarted = deferred<void>();
+    const gate = Promise.withResolvers<void>();
+    const firstStarted = Promise.withResolvers<void>();
     const order: string[] = [];
-    p.setUpdate(async (notification) => {
+    p.host.update = async (notification) => {
       if (p.updates.length === 0) {
         firstStarted.resolve(undefined);
         await gate.promise;
       }
       p.updates.push(notification);
       order.push(`update:${(notification.update as { content?: { text?: string } }).content?.text ?? "?"}`);
-    });
-    p.setUsage(() => {
+    };
+    p.host.usage = () => {
       order.push("usage");
-    });
-    p.setPrompt((command) => {
+    };
+    p.onCommand("prompt", (command) => {
       p.emitBatch([
         { type: "response", id: command.id, command: "prompt", success: true },
         { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "first" } },
@@ -6675,34 +6677,22 @@ describe("OMP RPC connection", () => {
     const prompt = p.connection.prompt({ sessionId: session.sessionId, prompt: [{ type: "text", text: "tail" }] });
     void prompt.then(() => { order.push("terminal"); });
     await firstStarted.promise;
-    p.emit({
-      type: "message_update",
-      assistantMessageEvent: { type: "text_delta", delta: "late" },
-    });
-    p.emit({
-      type: "message_end",
-      messageId: "late-usage",
-      message: {
-        role: "assistant",
-        provider: "fixture",
-        model: "model",
+    p.emitBatch([
+      { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "late" } },
+      { type: "message_end", messageId: "late-usage", message: {
+        role: "assistant", provider: "fixture", model: "model",
         usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 },
-      },
-    });
-    await Promise.resolve();
-    await Promise.resolve();
-    gate.resolve(undefined);
+      } },
+    ]);
+    gate.resolve();
     await expect(prompt).resolves.toEqual({ stopReason: "end_turn" });
-    expect(order.indexOf("update:late")).toBeGreaterThanOrEqual(0);
-    expect(order.indexOf("usage")).toBeGreaterThanOrEqual(0);
-    expect(order.indexOf("terminal")).toBeGreaterThan(order.indexOf("update:late"));
-    expect(order.indexOf("terminal")).toBeGreaterThan(order.indexOf("usage"));
+    expect(order).toEqual(["update:first", "update:late", "usage", "terminal"]);
   });
+
   it("rejects RPC agentInvoked:false when response data carries current error status", async () => {
     const p = peer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    p.setPrompt((command) => {
+    p.onCommand("prompt", (command) => {
       p.emit({
         type: "response",
         id: command.id,
@@ -6716,31 +6706,24 @@ describe("OMP RPC connection", () => {
   });
   it("waits for settlement when RPC agentInvoked:false carries sessionSettled:false", async () => {
     const p = peer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    p.setPrompt((command) => {
-      p.emit({
-        type: "response",
-        id: command.id,
-        command: "prompt",
-        success: true,
-        data: { agentInvoked: false, status: "completed", sessionSettled: false },
-      });
+    const received = Promise.withResolvers<void>();
+    p.host.update = async () => received.resolve();
+    p.onCommand("prompt", (command) => {
+      p.reply(command, { agentInvoked: false, status: "completed", sessionSettled: false });
+      p.emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "local output" } });
     });
     const request = { sessionId: session.sessionId, prompt: [{ type: "text" as const, text: "/help" }] };
     const prompt = p.connection.prompt(request);
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
+    await received.promise;
     await expect(p.connection.prompt(request)).rejects.toThrow("active");
     p.emit({ type: "session_settled" });
     await expect(prompt).resolves.toEqual({ stopReason: "end_turn" });
   });
   it("rejects non-string status that String() would coerce into a valid current status", async () => {
     const p = peer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    p.setPrompt((command) => {
+    p.onCommand("prompt", (command) => {
       p.emit({
         type: "response",
         id: command.id,
@@ -6753,40 +6736,37 @@ describe("OMP RPC connection", () => {
       .rejects.toThrow("OMP prompt failed");
   });
 
-    it("waits for queued notifications before rejecting a failed prompt command", async () => {
+  it("waits for queued notifications before rejecting a failed prompt command", async () => {
     const p = peer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    const gate = deferred<void>();
-    const updateStarted = deferred<void>();
-    p.setUpdate(async (notification) => {
+    const gate = Promise.withResolvers<void>();
+    const updateStarted = Promise.withResolvers<void>();
+    p.host.update = async (notification) => {
       updateStarted.resolve(undefined);
       await gate.promise;
       p.updates.push(notification);
-    });
-    let settled = false;
-    p.setPrompt((command) => {
+      order.push("delivered");
+    };
+    const order: string[] = [];
+    p.onCommand("prompt", (command) => {
       p.emitBatch([
         { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "before failure" } },
         { type: "response", id: command.id, command: "prompt", success: false, error: "synthetic RPC failure" },
       ]);
     });
     const prompt = p.connection.prompt({ sessionId: session.sessionId, prompt: [{ type: "text", text: "failure" }] });
-    void prompt.then(() => { settled = true; }, () => { settled = true; });
+    void prompt.catch(() => { order.push("rejected"); });
     await updateStarted.promise;
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(settled).toBe(false);
-    gate.resolve(undefined);
+    await expect(p.connection.newSession({ cwd: "/work", mcpServers: [] })).rejects.toThrow("active");
+    gate.resolve();
     await expect(prompt).rejects.toThrow("OMP RPC command failed");
+    expect(order).toEqual(["delivered", "rejected"]);
     expect(p.updates).toHaveLength(1);
   });
   it("does not let a prompt RPC failure be overwritten by a same-batch legacy terminal", async () => {
     const p = peer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    p.setPrompt((command) => {
+    p.onCommand("prompt", (command) => {
       p.emitBatch([
         { type: "response", id: command.id, command: "prompt", success: false, error: "provider-secret" },
         { type: "agent_end", messages: [] },
@@ -6797,19 +6777,18 @@ describe("OMP RPC connection", () => {
   });
   it("captures the session identity when queuing a notification", async () => {
     const p = peer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    const gate = deferred<void>();
-    const firstUpdateStarted = deferred<void>();
+    const gate = Promise.withResolvers<void>();
+    const firstUpdateStarted = Promise.withResolvers<void>();
     let updateCount = 0;
-    p.setUpdate(async (notification) => {
+    p.host.update = async (notification) => {
       if (updateCount++ === 0) {
         firstUpdateStarted.resolve(undefined);
         await gate.promise;
       }
       p.updates.push(notification);
-    });
-    p.setPrompt((command) => {
+    };
+    p.onCommand("prompt", (command) => {
       p.emitBatch([
         { type: "response", id: command.id, command: "prompt", success: true },
         { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "first" } },
@@ -6833,11 +6812,10 @@ describe("OMP RPC connection", () => {
 
   it("keeps replacement prompts blocked until native session settlement", async () => {
     const p = peer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    const delivered = deferred<void>();
-    p.setUpdate(async () => { delivered.resolve(undefined); });
-    p.setPrompt((command) => {
+    const delivered = Promise.withResolvers<void>();
+    p.host.update = async () => { delivered.resolve(undefined); };
+    p.onCommand("prompt", (command) => {
       p.emit({ type: "response", id: command.id, command: "prompt", success: true, data: {} });
       p.emit({ type: "prompt_result", id: command.id, status: "completed", sessionSettled: false });
       p.emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "background result" } });
@@ -6852,14 +6830,13 @@ describe("OMP RPC connection", () => {
 
   it.each(["messageId", "responseId"] as const)("keeps missing usage out of the %s ledger until a measured zero arrives", async (key) => {
     const p = peer();
-    peers.push(p);
     const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
     const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
     const end = (usage: object) => ({
       type: "message_end", ...(key === "messageId" ? { messageId: "zero" } : {}),
       message: { role: "assistant", responseId: "alias", provider: "fixture", model: "meter", usage },
     });
-    p.setPrompt((command) => p.emitBatch([
+    p.onCommand("prompt", (command) => p.emitBatch([
       { type: "response", id: command.id, command: "prompt", success: true },
       end({ ...zero, tokensMissing: true, cost: { total: 0 } }),
       end({ ...zero, tokensMissing: true, input: 99, cost: { total: 1 } }),
@@ -6877,7 +6854,6 @@ describe("OMP RPC connection", () => {
 
   it("counts reasoning once when native totals already include it, keeping cache and legacy buckets intact", async () => {
     const p = peer();
-    peers.push(p);
     const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
     const end = (messageId: string, fields: object) => ({
       type: "message_end", messageId,
@@ -6885,7 +6861,7 @@ describe("OMP RPC connection", () => {
         input: 4, output: 10, reasoningTokens: 8, cacheRead: 2, cacheWrite: 1, ...fields,
       } },
     });
-    p.setPrompt((command) => p.emitBatch([
+    p.onCommand("prompt", (command) => p.emitBatch([
       { type: "response", id: command.id, command: "prompt", success: true },
       end("included", { totalTokens: 17 }),
       end("included", { totalTokens: 17 }),
@@ -6908,7 +6884,6 @@ describe("OMP RPC connection", () => {
 
   it.each([true, false])("does not add late reasoning detail across aliases (initial total present: %s)", async (initialTotal) => {
     const p = peer();
-    peers.push(p);
     const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
     const end = (output: number, fields: object, legacy = false) => ({
       type: "message_end", ...(legacy ? {} : { messageId: "one" }),
@@ -6916,7 +6891,7 @@ describe("OMP RPC connection", () => {
         input: 0, output, totalTokens: output, cacheRead: 0, cacheWrite: 0, ...fields,
       } },
     });
-    p.setPrompt((command) => p.emitBatch([
+    p.onCommand("prompt", (command) => p.emitBatch([
       { type: "response", id: command.id, command: "prompt", success: true },
       end(5, initialTotal ? {} : { totalTokens: undefined }),
       end(5, { reasoningTokens: 3 }),
@@ -6943,7 +6918,6 @@ describe("OMP RPC connection", () => {
       second: { cacheRead: 4, cacheWrite: 2, totalTokens: 6 }, later: { cacheRead: 6, cacheWrite: 2, totalTokens: 8 } },
   ])("never bills the same token twice on $name", async ({ first, second, later }) => {
     const p = peer();
-    peers.push(p);
     const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
     const end = (counts: object, withCost = false) => ({
       type: "message_end", ...(withCost ? {} : { messageId: "top" }),
@@ -6951,7 +6925,7 @@ describe("OMP RPC connection", () => {
         input: 0, output: 0, cacheRead: 0, cacheWrite: 0, ...counts, ...(withCost ? { cost: { total: 0.5 } } : {}),
       } },
     });
-    p.setPrompt((command) => p.emitBatch([
+    p.onCommand("prompt", (command) => p.emitBatch([
       { type: "response", id: command.id, command: "prompt", success: true },
       end(first), end(second, true), end(second, true), end(later),
       { type: "prompt_result", id: command.id, status: "completed", sessionSettled: true },
@@ -6966,13 +6940,12 @@ describe("OMP RPC connection", () => {
 
   it("does not combine distinct provider/model pairs with the same display key", async () => {
     const p = peer();
-    peers.push(p);
     const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
     const end = (messageId: string, provider: string, model: string, output: number) => ({
       type: "message_end", messageId, message: { role: "assistant", provider, model,
         usage: { input: 0, output, cacheRead: 0, cacheWrite: 0, totalTokens: output } },
     });
-    p.setPrompt((command) => p.emitBatch([
+    p.onCommand("prompt", (command) => p.emitBatch([
       { type: "response", id: command.id, command: "prompt", success: true },
       end("first", "org/a", "b", 5),
       end("first", "org", "a/b", 12),
@@ -6986,14 +6959,13 @@ describe("OMP RPC connection", () => {
 
   it("does not let a frame with no reasoning detail change an established disjoint layout", async () => {
     const p = peer();
-    peers.push(p);
     const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
     const end = (output: number, details: object) => ({
       type: "message_end", messageId: "one",
       message: { role: "assistant", provider: "fixture", model: "meter",
         usage: { input: 0, output, cacheRead: 0, cacheWrite: 0, ...details } },
     });
-    p.setPrompt((command) => p.emitBatch([
+    p.onCommand("prompt", (command) => p.emitBatch([
       { type: "response", id: command.id, command: "prompt", success: true },
       end(2, { reasoningTokens: 3, totalTokens: 5 }),
       end(2, { totalTokens: 2 }),
@@ -7007,8 +6979,7 @@ describe("OMP RPC connection", () => {
 
   it("accounts each OMP message id once without inventing a missing cost", async () => {
     const p = peer();
-    peers.push(p);
-    p.setPrompt((command) => {
+    p.onCommand("prompt", (command) => {
       p.emit({ type: "response", id: command.id, command: command.type, success: true, data: {} });
       const message = {
         role: "assistant",
@@ -7031,8 +7002,7 @@ describe("OMP RPC connection", () => {
   });
   it("accounts legacy message_end usage by responseId", async () => {
     const p = peer();
-    peers.push(p);
-    p.setPrompt((command) => {
+    p.onCommand("prompt", (command) => {
       p.emit({ type: "response", id: command.id, command: "prompt", success: true });
       p.emit({
         type: "message_end",
@@ -7055,10 +7025,8 @@ describe("OMP RPC connection", () => {
   });
   it("does not attribute a late message_end to a replacement session", async () => {
     const p = peer();
-    peers.push(p);
     await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    const directory = await mkdtemp(join(tmpdir(), "omp-late-usage-test-"));
-    directories.push(directory);
+    const directory = await temporaryDirectory("omp-late-usage-test-");
     const replacement = join(directory, "replacement.jsonl");
     await writeFile(replacement, '{"type":"session"}\n');
     p.state.sessionFile = replacement;
@@ -7073,7 +7041,7 @@ describe("OMP RPC connection", () => {
         usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 },
       },
     });
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    await setImmediate();
     expect(p.usages).toHaveLength(0);
   });
 
@@ -7081,7 +7049,6 @@ describe("OMP RPC connection", () => {
     "ignores proven stale %s messages while a replacement prompt is active",
     async (origin) => {
       const p = peer();
-      peers.push(p);
       const first = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
       const old = {
         messageId: "old-generation",
@@ -7090,7 +7057,7 @@ describe("OMP RPC connection", () => {
           usage: { input: 100, output: 50, cacheRead: 0, cacheWrite: 0 },
         },
       };
-      p.setPrompt((command) => {
+      p.onCommand("prompt", (command) => {
         p.emitBatch([
           { type: "response", id: command.id, command: "prompt", success: true },
           ...(origin.startsWith("message_") ? [{
@@ -7106,11 +7073,11 @@ describe("OMP RPC connection", () => {
       const current = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
       if (origin === "idle") {
         p.emit({ ...old, type: "message_start" });
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await setImmediate();
       }
       const updateCount = p.updates.length;
       const usageCount = p.usages.length;
-      p.setPrompt((command) => {
+      p.onCommand("prompt", (command) => {
         const identity = origin === "wrong-session" ? { sessionId: "native-omp-session" } : {};
         p.emitBatch([
           { type: "response", id: command.id, command: "prompt", success: true },
@@ -7139,9 +7106,7 @@ describe("OMP RPC connection", () => {
 
   it.each(["current", "legacy"] as const)("accounts fresh %s usage through repeated new/load/resume generations", async (protocol) => {
     const p = peer();
-    peers.push(p);
-    const directory = await mkdtemp(join(tmpdir(), "omp-generations-"));
-    directories.push(directory);
+    const directory = await temporaryDirectory("omp-generations-");
     const target = join(directory, "native.jsonl");
     await writeFile(target, '{"type":"session"}\n');
     p.state.sessionFile = target;
@@ -7151,7 +7116,7 @@ describe("OMP RPC connection", () => {
       if (operation === "new") await p.connection.newSession(request);
       else if (operation === "load") await p.connection.loadSession(request);
       else await p.connection.resumeSession(request);
-      p.setPrompt((command) => {
+      p.onCommand("prompt", (command) => {
         const id = `fresh-${index}`;
         const message = {
           role: "assistant", provider: "fixture", model: "model",
@@ -7180,7 +7145,6 @@ describe("OMP RPC connection", () => {
 
   it.each(["current", "legacy"] as const)("ignores old %s message IDs after cancellation and a session switch", async (protocol) => {
     const p = peer();
-    peers.push(p);
     const first = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
     const message = {
       role: "assistant", provider: "fixture", model: "old-model",
@@ -7188,8 +7152,8 @@ describe("OMP RPC connection", () => {
       usage: { input: 100, output: 50, cacheRead: 0, cacheWrite: 0 },
     };
     const identity = protocol === "current" ? { messageId: "cancelled-message" } : {};
-    const started = deferred<void>();
-    p.setPrompt((command) => {
+    const started = Promise.withResolvers<void>();
+    p.onCommand("prompt", (command) => {
       p.emitBatch([
         { type: "response", id: command.id, command: "prompt", success: true },
         { type: "message_start", ...identity, message },
@@ -7202,7 +7166,7 @@ describe("OMP RPC connection", () => {
     await expect(pending).resolves.toEqual({ stopReason: "cancelled" });
     p.state.sessionFile = join(tmpdir(), "after-cancel.jsonl");
     const current = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    p.setPrompt((command) => {
+    p.onCommand("prompt", (command) => {
       p.emitBatch([
         { type: "response", id: command.id, command: "prompt", success: true },
         { type: "message_end", ...identity, message },
@@ -7224,13 +7188,12 @@ describe("OMP RPC connection", () => {
 
   it.each(["dual-to-legacy", "legacy-to-dual", "preseen-top", "preseen-response"] as const)("retains old responseId provenance across %s representations", async (representation) => {
     const p = peer();
-    peers.push(p);
     const message = {
       role: "assistant", provider: "fixture", model: "old-model", responseId: "old-response",
       usage: { input: 100, output: 50, cacheRead: 0, cacheWrite: 0 },
     };
     const first = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    p.setPrompt((command) => p.emitBatch([
+    p.onCommand("prompt", (command) => p.emitBatch([
       { type: "response", id: command.id, command: "prompt", success: true },
       { type: "message_start", ...(representation === "dual-to-legacy" || representation === "preseen-response"
         ? { messageId: "old-top" } : {}), message: representation === "preseen-response" ? { role: "assistant" } : message },
@@ -7238,7 +7201,7 @@ describe("OMP RPC connection", () => {
     ]));
     await p.connection.prompt({ sessionId: first.sessionId, prompt: [{ type: "text", text: "first" }] });
     const current = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    p.setPrompt((command) => p.emitBatch([
+    p.onCommand("prompt", (command) => p.emitBatch([
       { type: "response", id: command.id, command: "prompt", success: true },
       ...(representation === "preseen-top" ? [{ type: "message_start", messageId: "late-top" }] : []),
       ...(representation === "preseen-response" ? [{ type: "message_start", message: { responseId: "old-response" } }] : []),
@@ -7262,13 +7225,12 @@ describe("OMP RPC connection", () => {
 
   it.each(["top-first", "response-first", "top-accounted", "response-accounted"] as const)("merges separately observed aliases without double accounting (%s)", async (order) => {
     const p = peer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
     const top = { type: "message_start", messageId: "separate-top" };
     const legacy = { type: "message_start", message: { responseId: "separate-response" } };
     const message = { role: "assistant", provider: "fixture", model: "model", responseId: "separate-response",
       usage: { input: 3, output: 1, cacheRead: 0, cacheWrite: 0 } };
-    p.setPrompt((command) => p.emitBatch([
+    p.onCommand("prompt", (command) => p.emitBatch([
       { type: "response", id: command.id, command: "prompt", success: true },
       ...(order.startsWith("top") ? [top, legacy] : [legacy, top]),
       ...(order === "top-accounted" ? [{ type: "message_end", messageId: "separate-top", message: { ...message, responseId: undefined } }] : []),
@@ -7285,10 +7247,9 @@ describe("OMP RPC connection", () => {
 
   it.each(["initially", "after-switch"] as const)("accounts fresh usage with native sessionId absent %s", async (absence) => {
     const p = peer();
-    peers.push(p);
     if (absence === "initially") delete p.state.sessionId;
     const first = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    p.setPrompt((command) => p.emitBatch([
+    p.onCommand("prompt", (command) => p.emitBatch([
       { type: "response", id: command.id, command: "prompt", success: true },
       { type: "message_start", messageId: "known-old-without-native" },
       { type: "prompt_result", id: command.id, status: "completed", sessionSettled: true },
@@ -7298,7 +7259,7 @@ describe("OMP RPC connection", () => {
     const current = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
     const message = { role: "assistant", provider: "fixture", model: "model",
       usage: { input: 3, output: 2, cacheRead: 0, cacheWrite: 0 } };
-    p.setPrompt((command) => p.emitBatch([
+    p.onCommand("prompt", (command) => p.emitBatch([
       { type: "response", id: command.id, command: "prompt", success: true },
       { type: "message_end", messageId: "known-old-without-native", message },
       { type: "message_end", sessionId: "unverifiable-native-id", messageId: "fresh-without-native", message },
@@ -7312,9 +7273,8 @@ describe("OMP RPC connection", () => {
 
   it.each(["messageId", "responseId"] as const)("does not confuse an old %s with an unassociated fresh ID in the other namespace", async (oldKind) => {
     const p = peer();
-    peers.push(p);
     const first = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    p.setPrompt((command) => p.emitBatch([
+    p.onCommand("prompt", (command) => p.emitBatch([
       { type: "response", id: command.id, command: "prompt", success: true },
       { type: "message_start", ...(oldKind === "messageId" ? { messageId: "same-string" } : { message: { responseId: "same-string" } }) },
       { type: "prompt_result", id: command.id, status: "completed", sessionSettled: true },
@@ -7324,7 +7284,7 @@ describe("OMP RPC connection", () => {
     const message = { role: "assistant", provider: "fixture", model: "model",
       ...(oldKind === "messageId" ? { responseId: "same-string" } : {}),
       usage: { input: 3, output: 2, cacheRead: 0, cacheWrite: 0 } };
-    p.setPrompt((command) => p.emitBatch([
+    p.onCommand("prompt", (command) => p.emitBatch([
       { type: "response", id: command.id, command: "prompt", success: true },
       { type: "message_end", ...(oldKind === "responseId" ? { messageId: "same-string" } : {}), message },
       { type: "prompt_result", id: command.id, status: "completed", sessionSettled: true },
@@ -7337,9 +7297,8 @@ describe("OMP RPC connection", () => {
 
   it("waits for OMP's terminal abort before completing cancellation", async () => {
     const p = peer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    p.setPrompt((command) => {
+    p.onCommand("prompt", (command) => {
       p.emit({ type: "response", id: command.id, command: command.type, success: true, data: {} });
     });
     const prompt = p.connection.prompt({
@@ -7351,31 +7310,25 @@ describe("OMP RPC connection", () => {
   });
   it("keeps new work blocked until a terminal-before-ack cancellation settles", async () => {
     const p = peer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    const abortStarted = deferred<void>();
-    const abortResponse = deferred<void>();
-    let promptCount = 0;
-    p.setPrompt((command) => {
-      p.emit({ type: "response", id: command.id, command: command.type, success: true, data: {} });
-      if (promptCount++ > 0) p.emit({ type: "agent_end", messages: [{ role: "assistant", stopReason: "stop" }] });
-    });
-    p.setAbort((command) => {
-      abortStarted.resolve(undefined);
+    const abort = Promise.withResolvers<Record<string, unknown>>();
+    p.onCommand("prompt", (command) => p.reply(command));
+    p.onCommand("abort", (command) => {
       p.emit({ type: "agent_end", messages: [{ role: "assistant", stopReason: "aborted" }] });
-      void abortResponse.promise.then(() => {
-        p.emit({ type: "response", id: command.id, command: "abort", success: true });
-      });
+      abort.resolve(command);
     });
     const prompt = p.connection.prompt({ sessionId: session.sessionId, prompt: [{ type: "text", text: "cancel" }] });
     const cancellation = p.connection.cancel({ sessionId: session.sessionId });
-    await abortStarted.promise;
-    await Promise.resolve();
+    const command = await abort.promise;
     await expect(p.connection.prompt({ sessionId: session.sessionId, prompt: [{ type: "text", text: "too early" }] }))
       .rejects.toThrow("active");
     await expect(p.connection.newSession({ cwd: "/work", mcpServers: [] })).rejects.toThrow("active");
-    abortResponse.resolve(undefined);
+    p.reply(command);
     await expect(cancellation).resolves.toBeUndefined();
+    p.onCommand("prompt", (next) => {
+      p.reply(next);
+      p.emit({ type: "agent_end", messages: [{ role: "assistant", stopReason: "stop" }] });
+    });
     await expect(prompt).resolves.toEqual({ stopReason: "cancelled" });
     await expect(p.connection.prompt({ sessionId: session.sessionId, prompt: [{ type: "text", text: "after ack" }] }))
       .resolves.toEqual({ stopReason: "end_turn" });
@@ -7390,17 +7343,16 @@ describe("OMP RPC connection", () => {
       "skips abort after native settlement via %s while notifications drain",
       async (settlement) => {
         const p = peer();
-        peers.push(p);
         const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-        const updateStarted = deferred<void>();
-        const drain = deferred<void>();
+        const updateStarted = Promise.withResolvers<void>();
+        const drain = Promise.withResolvers<void>();
         const order: string[] = [];
-        p.setUpdate(async () => {
+        p.host.update = async () => {
           updateStarted.resolve(undefined);
           await drain.promise;
           order.push("update");
-        });
-        p.setPrompt((command) => {
+        };
+        p.onCommand("prompt", (command) => {
           p.emitBatch([
             { type: "response", id: command.id, command: "prompt", success: true },
             { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "last" } },
@@ -7408,7 +7360,7 @@ describe("OMP RPC connection", () => {
             ...(settlement === "session_settled" ? [{ type: "session_settled" }] : []),
           ]);
         });
-        p.setAbort((command) => {
+        p.onCommand("abort", (command) => {
           p.emit({ type: "response", id: command.id, command: "abort", success: false, error: "Already settled" });
         });
         const request = { sessionId: session.sessionId, prompt: [{ type: "text" as const, text: "late cancel" }] };
@@ -7422,7 +7374,7 @@ describe("OMP RPC connection", () => {
           () => { order.push("cancel"); return "error"; },
         );
         try {
-          await new Promise<void>((resolve) => setImmediate(resolve));
+          await setImmediate();
           expect(p.received.filter((command) => command.type === "abort")).toEqual([]);
           expect(order).toEqual([]);
           await expect(p.connection.prompt(request)).rejects.toThrow("active");
@@ -7444,15 +7396,14 @@ describe("OMP RPC connection", () => {
       "waits for native settlement and notification drain with terminal %s",
       async (timing) => {
         const p = peer();
-        peers.push(p);
         const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-        const promptStarted = deferred<Record<string, unknown>>();
-        const abortStarted = deferred<Record<string, unknown>>();
-        p.setPrompt((command) => {
+        const promptStarted = Promise.withResolvers<Record<string, unknown>>();
+        const abortStarted = Promise.withResolvers<Record<string, unknown>>();
+        p.onCommand("prompt", (command) => {
           p.emit({ type: "response", id: command.id, command: "prompt", success: true });
           promptStarted.resolve(command);
         });
-        p.setAbort((command) => { abortStarted.resolve(command); });
+        p.onCommand("abort", (command) => { abortStarted.resolve(command); });
         const request = { sessionId: session.sessionId, prompt: [{ type: "text" as const, text: "wait" }] };
         const order: string[] = [];
         const prompt = p.connection.prompt(request).then(
@@ -7463,7 +7414,7 @@ describe("OMP RPC connection", () => {
         const terminal = { type: "prompt_result", id: command.id, status, sessionSettled: false };
         if (timing === "before cancel") {
           p.emit(terminal);
-          await new Promise<void>((resolve) => setImmediate(resolve));
+          await setImmediate();
         }
         const cancellation = p.connection.cancel({ sessionId: session.sessionId }).then(
           () => { order.push("cancel"); return "done"; },
@@ -7473,16 +7424,16 @@ describe("OMP RPC connection", () => {
         if (timing !== "before cancel" && timing !== "after ACK") p.emit(terminal);
         if (timing === "settled before ACK") {
           p.emit({ type: "session_settled" });
-          await new Promise<void>((resolve) => setImmediate(resolve));
+          await setImmediate();
           expect(order).toEqual([]);
         }
         p.emit({ type: "response", id: abort.id, command: "abort", success: true });
         if (timing === "after ACK") {
-          await new Promise<void>((resolve) => setImmediate(resolve));
+          await setImmediate();
           p.emit(terminal);
         }
         if (timing !== "settled before ACK") {
-          await new Promise<void>((resolve) => setImmediate(resolve));
+          await setImmediate();
           expect(order).toEqual([]);
           const sent = p.received.length;
           await expect(p.connection.prompt(request)).rejects.toThrow("active");
@@ -7491,14 +7442,14 @@ describe("OMP RPC connection", () => {
           await expect(p.connection.loadSession(switchRequest)).rejects.toThrow("active");
           await expect(p.connection.resumeSession(switchRequest)).rejects.toThrow("active");
           expect(p.received).toHaveLength(sent);
-          const updateStarted = deferred<void>();
-          const drain = deferred<void>();
-          p.setUpdate(async () => {
+          const updateStarted = Promise.withResolvers<void>();
+          const drain = Promise.withResolvers<void>();
+          p.host.update = async () => {
             updateStarted.resolve(undefined);
             await drain.promise;
             order.push("update");
-          });
-          p.setUsage(() => { order.push("usage"); });
+          };
+          p.host.usage = () => { order.push("usage"); };
           p.emitBatch([
             { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "last" } },
             {
@@ -7530,19 +7481,17 @@ describe("OMP RPC connection", () => {
       "closes the connection and refuses replacement work with %s",
       async (terminal) => {
         const p = peer();
-        peers.push(p);
-        const directory = await mkdtemp(join(tmpdir(), "omp-abort-failure-test-"));
-        directories.push(directory);
+        const directory = await temporaryDirectory("omp-abort-failure-test-");
         p.state.sessionFile = join(directory, "existing.jsonl");
         await writeFile(p.state.sessionFile, '{"type":"session"}\n');
         const session = await p.connection.newSession({ cwd: directory, mcpServers: [] });
-        const promptStarted = deferred<Record<string, unknown>>();
-        const abortStarted = deferred<Record<string, unknown>>();
-        p.setPrompt((command) => {
+        const promptStarted = Promise.withResolvers<Record<string, unknown>>();
+        const abortStarted = Promise.withResolvers<Record<string, unknown>>();
+        p.onCommand("prompt", (command) => {
           p.emit({ type: "response", id: command.id, command: "prompt", success: true });
           promptStarted.resolve(command);
         });
-        p.setAbort((command) => { abortStarted.resolve(command); });
+        p.onCommand("abort", (command) => { abortStarted.resolve(command); });
         const request = { sessionId: session.sessionId, prompt: [{ type: "text" as const, text: "running" }] };
         const prompt = p.connection.prompt(request).then(
           () => "resolved",
@@ -7554,7 +7503,7 @@ describe("OMP RPC connection", () => {
         const abort = await abortStarted.promise;
         if (terminal !== "no terminal") {
           p.emit({ type: "prompt_result", id: command.id, status: "completed", sessionSettled: terminal === "settled terminal" });
-          await new Promise<void>((resolve) => setImmediate(resolve));
+          await setImmediate();
         }
         if (failure === "rejected") {
           p.emit({ type: "response", id: abort.id, command: "abort", success: false, error: "fixture-secret" });
@@ -7578,11 +7527,9 @@ describe("OMP RPC connection", () => {
 
   it("rejects an exact resume when OMP selects another native session", async () => {
     const p = peer();
-    peers.push(p);
     const previous = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
     p.state.sessionFile = join(tmpdir(), "other.jsonl");
-    const directory = await mkdtemp(join(tmpdir(), "omp-session-test-"));
-    directories.push(directory);
+    const directory = await temporaryDirectory("omp-session-test-");
     const expected = join(directory, "expected.jsonl");
     await writeFile(expected, '{"type":"session"}\n');
     await expect(
@@ -7607,7 +7554,6 @@ describe("OMP RPC connection", () => {
 
   it("does not export a relative native identity or adopt it for later prompts", async () => {
     const p = peer();
-    peers.push(p);
     p.state.sessionFile = "native-relative.jsonl";
     await expect(p.connection.newSession({ cwd: "/work", mcpServers: [] })).rejects.toThrow();
     await expect(p.connection.prompt({
@@ -7618,9 +7564,7 @@ describe("OMP RPC connection", () => {
 
   it("rejects a missing native session instead of creating an empty replacement", async () => {
     const p = peer();
-    peers.push(p);
-    const directory = await mkdtemp(join(tmpdir(), "omp-missing-test-"));
-    directories.push(directory);
+    const directory = await temporaryDirectory("omp-missing-test-");
     p.state.sessionFile = join(directory, "missing.jsonl");
     await expect(p.connection.loadSession({ sessionId: p.state.sessionFile, cwd: "/work", mcpServers: [] }))
       .rejects.toThrow();
@@ -7631,10 +7575,8 @@ describe("OMP RPC connection", () => {
     ["resume", "missing"], ["resume", "empty"], ["resume", "directory"],
   ] as const)("invalid %s session switch (%s) invalidates the previous ACP identity", async (operation, kind) => {
     const p = peer();
-    peers.push(p);
     const previous = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    const directory = await mkdtemp(join(tmpdir(), "omp-invalid-switch-test-"));
-    directories.push(directory);
+    const directory = await temporaryDirectory("omp-invalid-switch-test-");
     const target = kind === "directory" ? directory : join(directory, `${kind}.jsonl`);
     if (kind === "empty") await writeFile(target, "");
     const request = { sessionId: target, cwd: "/work", mcpServers: [] };
@@ -7652,14 +7594,12 @@ describe("OMP RPC connection", () => {
     ["resume", "rejected"], ["resume", "cancelled"],
   ] as const)("failed %s session switch (%s) stays closed until a fresh session is verified", async (operation, failure) => {
     const p = peer();
-    peers.push(p);
     const previous = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    const directory = await mkdtemp(join(tmpdir(), "omp-failed-switch-test-"));
-    directories.push(directory);
+    const directory = await temporaryDirectory("omp-failed-switch-test-");
     const target = join(directory, "replacement.jsonl");
     await writeFile(target, '{"type":"session"}\n');
-    const started = deferred<Record<string, unknown>>();
-    p.setSessionChange((command) => started.resolve(command));
+    const started = Promise.withResolvers<Record<string, unknown>>();
+    p.onSessionChange((command) => started.resolve(command));
     const request = { sessionId: target, cwd: "/work", mcpServers: [] };
     const changed = operation === "new" ? p.connection.newSession(request)
       : operation === "load" ? p.connection.loadSession(request) : p.connection.resumeSession(request);
@@ -7684,11 +7624,11 @@ describe("OMP RPC connection", () => {
         },
       },
     ]);
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    await setImmediate();
     expect(p.updates).toEqual([]);
     expect(p.usages).toEqual([]);
 
-    p.setSessionChange((next) => p.emit({
+    p.onSessionChange((next) => p.emit({
       type: "response", id: next.id, command: next.type, success: true, data: { cancelled: false },
     }));
     p.state.sessionFile = target;
@@ -7704,13 +7644,11 @@ describe("OMP RPC connection", () => {
 
   it.each(["new", "load", "resume"] as const)("refuses session %s while a prompt is active", async (operation) => {
     const p = peer();
-    peers.push(p);
-    const directory = await mkdtemp(join(tmpdir(), "omp-busy-test-"));
-    directories.push(directory);
+    const directory = await temporaryDirectory("omp-busy-test-");
     p.state.sessionFile = join(directory, "existing.jsonl");
     await writeFile(p.state.sessionFile, '{"type":"session"}\n');
     const session = await p.connection.newSession({ cwd: directory, mcpServers: [] });
-    p.setPrompt((command) => {
+    p.onCommand("prompt", (command) => {
       p.emit({ type: "response", id: command.id, command: "prompt", success: true, data: {} });
     });
     const prompt = p.connection.prompt({ sessionId: session.sessionId, prompt: [{ type: "text", text: "wait" }] });
@@ -7725,7 +7663,6 @@ describe("OMP RPC connection", () => {
 
   it("does not admit a prompt while a replacement native session is being prepared", async () => {
     const p = peer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
     const replacement = p.connection.newSession({ cwd: "/work", mcpServers: [] });
     await expect(p.connection.prompt({ sessionId: session.sessionId, prompt: [{ type: "text", text: "race" }] }))
@@ -7735,9 +7672,8 @@ describe("OMP RPC connection", () => {
 
   it("fails an active ACP prompt when OMP's RPC stream closes", async () => {
     const p = peer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    p.setPrompt((command) => {
+    p.onCommand("prompt", (command) => {
       p.emit({ type: "response", id: command.id, command: command.type, success: true, data: {} });
     });
     const prompt = p.connection.prompt({
@@ -7750,29 +7686,19 @@ describe("OMP RPC connection", () => {
 });
 
 describe("015 model config connection", () => {
-  const peers: Peer[] = [];
-  const directories: string[] = [];
-  afterEach(async () => {
-    for (const p of peers.splice(0)) p.close();
-    for (const directory of directories.splice(0)) await rm(directory, { recursive: true, force: true });
-  });
 
   async function setup() {
     const p = peer();
-    peers.push(p);
-    const directory = await mkdtemp(join(tmpdir(), "omp-model-config-"));
-    directories.push(directory);
+    const directory = await temporaryDirectory("omp-model-config-");
     const source = join(directory, "source.jsonl");
-    const target = join(directory, "target.jsonl");
-    const fork = join(directory, "fork.jsonl");
-    await Promise.all([source, target, fork].map((file) => writeFile(file, '{"type":"session"}\n')));
+    await writeFile(source, '{"type":"session"}\n');
     p.state.sessionFile = source;
     const session = await p.connection.newSession({ cwd: directory, mcpServers: [] });
-    return { p, directory, source, target, fork, session };
+    return { p, directory, source, session };
   }
 
   async function accountedPrompt(p: Peer, sessionId: string, replay: Record<string, unknown>[] = []) {
-    p.setPrompt((command) => {
+    p.onCommand("prompt", (command) => {
       const model = p.state.model;
       p.reply(command);
       p.emitBatch([
@@ -7792,74 +7718,6 @@ describe("015 model config connection", () => {
     })).resolves.toEqual({ stopReason: "end_turn" });
   }
 
-  it.each(["new", "load", "resume", "fork"] as const)(
-    "holds %s admission until the complete native model catalog is ready",
-    async (operation) => {
-      const { p, directory, source, target, fork } = await setup();
-      const started = deferred<void>();
-      let held: Record<string, unknown> | undefined;
-      p.setModels((command) => {
-        held = command;
-        started.resolve();
-      });
-      if (operation === "fork") {
-        p.setFork((command) => {
-          p.state.sessionFile = fork;
-          p.state.model = p.models[2]!;
-          p.reply(command, { cancelled: false });
-        });
-      } else p.state.sessionFile = target;
-      const request = { cwd: directory, sessionId: operation === "fork" ? source : target, mcpServers: [] };
-      const pending = operation === "new" ? p.connection.newSession(request)
-        : operation === "load" ? p.connection.loadSession(request)
-        : operation === "resume" ? p.connection.resumeSession(request) : p.connection.forkSession(request);
-      let finished = false;
-      const outcome = pending.then(
-        (value) => { finished = true; return { ok: true as const, value }; },
-        (error: unknown) => { finished = true; return { ok: false as const, error }; },
-      );
-      try {
-        await Promise.race([
-          started.promise,
-          outcome.then(() => { throw new Error("Session preparation finished before its catalog gate"); }),
-        ]);
-        expect(finished).toBe(false);
-        await expect(p.connection.newSession({ cwd: directory, mcpServers: [] })).rejects.toThrow();
-        await expect(p.connection.loadSession(request)).rejects.toThrow();
-        await expect(p.connection.resumeSession(request)).rejects.toThrow();
-        await expect(p.connection.forkSession({ ...request, sessionId: source })).rejects.toThrow();
-        await expect(p.connection.prompt({
-          sessionId: source, prompt: [{ type: "text", text: "must remain busy" }],
-        })).rejects.toThrow();
-        await expect(p.connection.setSessionConfigOption({
-          sessionId: source, configId: "model", value: "other/family/x",
-        })).rejects.toThrow();
-        expect(p.received.filter((command) => command.type === "prompt" || command.type === "set_model")).toEqual([]);
-        if (!held) throw new Error("Catalog gate has no native request");
-        p.reply(held, { models: p.models });
-        held = undefined;
-        const result = await pending;
-        expect(result.configOptions).toEqual([{
-          id: "model", name: expect.any(String), category: "model", type: "select",
-          currentValue: operation === "fork" ? "org/branch/leaf" : "fixture/model",
-          options: [
-            { value: "fixture/model", name: "Fixture" },
-            { value: "other/family/x", name: "Fixture" },
-            { value: "org/branch/leaf", name: "Branch" },
-          ],
-        }]);
-        const selectedFile = operation === "fork" ? fork : target;
-        if ("sessionId" in result) expect(result.sessionId).toBe(selectedFile);
-        await expect(p.connection.prompt({
-          sessionId: selectedFile, prompt: [{ type: "text", text: "fully prepared" }],
-        })).resolves.toEqual({ stopReason: "end_turn" });
-      } finally {
-        if (held) p.reply(held, { models: p.models });
-        await outcome;
-      }
-    },
-  );
-
   it.each(["preflight", "set", "catalog", "state", "notification"] as const)(
     "retains accounting, busy ownership and excluded message origins while model %s is held",
     async (phase) => {
@@ -7867,17 +7725,17 @@ describe("015 model config connection", () => {
       await accountedPrompt(p, session.sessionId);
       const previousScope = p.usages[0]?._meta?.lody?.usageScopeId;
       const previousUsage = structuredClone(p.usages);
-      const started = deferred<void>();
-      const notificationGate = deferred<void>();
+      const started = Promise.withResolvers<void>();
+      const notificationGate = Promise.withResolvers<void>();
       let release: (() => void) | undefined;
       let mutated = false;
-      p.setState((command) => {
+      p.onCommand("get_state", (command) => {
         if ((phase === "preflight" && !mutated) || (phase === "state" && mutated)) {
           release = () => { p.reply(command, p.state); };
           started.resolve();
         } else p.reply(command, p.state);
       });
-      p.setModel((command) => {
+      p.onCommand("set_model", (command) => {
         const selected = p.models.find((model) => model.provider === command.provider && model.id === command.modelId);
         if (!selected) throw new Error("Fixture did not find the raw provider/model pair");
         const respond = () => {
@@ -7890,20 +7748,20 @@ describe("015 model config connection", () => {
           started.resolve();
         } else respond();
       });
-      p.setModels((command) => {
+      p.onCommand("get_available_models", (command) => {
         if (phase === "catalog" && mutated) {
           release = () => { p.reply(command, { models: p.models }); };
           started.resolve();
         } else p.reply(command, { models: p.models });
       });
-      p.setUpdate(async (notification) => {
+      p.host.update = async (notification) => {
         if (phase === "notification" && notification.update.sessionUpdate === "config_option_update") {
           release = () => { notificationGate.resolve(); };
           started.resolve();
           await notificationGate.promise;
         }
         p.updates.push(notification);
-      });
+      };
       let finished = false;
       const pending = p.connection.setSessionConfigOption({
         sessionId: session.sessionId, configId: "model", value: "other/family/x",
@@ -7943,7 +7801,7 @@ describe("015 model config connection", () => {
           outcome.then(() => { throw new Error("Model mutation did not reach its owned gate"); }),
         ]);
         p.emitBatch(unrelated);
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await setImmediate();
         expect(finished).toBe(false);
         expect(p.usages).toEqual(previousUsage);
         expect(p.updates.filter((notification) => notification.update.sessionUpdate === "agent_message_chunk")).toHaveLength(1);
@@ -7993,14 +7851,14 @@ describe("015 model config connection", () => {
     "refuses a setter while native %s ownership is still active",
     async (phase) => {
       const { p, source } = await setup();
-      const promptStarted = deferred<Record<string, unknown>>();
-      const heldControl = deferred<Record<string, unknown>>();
-      p.setPrompt((command) => {
+      const promptStarted = Promise.withResolvers<Record<string, unknown>>();
+      const heldControl = Promise.withResolvers<Record<string, unknown>>();
+      p.onCommand("prompt", (command) => {
         promptStarted.resolve(command);
         p.reply(command, phase === "identity" ? { agentInvoked: false } : {});
       });
-      p.setStats((command) => { heldControl.resolve(command); });
-      p.setAbort((command) => { heldControl.resolve(command); });
+      p.onCommand("get_session_stats", (command) => { heldControl.resolve(command); });
+      p.onCommand("abort", (command) => { heldControl.resolve(command); });
       const pending = p.connection.prompt({ sessionId: source, prompt: [{ type: "text", text: "own turn" }] });
       const observed = pending.then((value) => value, () => undefined);
       const promptCommand = await promptStarted.promise;
@@ -8028,7 +7886,7 @@ describe("015 model config connection", () => {
 
   it("does not acknowledge a model change after a config notification fails", async () => {
     const { p, source } = await setup();
-    p.setUpdate(async () => { throw new Error("private-config-notification-failure"); });
+    p.host.update = async () => { throw new Error("private-config-notification-failure"); };
     await expect(p.connection.setSessionConfigOption({
       sessionId: source, configId: "model", value: "other/family/x",
     })).rejects.toThrow();
@@ -8043,11 +7901,8 @@ describe("015 model config connection", () => {
     "fails the model transaction on EOF while %s is outstanding",
     async (query) => {
       const { p, source } = await setup();
-      const started = deferred<void>();
-      const hold = () => { started.resolve(); };
-      if (query === "set_model") p.setModel(hold);
-      else if (query === "get_available_models") p.setModels(hold);
-      else p.setState(hold);
+      const started = Promise.withResolvers<void>();
+      p.onCommand(query, () => started.resolve());
       const pending = p.connection.setSessionConfigOption({
         sessionId: source, configId: "model", value: "other/family/x",
       });
@@ -8071,13 +7926,13 @@ describe("015 model config connection", () => {
 describe("015 model catalog preparation readback", () => {
   it.each(["file", "model"] as const)("reads the real %s again after an asynchronous catalog refresh", async (changed) => {
     const p = peer();
-    const directory = await mkdtemp(join(tmpdir(), "omp-model-refresh-"));
+    const directory = await temporaryDirectory("omp-model-refresh-");
     const source = join(directory, "A.jsonl");
     const target = join(directory, "B.jsonl");
     await Promise.all([source, target].map((file) => writeFile(file, '{"type":"session"}\n')));
     p.state.sessionFile = source;
-    const catalog = deferred<Record<string, unknown>>();
-    p.setModels((command) => { catalog.resolve(command); });
+    const catalog = Promise.withResolvers<Record<string, unknown>>();
+    p.onCommand("get_available_models", (command) => { catalog.resolve(command); });
     const pending = p.connection.newSession({ cwd: directory, mcpServers: [] });
     const outcome = pending.then(
       (value) => ({ ok: true as const, value }),
@@ -8099,7 +7954,7 @@ describe("015 model catalog preparation readback", () => {
           })).rejects.toThrow();
         }
         expect(p.received.slice(before).filter((command) => command.type === "prompt")).toEqual([]);
-        p.setModels((command) => { p.reply(command, { models: p.models }); });
+        p.onCommand("get_available_models", (command) => { p.reply(command, { models: p.models }); });
         const recovered = await p.connection.newSession({ cwd: directory, mcpServers: [] });
         expect(recovered.sessionId).toBe(target);
         await expect(p.connection.prompt({
@@ -8113,24 +7968,61 @@ describe("015 model catalog preparation readback", () => {
     } finally {
       if (held) p.reply(held, { models: p.models });
       await outcome;
-      p.close();
-      await rm(directory, { recursive: true, force: true });
     }
   });
 });
 
-describe("015 model notification EOF ownership", () => {
+describe("Exclusive session notifications", () => {
+  it.each(["model", "rename"])("delivers every notification admitted during a %s change before success", async (kind) => {
+    // Sweep both sides of the handoff. No single microtask count defines when ownership changes.
+    for (let gap = 0; gap <= 16; gap++) {
+      const p = peer();
+      const { sessionId } = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
+      const release = Promise.withResolvers<void>();
+      const held = Promise.withResolvers<boolean>();
+      const trigger = kind === "model" ? "config_option_update" : "agent_message_chunk";
+      let delivery: "pending" | "sent" | "entered" = "pending";
+      p.host.update = async ({ update }) => {
+        if (update.sessionUpdate === trigger) {
+          function send(remaining: number): void {
+            if (remaining) return queueMicrotask(() => send(remaining - 1));
+            delivery = "sent";
+            p.emit({ type: "goal_updated", goal: null });
+            // Check admission just after the reader enqueues the new update, without a native command.
+            queueMicrotask(() => held.resolve(p.connection.getRateLimits({ accountId: "probe" })
+              .then(() => false, () => true)));
+          }
+          send(gap);
+        } else if (delivery === "sent" && update.sessionUpdate === "session_info_update") {
+          delivery = "entered";
+          await release.promise;
+        }
+      };
+      const operation = kind === "model"
+        ? p.connection.setSessionConfigOption({ sessionId, configId: "model", value: "other/family/x" })
+        : p.connection.prompt({ sessionId, prompt: [{ type: "text", text: "/rename Next" }] });
+      let finished = false;
+      const result = operation.then(() => { finished = true; });
+      const exclusive = await held.promise;
+      await setImmediate();
+      release.resolve();
+      expect(delivery).toBe("entered");
+      if (exclusive) expect(finished).toBe(false);
+      await result;
+    }
+  });
+
   it("rejects on EOF without waiting for a held config notification to become deliverable", async () => {
     const p = peer();
-    const entered = deferred<void>();
-    const gate = deferred<void>();
+    const entered = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
-    p.setUpdate(async (notification) => {
+    p.host.update = async (notification) => {
       if (notification.update.sessionUpdate === "config_option_update") {
         entered.resolve();
         await gate.promise;
       }
-    });
+    };
     const pending = p.connection.setSessionConfigOption({
       sessionId: session.sessionId, configId: "model", value: "other/family/x",
     });
@@ -8156,18 +8048,10 @@ describe("015 model notification EOF ownership", () => {
 });
 
 describe("015 explicit title connection consumer", () => {
-  const peers: Peer[] = [];
-  const directories: string[] = [];
-  afterEach(async () => {
-    for (const p of peers.splice(0)) p.close();
-    for (const directory of directories.splice(0)) await rm(directory, { recursive: true, force: true });
-  });
 
   async function setup() {
     const p = peer();
-    peers.push(p);
-    const directory = await mkdtemp(join(tmpdir(), "omp-explicit-title-"));
-    directories.push(directory);
+    const directory = await temporaryDirectory("omp-explicit-title-");
     const source = join(directory, "A.jsonl");
     const target = join(directory, "B.jsonl");
     await Promise.all([source, target].map((file) => writeFile(file, '{"type":"session"}\n')));
@@ -8197,7 +8081,7 @@ describe("015 explicit title connection consumer", () => {
     replay: Record<string, unknown>[] = [],
     root: "completed" | "error" | "aborted" = "completed",
   ) {
-    p.setPrompt((command) => {
+    p.onCommand("prompt", (command) => {
       p.reply(command);
       p.emitBatch([
         ...replay,
@@ -8271,7 +8155,7 @@ describe("015 explicit title connection consumer", () => {
     "leaves $label on the ordinary native route and never tags unknown title frames explicit",
     async ({ prompt }) => {
       const { p, source } = await setup();
-      p.setPrompt((command) => {
+      p.onCommand("prompt", (command) => {
         p.emit({ type: "session_info_update", title: "Generated or unknown", sessionId: p.state.sessionId });
         p.reply(command, { agentInvoked: false });
       });
@@ -8311,11 +8195,11 @@ describe("015 explicit title connection consumer", () => {
       await expect(ordinaryPrompt(p, source)).resolves.toEqual({ stopReason: "end_turn" });
       const scope = p.usages[0]?._meta?.lody?.usageScopeId;
       const accounting = structuredClone(p.usages);
-      const started = deferred<void>();
-      const notificationGate = deferred<void>();
+      const started = Promise.withResolvers<void>();
+      const notificationGate = Promise.withResolvers<void>();
       let release: (() => void) | undefined;
       let gated = false;
-      p.setName((command) => {
+      p.onCommand("set_session_name", (command) => {
         p.state.sessionName = String(command.name).replace(/\p{Cc}/gu, " ").replace(/ +/g, " ").trim();
         const respond = () => { p.emit({ type: "response", id: command.id, command: command.type, success: true }); };
         if (phase === "set_session_name" && !gated) {
@@ -8324,7 +8208,7 @@ describe("015 explicit title connection consumer", () => {
           started.resolve();
         } else respond();
       });
-      p.setStats((command) => {
+      p.onCommand("get_session_stats", (command) => {
         const respond = () => { p.reply(command, { sessionFile: p.state.sessionFile, cost: 999, tokens: { input: 999 } }); };
         if (phase === "get_session_stats" && !gated) {
           gated = true;
@@ -8332,14 +8216,14 @@ describe("015 explicit title connection consumer", () => {
           started.resolve();
         } else respond();
       });
-      p.setState((command) => {
+      p.onCommand("get_state", (command) => {
         if (phase === "get_state" && !gated) {
           gated = true;
           release = () => { p.reply(command, p.state); };
           started.resolve();
         } else p.reply(command, p.state);
       });
-      p.setUpdate(async (notification) => {
+      p.host.update = async (notification) => {
         const holds = phase === "notification"
           ? notification.update.sessionUpdate === "session_info_update"
           : phase === "confirmation" && isRenameConfirmation(notification, "Verified explicit name");
@@ -8350,7 +8234,7 @@ describe("015 explicit title connection consumer", () => {
           await notificationGate.promise;
         }
         p.updates.push(notification);
-      });
+      };
       const before = p.received.length;
       const updatesBefore = p.updates.length;
       let finished = false;
@@ -8369,7 +8253,7 @@ describe("015 explicit title connection consumer", () => {
         const setter = p.received.slice(before).find((command) => command.type === "set_session_name");
         const unowned = unrelatedActivity(p.state.sessionId, String(setter?.id ?? "unowned-prompt"));
         p.emitBatch(unowned);
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await setImmediate();
         expect(finished).toBe(false);
         expect(p.usages).toEqual(accounting);
         expect(p.failures).toEqual([]);
@@ -8438,10 +8322,10 @@ describe("015 explicit title connection consumer", () => {
     "keeps $failure authoritative over unrelated outcomes and cancel=$cancel",
     async ({ failure, stage, invalidate, cancel }) => {
       const { p, directory, source, target } = await setup();
-      const started = deferred<void>();
+      const started = Promise.withResolvers<void>();
       let held: Record<string, unknown> | undefined;
       let gated = false;
-      p.setName((command) => {
+      p.onCommand("set_session_name", (command) => {
         if (failure === "setter-error") {
           p.emit({ type: "response", id: command.id, command: command.type, success: false, error: "PRIVATE-TITLE-DIAGNOSTIC" });
         } else {
@@ -8449,14 +8333,14 @@ describe("015 explicit title connection consumer", () => {
           p.emit({ type: "response", id: command.id, command: command.type, success: true });
         }
       });
-      p.setStats((command) => {
+      p.onCommand("get_session_stats", (command) => {
         if (stage === "stats" && !gated) {
           gated = true;
           held = command;
           started.resolve();
         } else p.reply(command, { sessionFile: p.state.sessionFile });
       });
-      p.setState((command) => {
+      p.onCommand("get_state", (command) => {
         if (stage === "state" && !gated) {
           gated = true;
           held = command;
@@ -8524,8 +8408,8 @@ describe("015 explicit title connection consumer", () => {
           p.emit({ type: "response", id: command.id, command: command.type, success: true, data: { ...p.state, sessionFile: source } });
           await expect(p.connection.prompt({ sessionId: source, prompt: [{ type: "text", text: "late A cannot restore" }] })).rejects.toThrow();
           p.state.sessionFile = source;
-          p.setState((query) => { p.reply(query, p.state); });
-          p.setStats((query) => { p.reply(query, { sessionFile: p.state.sessionFile }); });
+          p.onCommand("get_state", (query) => { p.reply(query, p.state); });
+          p.onCommand("get_session_stats", (query) => { p.reply(query, { sessionFile: p.state.sessionFile }); });
           const recovered = await p.connection.newSession({ cwd: directory, mcpServers: [] });
           expect(recovered.sessionId).toBe(source);
         }
@@ -8544,30 +8428,30 @@ describe("015 explicit title connection consumer", () => {
       const { p, source } = await setup();
       // Once the title is committed, a cancel only waits for the title and its confirmation to drain.
       const committed = phase === "notification" || phase === "confirmation";
-      const started = deferred<void>();
-      const notificationGate = deferred<void>();
+      const started = Promise.withResolvers<void>();
+      const notificationGate = Promise.withResolvers<void>();
       let release: (() => void) | undefined;
       let gated = false;
-      p.setName((command) => {
+      p.onCommand("set_session_name", (command) => {
         p.state.sessionName = String(command.name);
         const respond = () => { p.emit({ type: "response", id: command.id, command: command.type, success: true }); };
         if (phase === "set_session_name" && !gated) {
           gated = true; release = respond; started.resolve();
         } else respond();
       });
-      p.setStats((command) => {
+      p.onCommand("get_session_stats", (command) => {
         if (phase === "get_session_stats" && !gated) {
           gated = true;
           release = () => { p.reply(command, { sessionFile: p.state.sessionFile }); };
           started.resolve();
         } else p.reply(command, { sessionFile: p.state.sessionFile });
       });
-      p.setState((command) => {
+      p.onCommand("get_state", (command) => {
         if (phase === "get_state" && !gated) {
           gated = true; release = () => { p.reply(command, p.state); }; started.resolve();
         } else p.reply(command, p.state);
       });
-      p.setUpdate(async (notification) => {
+      p.host.update = async (notification) => {
         const holds = phase === "notification"
           ? notification.update.sessionUpdate === "session_info_update"
           : phase === "confirmation" && isRenameConfirmation(notification, "Local cancel boundary");
@@ -8576,7 +8460,7 @@ describe("015 explicit title connection consumer", () => {
           await notificationGate.promise;
         }
         p.updates.push(notification);
-      });
+      };
       const before = p.received.length;
       const pending = p.connection.prompt({
         sessionId: source, prompt: [{ type: "text", text: "/rename Local cancel boundary" }],
@@ -8596,7 +8480,7 @@ describe("015 explicit title connection consumer", () => {
         cancellation = p.connection.cancel({ sessionId: source });
         void cancellation.then(() => { cancelFinished = true; }, () => { cancelFinished = true; });
         p.emitBatch(unrelatedActivity(p.state.sessionId));
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await setImmediate();
         expect(finished).toBe(false);
         expect(cancelFinished).toBe(false);
         expect(p.received.slice(before).filter((command) => command.type === "abort" || command.type === "prompt")).toEqual([]);
@@ -8629,28 +8513,28 @@ describe("015 explicit title connection consumer", () => {
     "fails globally on EOF while title %s is held without waiting for an unrelated outcome",
     async (phase) => {
       const { p, source } = await setup();
-      const started = deferred<void>();
-      const notificationGate = deferred<void>();
+      const started = Promise.withResolvers<void>();
+      const notificationGate = Promise.withResolvers<void>();
       let held: Record<string, unknown> | undefined;
       let gated = false;
       let closed = false;
-      p.setName((command) => {
+      p.onCommand("set_session_name", (command) => {
         p.state.sessionName = String(command.name);
         if (phase === "set_session_name" && !gated) {
           gated = true; held = command; started.resolve();
         } else p.emit({ type: "response", id: command.id, command: command.type, success: true });
       });
-      p.setStats((command) => {
+      p.onCommand("get_session_stats", (command) => {
         if (phase === "get_session_stats" && !gated) {
           gated = true; held = command; started.resolve();
         } else p.reply(command, { sessionFile: p.state.sessionFile });
       });
-      p.setState((command) => {
+      p.onCommand("get_state", (command) => {
         if (phase === "get_state" && !gated) {
           gated = true; held = command; started.resolve();
         } else p.reply(command, p.state);
       });
-      p.setUpdate(async (notification) => {
+      p.host.update = async (notification) => {
         const holds = phase === "notification"
           ? notification.update.sessionUpdate === "session_info_update"
           : phase === "confirmation" && isRenameConfirmation(notification, "EOF cannot acknowledge me");
@@ -8658,7 +8542,7 @@ describe("015 explicit title connection consumer", () => {
           gated = true; started.resolve();
           await notificationGate.promise;
         }
-      });
+      };
       const pending = p.connection.prompt({
         sessionId: source, prompt: [{ type: "text", text: "/rename EOF cannot acknowledge me" }],
       });
@@ -8690,21 +8574,21 @@ describe("015 explicit title connection consumer", () => {
 
   it("does not confirm a rename when the connection fails right after the title is delivered", async () => {
     const { p, source } = await setup();
-    const titleHandled = deferred<void>();
-    p.setUpdate(async (notification) => {
+    const titleHandled = Promise.withResolvers<void>();
+    p.host.update = async (notification) => {
       p.updates.push(notification);
       if (notification.update.sessionUpdate !== "session_info_update") return;
       // Close inside the title handler and let the EOF land before it returns, so the failure precedes the confirmation send.
       p.close();
-      await new Promise<void>((resolve) => setImmediate(resolve));
+      await setImmediate();
       titleHandled.resolve();
-    });
+    };
     await expect(p.connection.prompt({
       sessionId: source, prompt: [{ type: "text", text: "/rename Delivered then lost" }],
     })).rejects.toThrow();
     // The prompt already failed on EOF; wait until the title send has returned and any wrongly sent confirmation would have arrived.
     await titleHandled.promise;
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    await setImmediate();
     expect(p.updates).toEqual([explicitTitle(source, "Delivered then lost")]);
     expect(p.failures).toHaveLength(1);
     expect(p.usages).toEqual([]);
@@ -8715,16 +8599,16 @@ describe("015 explicit title connection consumer", () => {
     async (failing) => {
       const { p, source } = await setup();
       const attempted: string[] = [];
-      p.setUpdate(async (notification) => {
+      p.host.update = async (notification) => {
         attempted.push(notification.update.sessionUpdate);
         if (notification.update.sessionUpdate === failing) throw new Error("synthetic rename output failure");
         p.updates.push(notification);
-      });
+      };
       await expect(p.connection.prompt({
         sessionId: source, prompt: [{ type: "text", text: "/rename Output cannot be delivered" }],
       })).rejects.toThrow();
       // A rejected title send never reaches the confirmation; a rejected confirmation leaves the title delivered.
-      await new Promise<void>((resolve) => setImmediate(resolve));
+      await setImmediate();
       expect(attempted).toEqual(
         failing === "session_info_update" ? ["session_info_update"] : ["session_info_update", "agent_message_chunk"],
       );
@@ -8750,26 +8634,17 @@ describe("015 explicit title connection consumer", () => {
 });
 
 describe("018 startup session model", () => {
-  const peers: Peer[] = [];
-  const directories: string[] = [];
   const operations = ["new", "load", "resume", "fork"] as const;
   type Operation = typeof operations[number];
 
-  afterEach(async () => {
-    for (const p of peers.splice(0)) p.close();
-    for (const directory of directories.splice(0)) await rm(directory, { recursive: true, force: true });
-  });
-
   async function setup(operation: Operation, booleanConfig = false) {
     const p = peer({ booleanConfig });
-    peers.push(p);
-    const directory = await mkdtemp(join(tmpdir(), "omp-startup-model-"));
-    directories.push(directory);
+    const directory = await temporaryDirectory("omp-startup-model-");
     const source = join(directory, "source.jsonl");
     const target = join(directory, "target.jsonl");
     await Promise.all([source, target].map((file) => writeFile(file, '{"type":"session"}\n')));
     p.state.sessionFile = operation === "fork" ? source : target;
-    p.setFork((command) => {
+    p.onCommand("fork", (command) => {
       p.state.sessionFile = target;
       p.reply(command, { cancelled: false });
     });
@@ -8801,7 +8676,7 @@ describe("018 startup session model", () => {
         p.state.planModeEnabled = c.message === "/plan on";
         p.reply(c, { agentInvoked: false });
       };
-      p.setPrompt(toggle);
+      p.onCommand("prompt", toggle);
       const choose = (value: boolean) => p.connection.setSessionConfigOption({
         sessionId: target, configId: "plan_mode", type: "boolean", value,
       });
@@ -8860,7 +8735,7 @@ describe("018 startup session model", () => {
 
     it("supports plan mode without a default model and discards it on session switch", async () => {
       const { p, start } = await fixture();
-      p.setState((c) => p.reply(c, { ...p.state, model: undefined }));
+      p.onCommand("get_state", (c) => p.reply(c, { ...p.state, model: undefined }));
       expect((await start(config(true))).configOptions).toMatchObject([{ id: "plan_mode", currentValue: true }]);
       delete p.state.planModeEnabled;
       p.state.sessionFile = join(tmpdir(), "next-plan-session.jsonl");
@@ -8874,7 +8749,7 @@ describe("018 startup session model", () => {
         p.state.model = { provider: "removed", id: "x", name: "Unavailable" };
         await expect(choose(true)).rejects.toThrow();
       } else {
-        p.setModels((c) => {
+        p.onCommand("get_available_models", (c) => {
           const models = p.state.model !== p.models[1] ? p.models : reason === "missing" ? [p.models[0]] :
             [...p.models, { provider: "other/family", id: "x", name: "Conflict" }];
           p.reply(c, { models });
@@ -8886,9 +8761,9 @@ describe("018 startup session model", () => {
 
     it("retains the full catalog until a native model becomes active", async () => {
       const { p, start, choose, target } = await fixture();
-      p.setState((c) => p.reply(c, { ...p.state, model: undefined }));
+      p.onCommand("get_state", (c) => p.reply(c, { ...p.state, model: undefined }));
       expect((await start()).configOptions).toMatchObject([{ id: "plan_mode" }]);
-      p.setState((c) => p.reply(c, p.state));
+      p.onCommand("get_state", (c) => p.reply(c, p.state));
       await p.connection.prompt({ sessionId: target, prompt: [{ type: "text", text: "/plan on" }] });
       expect(p.updates.at(-1)?.update).toMatchObject({ sessionUpdate: "config_option_update", configOptions: [
         { id: "model", currentValue: "fixture/model" }, { id: "plan_mode", currentValue: true },
@@ -8913,7 +8788,7 @@ describe("018 startup session model", () => {
         if (reason === "incomplete") Object.assign(p.state, { isStreaming: undefined });
         if (reason === "changed id") p.state.sessionId = "foreign";
         if (reason === "changed file") p.state.sessionFile = "other";
-        if (reason === "missing command on state") p.setState((c) => p.emit({ type: "response", id: c.id, success: true, data: p.state }));
+        if (reason === "missing command on state") p.onCommand("get_state", (c) => p.emit({ type: "response", id: c.id, success: true, data: p.state }));
         await expect(choose(true)).rejects.toThrow();
         expect(p.received.some((c) => c.type === "prompt")).toBe(false);
       },
@@ -8926,7 +8801,7 @@ describe("018 startup session model", () => {
           if (path === "setter") await start();
           let catalog = path === "setter";
           p.onCommand("get_available_commands", (c) => { catalog = true; p.reply(c, { commands: [command] }); });
-          p.setState((c) => {
+          p.onCommand("get_state", (c) => {
             if (!catalog || (path === "model" && p.state.model !== p.models[1])) return p.reply(c, p.state);
             p.emitBatch([{ type: "response", id: c.id, command: c.type, success: true, data: p.state }, { type }]);
           });
@@ -8945,7 +8820,7 @@ describe("018 startup session model", () => {
       "retires the connection after an uncertain command (%s)", async (reason) => {
         const { p, start, choose } = await fixture();
         await start();
-        p.setPrompt((c) => {
+        p.onCommand("prompt", (c) => {
           if (reason === "EOF") return p.close();
           p.state.planModeEnabled = reason !== "wrong mode";
           if (reason === "model changed") p.state.model = p.models[1];
@@ -8971,8 +8846,8 @@ describe("018 startup session model", () => {
     it("bounds a missing local ACK and blocks other commands until retirement", async () => {
       const { p, start, choose, target } = await fixture();
       await start();
-      const started = deferred<void>();
-      p.setPrompt(() => started.resolve());
+      const started = Promise.withResolvers<void>();
+      p.onCommand("prompt", () => started.resolve());
       vi.useFakeTimers();
       try {
         const pending = expect(choose(true)).rejects.toThrow();
@@ -8992,7 +8867,7 @@ describe("018 startup session model", () => {
       const prompt = (text: string) => p.connection.prompt({ sessionId: target, prompt: [{ type: "text", text }] });
       await prompt("/plan on");
       await prompt("/plan on");
-      p.setPrompt((c) => {
+      p.onCommand("prompt", (c) => {
         p.state.planModeEnabled = false;
         p.reply(c, { agentInvoked: true });
         p.emit({ type: "prompt_result", id: c.id, status: "completed", sessionSettled: true, agentInvoked: true });
@@ -9006,7 +8881,7 @@ describe("018 startup session model", () => {
     it.each(["setter", "slash"])("rejects a failed %s configuration notification", async (reason) => {
       const { p, start, choose, target } = await fixture();
       await start();
-      p.setUpdate(async () => { throw new Error("fixture"); });
+      p.host.update = async () => { throw new Error("fixture"); };
       await expect(reason === "setter" ? choose(true) :
         p.connection.prompt({ sessionId: target, prompt: [{ type: "text", text: "/plan on" }] })).rejects.toThrow();
       expect(p.failures).toHaveLength(1);
@@ -9014,7 +8889,7 @@ describe("018 startup session model", () => {
   });
 
   async function firstPrompt(p: Peer, sessionId: string, expectedModel: string) {
-    p.setPrompt((command) => {
+    p.onCommand("prompt", (command) => {
       const model = p.state.model;
       const messageId = `startup-${String(command.id)}`;
       p.reply(command);
@@ -9062,8 +8937,8 @@ describe("018 startup session model", () => {
   it.each(operations)("accepts %s startup model without a native default model", async (operation) => {
     const { p, target, start } = await setup(operation);
     let applied = false;
-    p.setState((command) => p.reply(command, { ...p.state, model: applied ? p.state.model : undefined }));
-    p.setModel((command) => {
+    p.onCommand("get_state", (command) => p.reply(command, { ...p.state, model: applied ? p.state.model : undefined }));
+    p.onCommand("set_model", (command) => {
       applied = true;
       p.state.model = p.models[1]!;
       p.reply(command, p.state.model);
@@ -9096,21 +8971,24 @@ describe("018 startup session model", () => {
     }
   });
 
+  it.for([
+    null, [], {}, { version: 2 }, { version: "1" },
+    { version: 1, modelId: "" }, { version: 1, modelId: " " }, { version: 1, modelId: false },
+    { version: 1, configOptionValues: [] }, { version: 1, configOptionValues: null },
+    { version: 1, configOptionValues: { model: "" } },
+    { version: 1, configOptionValues: { model: true } },
+    { version: 1, modelId: "other/family/x", configOptionValues: { model: false } },
+    { version: 1, configOptionValues: { thinking: "high" } },
+    { version: 1, modelId: "other/family/x", configOptionValues: { thinking: "high" } },
+  ])("rejects malformed sessionConfig %j", (sessionConfig) => {
+    expect(() => startupConfig({ _meta: { lody: { sessionConfig } } }, {})).toThrow("configuration is invalid");
+  });
+
   it.each(operations)("rejects malformed %s startup configuration before native session mutation", async (operation) => {
-    for (const config of [
-      null, [], {}, { version: 2 }, { version: "1" },
-      { version: 1, modelId: "" }, { version: 1, modelId: " " }, { version: 1, modelId: false },
-      { version: 1, configOptionValues: [] }, { version: 1, configOptionValues: null },
-      { version: 1, configOptionValues: { model: "" } },
-      { version: 1, configOptionValues: { model: true } },
-      { version: 1, modelId: "other/family/x", configOptionValues: { model: false } },
-      { version: 1, configOptionValues: { thinking: "high" } },
-      { version: 1, modelId: "other/family/x", configOptionValues: { thinking: "high" } },
-    ]) {
-      const { p, start } = await setup(operation);
-      await expect(start(config)).rejects.toThrow();
-      expect(p.received).toEqual([]);
-    }
+    const { p, start } = await setup(operation);
+    await expect(start({ version: 1, modelId: "other/family/x", configOptionValues: { thinking: "high" } }))
+      .rejects.toThrow("configuration is invalid");
+    expect(p.received).toEqual([]);
   });
 
   it.each(operations)("rejects unknown %s startup models without delivering a usable identity", async (operation) => {
@@ -9135,7 +9013,7 @@ describe("018 startup session model", () => {
     for (const failure of ["reject", "response", "model", "identity", "catalog", "eof"] as const) {
       const { p, target, start } = await setup(operation);
       if (failure === "catalog") p.models.push({ provider: "other/family", id: "x", name: "Ambiguous" });
-      p.setModel((command) => {
+      p.onCommand("set_model", (command) => {
         if (failure === "reject") {
           p.emit({ type: "response", id: command.id, command: command.type, success: false, error: "refused" });
         } else if (failure === "eof") {
@@ -9157,15 +9035,15 @@ describe("018 startup session model", () => {
 
   it.each(operations)("holds %s admission through startup model readback", async (operation) => {
     const { p, target, start } = await setup(operation);
-    const started = deferred<void>();
+    const started = Promise.withResolvers<void>();
     let held: Record<string, unknown> | undefined;
     let applied = false;
-    p.setModel((command) => {
+    p.onCommand("set_model", (command) => {
       applied = true;
       p.state.model = p.models[1]!;
       p.reply(command, p.state.model);
     });
-    p.setState((command) => {
+    p.onCommand("get_state", (command) => {
       if (applied) {
         held = command;
         started.resolve();

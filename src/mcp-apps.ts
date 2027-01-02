@@ -1,3 +1,4 @@
+import { isChildFrame } from "./frames.js";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { SessionNotification } from "@agentclientprotocol/sdk";
@@ -6,6 +7,7 @@ import type {
   LodyMcpAppToolCallMeta, LodyMcpAppToolCallRequest, LodyMcpAppToolCallResponse, LodyMcpCallToolResult,
 } from "acp-extension-core";
 import { z } from "zod";
+import { verifiedIdle } from "./state.js";
 import type { DialogHost } from "./dialogs.js";
 import type { OmpRpcTransport } from "./rpc-transport.js";
 import { descriptor, McpTransport, unavailable, wireSize, type McpRequest, type Server, type Tool } from "./mcp-transport.js";
@@ -42,10 +44,7 @@ const request = z.strictObject({
 const end = z.strictObject({
   ...scope, type: z.literal("tool_execution_end"), toolCallId: id, toolName: id, result: z.unknown(), isError: z.boolean(),
 });
-const selection = z.object({
-  sessionFile: file, sessionId: id, isStreaming: z.literal(false), isSettled: z.literal(true),
-  isCompacting: z.literal(false), hasPendingAsyncWork: z.literal(false), queuedMessageCount: z.literal(0),
-});
+const selection = verifiedIdle.extend({ sessionFile: file, sessionId: id });
 const registered = z.strictObject({ toolNames: z.array(id) });
 const text = z.object({
   type: z.literal("text"), text: z.string(),
@@ -302,7 +301,7 @@ export class OmpApps {
         }
       } else if (item && !item.finished && (frame.method === "select" || frame.approval === true)) {
         if (item.gate || item.ticket || !admitted || !matches(frame, item.owner) || typeof frame.id !== "string" ||
-          "parentToolCallId" in frame || "subagentId" in frame || "parentTaskId" in frame) this.revoke(item);
+          isChildFrame(frame)) this.revoke(item);
         else item.gate = { id: frame.id, allowed: false };
       }
       return;
