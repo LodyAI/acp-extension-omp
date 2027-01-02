@@ -739,7 +739,7 @@ describe.skipIf(process.platform === "win32")("Core title-marker archive over AC
 
   afterEach(() => { vi.unstubAllEnvs(); vi.useRealTimers(); });
 
-  async function fixture(problem = "") {
+  async function fixture(problem = "", version = "19.9.1") {
     const directory = await realpath(await mkdtemp(join(tmpdir(), "omp-archive-acp-")));
     tempDirectories.push(directory);
     const target = join(directory, name(targetId));
@@ -782,7 +782,7 @@ describe.skipIf(process.platform === "win32")("Core title-marker archive over AC
       });
       const greeting = line({
         nonce: problem === "nonce" ? "wrong" : options.env?.ACP_OMP_ARCHIVE_CHANNEL,
-        protocol: 1, version: problem === "version" ? "19.9.2" : "19.9.1",
+        protocol: 1, version,
         cwd: problem === "cwd" ? directory : process.cwd(),
         sessionFile: problem === "file" ? join(directory, "other", name(anchorId)) : anchor.sessionFile,
         sessionId: problem === "id" ? targetId : anchor.sessionId,
@@ -836,7 +836,18 @@ describe.skipIf(process.platform === "win32")("Core title-marker archive over AC
     } finally { await client.close(); }
   });
 
-  it.each(["missing", "nonce", "version", "cwd", "file", "id"])("does not advertise a bridge with a %s mismatch", async (problem) => {
+  it.each(["19.9.3", "19.9.2-beta.1", "19.9.20", "19.10.0"])("refuses an unverified archive version %s", async (version) => {
+    const { client, capability, target, writes } = await fixture("", version);
+    try {
+      expect(await capability()).toBeUndefined();
+      for (const method of [archive, undo]) {
+        await expect(client.request(method, parameter(target))).rejects.toMatchObject({ code: -32600 });
+      }
+      expect(writes).toEqual([]);
+    } finally { await client.close(); }
+  });
+
+  it.each(["missing", "nonce", "cwd", "file", "id"])("does not advertise a bridge with a %s mismatch", async (problem) => {
     const { client, capability, target, writes } = await fixture(problem);
     try {
       expect(await capability()).toBeUndefined();
@@ -845,8 +856,8 @@ describe.skipIf(process.platform === "win32")("Core title-marker archive over AC
     } finally { await client.close(); }
   });
 
-  it("uses only the exact cold identity, digest and action, never activating the target", async () => {
-    const { client, capability, target, commands, writes, state, log } = await fixture();
+  it.each(["19.9.0", "19.9.1", "19.9.2"])("uses only the verified cold identity, digest and action on %s", async (version) => {
+    const { client, capability, target, commands, writes, state, log } = await fixture("", version);
     try {
       await expect(client.request(archive, parameter(target))).rejects.toMatchObject({ code: -32600 });
       expect(await capability()).toEqual({ version: 1, mode: "title-marker" });

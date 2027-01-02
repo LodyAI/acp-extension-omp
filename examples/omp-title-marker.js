@@ -1,4 +1,4 @@
-// Optional OMP extension for local 19.9.0/19.9.1 profiles. Not part of the npm package.
+// Optional OMP extension for local 19.9.0/19.9.1/19.9.2 profiles. Not part of the npm package.
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs";
 import { Socket } from "node:net";
@@ -158,7 +158,7 @@ export default function titleMarker(pi) {
       socket.on("end", () => socket.destroy());
       const library = "@oh-my-pi/pi-coding-agent";
       const api = await import(library);
-      check(["19.9.0", "19.9.1"].includes(api.VERSION) && api.SESSION_TITLE_SLOT_BYTES === width &&
+      check(["19.9.0", "19.9.1", "19.9.2"].includes(api.VERSION) && api.SESSION_TITLE_SLOT_BYTES === width &&
         typeof api.FileSessionStorage?.prototype.claimSession === "function" &&
         typeof api.FileSessionStorage.prototype.updateSessionTitle === "function" &&
         typeof api.MemorySessionStorage?.prototype.updateSessionTitle === "function");
