@@ -28,7 +28,7 @@ Status: repository candidate; no production OMP version is declared supported ye
 | `sessionTitle` | 首轮可核实时生成标题，保留用户命名 | [#65](https://github.com/LodyAI/acp-extension-omp/pull/65) |
 | `worktreeProject` | POSIX 上核对同一 Git 项目和实际文件归属 | [#66](https://github.com/LodyAI/acp-extension-omp/pull/66) |
 | `mcpApps` | 双端协商及宿主 ACP 工具。支持加载、读资源、按原调用访问工具 | [#70](https://github.com/LodyAI/acp-extension-omp/pull/70) |
-| `sessionArchive` | 显式配对后使用原生标题标记归档和撤销，默认关闭 | [#74](https://github.com/LodyAI/acp-extension-omp/pull/74) |
+| `sessionArchive` | 显式配对后使用原生标题标记归档和撤销，默认关闭 | [#74](https://github.com/LodyAI/acp-extension-omp/pull/74)、[#78](https://github.com/LodyAI/acp-extension-omp/pull/78) |
 
 标准 ACP 及其他 Core 元数据另有单次审批和表单（[#54](https://github.com/LodyAI/acp-extension-omp/pull/54)、[#55](https://github.com/LodyAI/acp-extension-omp/pull/55)）、
 启动配置及布尔计划模式（[#67](https://github.com/LodyAI/acp-extension-omp/pull/67)）、回复阶段和运行提示（[#68](https://github.com/LodyAI/acp-extension-omp/pull/68)、[#69](https://github.com/LodyAI/acp-extension-omp/pull/69)）、
@@ -211,8 +211,13 @@ captured non-secret diagnostic metadata.
 仅协商 Core MCP Apps v1 的宿主收到 ACP 传输声明。需要当前无状态
 `mcp/message` 草案的宿主实现，以及能以精确身份确认 `set_host_tools` 与
 `host_tool_call` 生命周期的 OMP。旧的 `connectionId` 传输、原生 OMP 自带的
-MCP 目录和其他传输不在范围内。19.9.0 与 19.9.1 的开发验证使用合成 ACP 宿主，
-尚未验证 Lody 客户端的视图和服务策略。参见 [测试记录](TESTING.md)。
+MCP 目录和其他传输不在范围内。
+
+在 19.9.0、19.9.1、19.9.2 的默认审批配置下，`host_tool_call` 可以早于
+`tool_execution_start`。先到的请求最多等两秒，工具、身份和参数匹配后才向宿主
+申请本次授权。若先收到开始事件和原生审批请求，仍转交该请求并复用单次批准。
+两秒期限不限制用户审批。[三版复核](TESTING.md#mcp-apps-默认审批复核2027-01-02)
+使用合成 ACP 宿主，未验证 Lody 客户端的视图和服务策略。
 
 ## 可选的会话归档
 
