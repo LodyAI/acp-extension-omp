@@ -11,7 +11,7 @@ export const archiveRequest = z.strictObject({
 
 export type ArchiveAction = "archive" | "unarchive";
 const hello = z.strictObject({
-  protocol: z.literal(1), nonce: z.string(), version: z.enum(["19.9.0", "19.9.1"]),
+  protocol: z.literal(1), nonce: z.string(), version: z.enum(["19.9.0", "19.9.1", "19.9.2"]),
   cwd: z.string(), sessionFile: archiveRequest.shape.sessionId, sessionId: z.string(),
 }).refine(({ sessionFile, sessionId }) => defaultSessionName.exec(basename(sessionFile))?.[1] === sessionId);
 const reply = z.strictObject({ id: z.string(), action: z.string(), name: z.string(), ok: z.boolean() });

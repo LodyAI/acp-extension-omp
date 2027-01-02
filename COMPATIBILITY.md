@@ -54,7 +54,7 @@ Status: repository candidate; no production OMP version is declared supported ye
 | 18.18.0 | 历史，原 Previous stable 目标（2026-11-09） | 同一 V1 套件 | [官方发布](https://github.com/can1357/oh-my-pi/releases/tag/v18.18.0)，2026-11-07T01:49:16Z 发布，非 draft/prerelease。官方 `omp-darwin-arm64` 资产：220,479,632 字节，SHA-256 `0adae2a341a1e6840b00c96ce0b1c9d2e0257b1ea6782e4302e17b717a6ffb0a`。未安装、未测试；该历史回归行保持不完整 |
 | 18.20.2 | 历史证据，原 Latest stable 目标（2026-11-15） | 同一 V1 套件及 schema/behavior 差异核对 | 截至 2026-11-15 为 18.20.2（[官方发布](https://github.com/can1357/oh-my-pi/releases/tag/v18.20.2)，2026-11-14T20:08:51Z 发布，非 draft/prerelease）。Homebrew 字节与官方 `omp-darwin-arm64` 一致：224,277,648 字节，SHA-256 `e2de0974ce581bfcf2044ea795c712fa240fdf8304f7bdb4b3d81b154d2b57fc`。提交 `d6362de` 的干净导出经独立安装的 npm 归档在 macOS arm64 / Node 26.13.0 上通过 smoke、contract 和 `scripts/capability-probe.mjs`；18.18.1→18.20.2 只做了 RPC 合同文件子集的静态比对，尚无独立 reviewer 核对。源码身份和证据边界见 `TESTING.md` 的 18.20.2 记录。不是干净 tag 或完整平台矩阵 |
 | 18.20.1 | 历史证据，原 Previous stable 目标（2026-11-15） | 同一 V1 套件 | 截至 2026-11-15 为 18.20.1（[官方发布](https://github.com/can1357/oh-my-pi/releases/tag/v18.20.1)，2026-11-14T17:29:17Z 发布，非 draft/prerelease）。官方 `omp-darwin-arm64` 资产：224,046,224 字节，SHA-256 `2a080bfd790309001ea001140382a5850be284e984c2f8678a81a41a37e77490`。官方资产下载到隔离目录并核对摘要后，同一提交 `d6362de` 的归档在 macOS arm64 / Node 26.13.0 上通过 smoke、contract 和能力探针；见 `TESTING.md`。其他平台未验证 |
-| [19.9.2](https://github.com/can1357/oh-my-pi/releases/tag/v19.9.2) | Latest stable 开发验证（2027-01-02） | 同一 V1 套件及独立能力探针 | macOS arm64 上 smoke、contract 和跨进程分叉探针通过。未验证可选归档，尚未完成发布验收。见[复核记录](TESTING.md#跨进程分叉交付前复核2027-01-02) |
+| [19.9.2](https://github.com/can1357/oh-my-pi/releases/tag/v19.9.2) | Latest stable 开发验证（2027-01-02） | 同一 V1 套件及独立能力探针 | macOS arm64 上 smoke、contract 和跨进程分叉探针通过。[可选归档](TESTING.md#可选归档复核2027-01-02)通过，尚未完成发布验收。见[分叉记录](TESTING.md#跨进程分叉交付前复核2027-01-02) |
 | [19.9.1](https://github.com/can1357/oh-my-pi/releases/tag/v19.9.1) | Previous stable 开发验证（2027-01-02） | 同一 V1 套件及独立能力探针 | macOS arm64 上 smoke、contract 和跨进程分叉探针通过。见[复核记录](TESTING.md#跨进程分叉交付前复核2027-01-02) |
 | [19.9.0](https://github.com/can1357/oh-my-pi/releases/tag/v19.9.0) | 历史版本复核（2027-01-02） | 同一 V1 套件及独立能力探针 | 同上 |
 | Unknown/future | Probe only | Base RPC schema and each optional primitive | Do not infer compatibility from a higher version number |
@@ -217,7 +217,8 @@ MCP 目录和其他传输不在范围内。19.9.0 与 19.9.1 的开发验证使�
 ## 可选的会话归档
 
 普通 RPC 的 `set_session_name` 作用于当前会话，不能单独满足 Core 归档约定。
-仅限显式配对的 19.9.0、19.9.1，要求 POSIX 匿名双向管道、同一 profile 和项目、
+仅限[实测配对](TESTING.md#可选归档复核2027-01-02)的 19.9.0、19.9.1、19.9.2。
+须显式启用，要求 POSIX 匿名双向管道、同一 profile 和项目、
 冷读可验证的本地 v3 文件、256 字节原生标题槽以及可取得的原生写租约。
 只接受规范的单链接普通文件，限制 32 MiB。已有标题及元数据和标记必须完整放得下。
 

@@ -90,9 +90,10 @@ OMP profile，只读公开的 v3 日志，不切换会话。支持用户文字�
 普通 `session/load` 的既有行为不变。
 
 归档默认关闭。需要标题标记时，须自行审核仓库中的
-[`examples/omp-title-marker.js`](https://github.com/LodyAI/acp-extension-omp/blob/feat/omp-session-archive/examples/omp-title-marker.js)，
+[`examples/omp-title-marker.js`](https://github.com/LodyAI/acp-extension-omp/blob/f501eb88ad762235b8a0af2e8f24d3e668164b50/examples/omp-title-marker.js)，
 将它单独放入所选 OMP profile 的 `agent/extensions/`，并仅为归档适配器进程设置
-`ACP_OMP_ARCHIVE=1`。参考扩展不随 npm 包分发，适配器不会安装或启用它。
+`ACP_OMP_ARCHIVE=1`。升级到 OMP 19.9.2 时，适配器和参考扩展都须更新到支持此版本的修订。
+参考扩展不随 npm 包分发，适配器不会安装或启用它。
 该设置会在初始化时按进程的工作目录提前启动 OMP。只有同一目录、原生身份和版本
 都核对成功后，才返回 `sessionArchive: { version: 1, mode: "title-marker" }`。
 
