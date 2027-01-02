@@ -663,6 +663,22 @@ TypeScript 驱动解析了当前组合的 14 项默认能力，并验证回放�
 文件列表和源摘要未变。同一连接随后只读历史，带 `worktreeProject` 和最新切点分叉。
 核对原生父 ID、全部复制记录和独立续聊。无真实跨平台、生产模型或发布验收结论。
 
+### 跨进程分叉交付前复核（2027-01-02）
+
+对 [适配器 `9a99d83`](https://github.com/LodyAI/acp-extension-omp/commit/9a99d83a3d07b72f67307f57c5c62384163d9137)
+的干净导出运行 `npm run check`，1,410 项通过。macOS 27.2.1 arm64、Node 24.22.1、
+npm 11.19.1、Core 0.4.0。两次干净构建的 dist 清单和包字节一致。该提交的测试包
+131,476 字节，SHA-256 为 `85e034cc3221726abebce3aac45cb0d07d07b67495057ecf94b40c40d4657d50`。
+官方 19.9.2 的 `omp-darwin-arm64` 为 368,237,632 字节，SHA-256 为
+`59b9fa34f8226dadb83f6989748abc6f0e63dd96e2fced63c958f6a0270ccc65`。19.9.1、19.9.0 的摘要见上表。
+
+仅安装生产依赖，沿用上节的临时 HOME、profile 和本机模型设置。三版均通过 smoke、
+contract、未修改的独立能力探针及含图切点复测。补充夹具在分叉时同时切换模型并打开
+计划模式，读回两项配置，启动期间没有模型请求，分支首轮实际使用所选模型。
+另以 `stock-probe` 在 19.9.2、19.9.1 重跑原版 RPC 对照，仍有确认早于写入等
+六项反例，均为 `blocked`（退出码 2）。继续使用 ACP v1。未在 19.9.2 重跑整合验证的
+全部补充场景或 Lody 客户端测试。
+
 ## Remaining gates
 
 The OMP 18.2.8 baseline real contract passed on macOS arm64 / Node 22.22.3
