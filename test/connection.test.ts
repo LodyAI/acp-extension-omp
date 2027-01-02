@@ -391,7 +391,80 @@ describe("OMP RPC connection", () => {
       expect(f.p.failures.length).toBe(problem === "registration reuse" ? 0 : 1);
     });
 
-    it.each(["early", "child", "other file", "wrong start", "duplicate", "wrong owner", "wrong alias", "wrong args",
+    it("pairs a host request with its later start without preauthorizing or double dispatching", async () => {
+      vi.useFakeTimers();
+      try {
+        const f = fixture();
+        await f.open();
+        let later!: Frame;
+        const work = f.turn((start, call) => { later = start; return [call]; });
+        await vi.advanceTimersByTimeAsync(1_999);
+        expect(f.results).toEqual([]);
+        expect(f.approvals).toEqual([]);
+        expect(f.sent.map((v) => v.method)).toEqual(["tools/list"]);
+        await expect(f.app().load(f.scope)).rejects.toThrow("unavailable");
+        f.p.emit(later);
+        await work;
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(f.approvals).toMatchObject([{ toolCall: { toolCallId: "call", rawInput: args } }]);
+        expect(f.invocations()).toMatchObject([{ serverId: alpha.serverId, params: { name: "show", arguments: args } }]);
+        expect(f.results).toMatchObject([{ id: "ticket-0", isError: false }]);
+        await expect(f.app().load(f.scope)).resolves.toMatchObject({ toolInput: args, toolResult: done });
+      } finally { vi.useRealTimers(); }
+    });
+
+    it.each(["timeout", "native cancel", "prompt cancel", "settled"] as const)(
+      "retires an unmatched host request on %s and rejects a replay", async (reason) => {
+        vi.useFakeTimers();
+        try {
+          const f = fixture();
+          await f.open();
+          let later!: Frame;
+          const work = f.turn((start, call) => { later = start; return [call]; });
+          await vi.advanceTimersByTimeAsync(0);
+          const prompt = f.p.received.find((v) => v.type === "prompt")!;
+          if (reason === "timeout") await vi.advanceTimersByTimeAsync(2_000);
+          else if (reason === "prompt cancel") await f.p.connection.cancel({ sessionId: f.scope.sessionId });
+          else {
+            if (reason === "native cancel") f.p.emit({ type: "host_tool_cancel", id: "stop", targetId: "ticket-0" });
+            f.p.emit({ type: "prompt_result", id: prompt.id, agentInvoked: true, status: "completed", sessionSettled: true });
+          }
+          await work;
+          await vi.advanceTimersByTimeAsync(2_000);
+          if (reason === "timeout") expect(f.results).toMatchObject([{ id: "ticket-0", isError: true }]);
+          else expect(f.results).toEqual([]);
+          await f.turn((_, call) => [later, { ...call, id: "other-ticket" }]);
+          expect(f.results.at(-1)).toMatchObject({ id: "other-ticket", isError: true });
+          expect(f.approvals).toEqual([]);
+          expect(f.invocations()).toEqual([]);
+          await expect(f.app().load(f.scope)).rejects.toThrow("unavailable");
+        } finally { vi.useRealTimers(); }
+      });
+
+    it.each(["child", "foreign", "wrong alias", "arguments", "approval conflict", "ended", "second start"] as const)(
+      "rejects an early host request followed by %s", async (cause) => {
+        const f = fixture();
+        await f.open();
+        f.p.onCommand("extension_ui_response", () => {});
+        await f.turn((start, call) => {
+          switch (cause) {
+            case "child": return [call, { ...start, parentToolCallId: "other" }];
+            case "foreign": return [call, { ...start, sessionId: "other" }];
+            case "wrong alias": return [call, { ...start, toolName: "unknown" }];
+            case "arguments": return [call, { ...start, args: { value: 2 } }];
+            case "approval conflict": return [call, { type: "extension_ui_request", id: "ask", approval: true,
+              method: "select", toolCallId: "call", title: "Approve?", options: ["Approve Once", "Deny"] }, start];
+            case "ended": return [call, { ...start, type: "tool_execution_end", result: {}, isError: true }, start];
+            case "second start": return [call, start, start];
+          }
+        });
+        expect(f.results).toMatchObject([{ id: "ticket-0", isError: true }]);
+        if (cause !== "second start") expect(f.approvals).toEqual([]);
+        expect(f.invocations()).toEqual([]);
+        await expect(f.app().load(f.scope)).rejects.toThrow("unavailable");
+      });
+
+    it.each(["child", "other file", "wrong start", "duplicate", "wrong owner", "wrong alias", "wrong args",
       "unapproved", "retracted", "after end", "denied", "changed descriptor", "backend error", "missing result"] as const)(
       "never exposes an app result for %s", async (problem) => {
         let first = true;
@@ -414,7 +487,6 @@ describe("OMP RPC connection", () => {
           const ask = { type: "extension_ui_request", id: "gate", method: "select", title: "Confirm",
             toolCallId: "call", approval: true, options: ["Approve", "Deny"] };
           switch (problem) {
-            case "early": return [call];
             case "child": return [{ ...start, parentToolCallId: "outer" }, call];
             case "other file": return [{ ...start, sessionFile: "/other.jsonl" }, call];
             case "wrong start": return [{ ...start, toolName: "other" }, call];

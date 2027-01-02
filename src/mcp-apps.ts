@@ -23,6 +23,7 @@ type Invocation = {
   controller: AbortController;
   gate?: { id: string; allowed: boolean };
   ticket?: string;
+  waitingForStart?: NodeJS.Timeout;
   answered?: boolean;
   announced?: boolean;
   result?: LodyMcpCallToolResult;
@@ -164,7 +165,10 @@ export class OmpApps {
   retire(): void {
     this.owner?.controller.abort();
     this.owner = undefined;
-    for (const item of this.calls.values()) item.controller.abort();
+    for (const item of this.calls.values()) {
+      clearTimeout(item.waitingForStart);
+      item.controller.abort();
+    }
     this.calls.clear();
     this.bytes = 0;
   }
@@ -199,6 +203,7 @@ export class OmpApps {
 
   private revoke(item: Invocation, reply = true): void {
     if (this.calls.get(item.scope.toolCallId) !== item) return;
+    clearTimeout(item.waitingForStart);
     this.calls.delete(item.scope.toolCallId);
     item.controller.abort();
     this.bytes -= item.bytes;
@@ -227,6 +232,42 @@ export class OmpApps {
     if (item?.gate?.id === uiId && !item.ticket && this.active(item)) item.gate.allowed = allowed;
   }
 
+  // OMP can issue a ticket before broadcasting the start, or ask for native
+  // approval after the start and only then issue a ticket. Neither frame alone
+  // authorizes execution. Retain both in the same bounded invocation table.
+  private pair(frame: Frame, admitted: boolean, item: Invocation | undefined, ticket?: string): boolean {
+    const owner = this.owner;
+    if (!owner || !admitted || !matches(frame, owner)) return false;
+    const value = ticket ? request.safeParse(frame).data : start.safeParse(frame).data;
+    if (!value) return false;
+    const route = owner.routes.get(value.toolName);
+    const input = value.type === "host_tool_call" ? value.arguments : value.args;
+    if (!route || !isDeepStrictEqual(input, ticket ? frame.arguments : frame.args)) return false;
+    if (!item) {
+      const bytes = wireSize(input);
+      if (bytes > 256 * 1024 || !this.reserve(bytes, 1)) return false;
+      const pending: Invocation = {
+        owner, route, args: input, scope: { sessionId: owner.sessionFile, toolCallId: value.toolCallId },
+        controller: new AbortController(), bytes, ticket,
+      };
+      this.bytes += bytes;
+      this.calls.set(value.toolCallId, pending);
+      if (ticket) pending.waitingForStart = setTimeout(() => this.revoke(pending), 2_000);
+      return true;
+    }
+    if (!this.active(item) || item.route !== route || !isDeepStrictEqual(input, item.args)) return false;
+    if (ticket) {
+      if (item.ticket || (item.gate && !item.gate.allowed)) return false;
+      item.ticket = ticket;
+    } else {
+      if (!item.waitingForStart || !item.ticket) return false;
+      clearTimeout(item.waitingForStart);
+      item.waitingForStart = undefined;
+    }
+    void this.execute(item, item.ticket);
+    return true;
+  }
+
   observe(frame: Frame, admitted: boolean): void {
     if (frame.type === "agent_start" || frame.type === "tool_execution_start" ||
       frame.type === "manual_compaction_start" || frame.type === "auto_compaction_start") {
@@ -236,23 +277,23 @@ export class OmpApps {
     const owner = this.owner;
     const key = typeof frame.toolCallId === "string" ? frame.toolCallId : undefined;
     const item = key ? this.calls.get(key) : undefined;
-    if (key && !item && (frame.type === "tool_execution_end" || frame.type === "host_tool_call") &&
-      this.seen.size < 32_768 && id.safeParse(key).success) this.seen.add(key);
-    if (frame.type === "tool_execution_start" && key) {
+    if (frame.type === "tool_execution_start" || frame.type === "host_tool_call" || frame.type === "tool_execution_end") {
       // Never evict a tombstone and later assign an old view ID to a different invocation.
-      const reused = this.seen.has(key) || this.seen.size >= 32_768 || !id.safeParse(key).success;
-      if (!reused) this.seen.add(key);
-      if (item) this.revoke(item);
-      if (!owner || reused || !admitted || !matches(frame, owner)) return;
-      const value = start.safeParse(frame).data;
-      const route = value && owner.routes.get(value.toolName);
-      if (!value || !route || !isDeepStrictEqual(value.args, frame.args)) return;
-      const bytes = wireSize(value.args);
-      if (bytes > 256 * 1024 || !this.reserve(bytes, 1)) return;
-      this.bytes += bytes;
-      this.calls.set(key, { owner, route, args: value.args, scope: { sessionId: owner.sessionFile, toolCallId: key },
-        controller: new AbortController(), bytes });
-      return;
+      const fresh = key && !this.seen.has(key) && this.seen.size < 32_768 && id.safeParse(key).success;
+      if (fresh) this.seen.add(key);
+      if (frame.type !== "tool_execution_end") {
+        let ticket: string | undefined;
+        if (frame.type === "host_tool_call") {
+          ticket = id.safeParse(frame.id).data;
+          if (!ticket || this.tickets.has(ticket) || this.tickets.size >= 32_768) { this.rpc.close(); return; }
+          this.tickets.add(ticket);
+        }
+        if ((!fresh && !item) || !this.pair(frame, admitted, item, ticket)) {
+          if (item && (!ticket || !item.finished)) this.revoke(item);
+          if (ticket) this.answer(ticket);
+        }
+        return;
+      }
     }
     if (frame.type === "extension_ui_request") {
       if (frame.method === "cancel") {
@@ -272,22 +313,6 @@ export class OmpApps {
       for (const pending of this.calls.values()) {
         if (pending.ticket && pending.ticket === frame.targetId && !pending.finished) this.revoke(pending, false);
       }
-      return;
-    }
-    if (frame.type === "host_tool_call") {
-      const ticket = id.safeParse(frame.id).data;
-      if (!ticket || this.tickets.has(ticket) || this.tickets.size >= 32_768) { this.rpc.close(); return; }
-      this.tickets.add(ticket);
-      const value = request.safeParse(frame).data;
-      if (!value || !owner || !admitted || !matches(frame, owner) || !item || item.ticket ||
-        !this.active(item) || owner.routes.get(value.toolName) !== item.route ||
-        !isDeepStrictEqual(frame.arguments, item.args) || (item.gate && !item.gate.allowed)) {
-        if (item && !item.finished) this.revoke(item);
-        this.answer(ticket);
-        return;
-      }
-      item.ticket = ticket;
-      void this.execute(item, ticket);
       return;
     }
     if (frame.type === "tool_execution_end" && item && !item.finished) {
