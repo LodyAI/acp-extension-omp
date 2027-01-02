@@ -679,6 +679,22 @@ contract、未修改的独立能力探针及含图切点复测。补充夹具在
 六项反例，均为 `blocked`（退出码 2）。继续使用 ACP v1。未在 19.9.2 重跑整合验证的
 全部补充场景或 Lody 客户端测试。
 
+### 可选归档复核（2027-01-02）
+
+从 [`f501eb8`](https://github.com/LodyAI/acp-extension-omp/commit/f501eb88ad762235b8a0af2e8f24d3e668164b50)
+干净导出，在 macOS 27.2.1 arm64、Node 24.22.1、npm 11.19.1、Core 0.4.0 上通过
+`npm run check`（1,415 项）。两次干净构建的 dist 清单和包字节一致。该提交的测试包
+132,016 字节，SHA-256 为 `8fcebb5a15c850c954ba3548ecd70b256575a023f71b6f71c77d136bdd2b7a38`。
+只安装生产依赖，包内不含参考扩展或探针。三版官方 macOS arm64 可执行文件的摘要见上文。
+
+每个用例使用临时 HOME，模型请求只发到本机合成端点。19.9.0、19.9.1、19.9.2 均通过
+原 smoke（`lody-smoke-<pid>`）、contract（`contract`）、独立能力探针和归档探针（各自的
+`probe`）。从源码运行 `node scripts/archive-probe.mjs /absolute/dist/index.js /absolute/omp`，
+仅为临时 profile 复制示例。单开环境变量或单放示例都不宣告归档。双端配对并协商
+MCP Apps v1 后核对全部 16 个能力。持有写租约及标题空间不足时均拒写。无标题和中文标题
+跨连接重复归档、撤销不重写，撤销后文件逐字节还原。每版只有创建三个测试会话的三次
+模型请求。未测试实际磁盘故障、其他平台或生产模型。
+
 ## Remaining gates
 
 The OMP 18.2.8 baseline real contract passed on macOS arm64 / Node 22.22.3
