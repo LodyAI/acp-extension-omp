@@ -1,77 +1,26 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import type * as acp from "@agentclientprotocol/sdk";
-import type { SessionUsageUpdate } from "acp-extension-core";
-import { OmpRpcConnection } from "../src/connection.js";
+import { describe, expect, it } from "vitest";
+import { rpcPeer, temporaryDirectory } from "./fixtures.js";
 
 type Frame = Record<string, unknown>;
 type Operation = "new" | "load" | "resume";
+type Peer = ReturnType<typeof preparationPeer>;
 
-type Peer = {
-  connection: OmpRpcConnection;
-  state: { sessionFile: string; sessionId: string };
-  received: Frame[];
-  updates: acp.SessionNotification[];
-  usages: SessionUsageUpdate[];
-  failures: Error[];
-  emit(frame: Frame): void;
-  reply(command: Frame, data?: unknown): void;
-  setState(handler: (command: Frame) => void): void;
-  restoreState(): void;
-  close(): void;
-};
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((res) => { resolve = res; });
-  return { promise, resolve };
-}
-
-function preparationPeer(): Peer {
-  let output!: ReadableStreamDefaultController<Uint8Array>;
-  let closed = false;
-  const received: Frame[] = [];
-  const updates: acp.SessionNotification[] = [];
-  const usages: SessionUsageUpdate[] = [];
-  const failures: Error[] = [];
-  const state = { sessionFile: join(tmpdir(), "previous-preparation.jsonl"), sessionId: "native-preparation" };
-  const emit = (frame: Frame) => output.enqueue(new TextEncoder().encode(`${JSON.stringify(frame)}\n`));
-  const reply = (command: Frame, data: unknown = {}) => emit({
-    type: "response", id: command.id, command: command.type, success: true, data,
-  });
-  let readState = (command: Frame) => reply(command, state);
+function preparationPeer() {
+  const p = rpcPeer({ sessionFile: join(tmpdir(), "previous-preparation.jsonl"), sessionId: "native-preparation" });
   let promptSequence = 0;
-  const connection = new OmpRpcConnection({
-    readable: new ReadableStream<Uint8Array>({ start(controller) { output = controller; } }),
-    writable: new WritableStream<Uint8Array>({
-      write(bytes) {
-        const command = JSON.parse(new TextDecoder().decode(bytes)) as Frame;
-        received.push(command);
-        if (command.type === "get_state") readState(command);
-        else if (command.type === "get_available_models") reply(command, { models: [] });
-        else if (command.type === "prompt") {
-          reply(command);
-          emit({ type: "message_end", messageId: `prep-${++promptSequence}`, message: {
-            role: "assistant", provider: "fixture", model: "prep-model",
-            usage: { input: 3, output: 2, cacheRead: 0, cacheWrite: 0 },
-          } });
-          emit({ type: "prompt_result", id: command.id, status: "completed", sessionSettled: true });
-        } else if (command.type === "new_session" || command.type === "switch_session") reply(command, { cancelled: false });
-        else throw new Error(`Unexpected command: ${String(command.type)}`);
-      },
-    }),
-  }, {
-    update: async (value) => { updates.push(value); },
-    usage: (value) => { usages.push(value); },
-    failure: (error) => { failures.push(error); },
+  p.onCommand("get_available_models", (command) => p.reply(command, { models: [] }));
+  p.onCommand("prompt", (command) => {
+    p.reply(command);
+    p.emit({ type: "message_end", messageId: "prep-" + ++promptSequence, message: {
+      role: "assistant", provider: "fixture", model: "prep-model",
+      usage: { input: 3, output: 2, cacheRead: 0, cacheWrite: 0 },
+    } });
+    p.emit({ type: "prompt_result", id: command.id, status: "completed", sessionSettled: true });
   });
-  return {
-    connection, state, received, updates, usages, failures, emit, reply,
-    setState(handler: (command: Frame) => void) { readState = handler; },
-    restoreState() { readState = (command) => reply(command, state); },
-    close() { if (!closed) { closed = true; output.close(); } },
-  };
+  return p;
 }
 
 function change(p: Peer, operation: Operation, target: string) {
@@ -93,17 +42,9 @@ function stale(p: Peer) {
 const operations = ["new", "load", "resume"] as const;
 
 describe("OMP session preparation", () => {
-  const peers: Peer[] = [];
-  const directories: string[] = [];
-  afterEach(async () => {
-    for (const p of peers.splice(0)) p.close();
-    for (const directory of directories.splice(0)) await rm(directory, { recursive: true, force: true });
-  });
   async function setup() {
     const p = preparationPeer();
-    peers.push(p);
-    const directory = await mkdtemp(join(tmpdir(), "omp-prepare-"));
-    directories.push(directory);
+    const directory = await temporaryDirectory("omp-prepare-");
     const target = join(directory, "target.jsonl");
     await writeFile(target, '{"type":"session"}\n');
     const previous = await p.connection.newSession({ cwd: directory, mcpServers: [] });
@@ -113,7 +54,6 @@ describe("OMP session preparation", () => {
 
   it("keeps a real model-free state and an empty catalog free of invented model configuration", async () => {
     const p = preparationPeer();
-    peers.push(p);
     const session = await p.connection.newSession({ cwd: "/work", mcpServers: [] });
     expect(session.sessionId).toBe(p.state.sessionFile);
     expect(session.configOptions).toEqual([]);
@@ -127,7 +67,7 @@ describe("OMP session preparation", () => {
       const { p, target, previous } = await setup();
       const before = p.received.length;
       const oldScope = p.usages[0]?._meta?.lody?.usageScopeId;
-      p.setState((command) => {
+      p.onCommand("get_state", (command) => {
         stale(p);
         if (failure === "rejected") p.emit({ type: "response", id: command.id, command: "get_state", success: false });
         else p.reply(command, failure === "missing" ? { sessionId: "unusable-native" } : { sessionFile: "", sessionId: "unusable-native" });
@@ -140,7 +80,7 @@ describe("OMP session preparation", () => {
       ]);
       expect(p.updates).toEqual([]);
       expect(p.usages).toHaveLength(1);
-      p.restoreState();
+      p.onCommand("get_state", (command) => p.reply(command, p.state));
       p.state.sessionFile = target;
       // Exercise each public recovery operation, not only newSession.
       await change(p, operation, target);
@@ -180,7 +120,7 @@ describe("OMP session preparation", () => {
   it.each(["load", "resume"] as const)("fails %s on EOF after switch ACK without admitting fallback work", async (operation) => {
     const { p, target, previous } = await setup();
     const before = p.received.length;
-    p.setState(() => p.close());
+    p.onCommand("get_state", () => p.close());
     await expect(change(p, operation, target)).rejects.toThrow("stream closed");
     await expect(prompt(p, previous.sessionId)).rejects.toThrow("identity");
     await expect(change(p, "new", target)).rejects.toThrow("stream closed");
@@ -194,9 +134,9 @@ describe("OMP session preparation", () => {
     "blocks $second while $first is waiting for get_state, then releases admission",
     async ({ first, second }) => {
       const { p, target, previous } = await setup();
-      const prepared = deferred<Frame>();
+      const prepared = Promise.withResolvers<Frame>();
       let initialRead = true;
-      p.setState((command) => {
+      p.onCommand("get_state", (command) => {
         if (initialRead) {
           initialRead = false;
           prepared.resolve(command);
@@ -218,7 +158,7 @@ describe("OMP session preparation", () => {
       expect(p.usages).toHaveLength(1);
       await expect(prompt(p, previous.sessionId)).rejects.toThrow("identity");
       await expect(prompt(p, target)).resolves.toEqual({ stopReason: "end_turn" });
-      p.restoreState();
+      p.onCommand("get_state", (command) => p.reply(command, p.state));
       await change(p, second, target);
       await expect(prompt(p, target)).resolves.toEqual({ stopReason: "end_turn" });
       expect(p.usages.map((value) => value.modelUsage?.["fixture/prep-model"]?.inputTokens)).toEqual([3, 3, 3]);

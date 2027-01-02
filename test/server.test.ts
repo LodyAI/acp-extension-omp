@@ -1,6 +1,7 @@
+import { setImmediate } from "node:timers/promises";
 import type * as NodeFS from "node:fs";
 import { createHash } from "node:crypto";
-import { chmod, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, copyFile, readFile, realpath, writeFile } from "node:fs/promises";
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { constants, tmpdir } from "node:os";
@@ -17,6 +18,7 @@ import packageJson from "../package.json" with { type: "json" };
 import commonLody from "../scripts/expected-lody-capabilities.json" with { type: "json" };
 import { ArchiveChannel } from "../src/archive.js";
 import { closeOnSignals, serve } from "../src/server.js";
+import { temporaryDirectory } from "./fixtures.js";
 
 const expectedLody = process.platform === "win32" ? commonLody : { ...commonLody, worktreeProject: { version: 1 } };
 
@@ -44,7 +46,6 @@ type SyntheticSpawn = (command: string, args: readonly string[], options: SpawnO
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
-const tempDirectories: string[] = [];
 
 // Every wait names its bound: a forced close needs two real 1s grace periods (SIGTERM, then SIGKILL).
 const RPC_TIMEOUT_MS = 3_000;
@@ -70,11 +71,10 @@ function processExists(pid: number): boolean {
   }
 }
 
-function restorePath(value: string | undefined): void {
-  if (value === undefined) delete process.env.PATH;
-  else process.env.PATH = value;
+async function readCommands(directory: string): Promise<Record<string, unknown>[]> {
+  const log = await readFile(join(directory, "rpc-commands.jsonl"), "utf8");
+  return log.trim().split("\n").map((line) => JSON.parse(line));
 }
-
 
 type ForkCase = "success" | "source-missing" | "source-empty" | "wrong-source" | "cancelled" | "busy"
   | "invalid-fork" | "same-file" | "missing-file" | "empty-file" | "missing-identity" | "empty-identity" | "state-failure"
@@ -95,10 +95,10 @@ async function fakeOmp(
   forkCase: ForkCase = "success",
   modelCase: ModelCase = "success",
 ) {
-  const directory = await mkdtemp(join(tmpdir(), "acp-extension-omp-test-"));
-  tempDirectories.push(directory);
+  const directory = await temporaryDirectory("acp-extension-omp-test-");
+  vi.stubEnv("PATH", mode === "missing" ? directory : [directory, dirname(process.execPath)].join(delimiter));
   if (mode === "missing") return directory;
-  const executable = join(directory, "omp");
+  const executable = join(directory, runner);
   const sessionFile = mode === "mcp-session" || mode === "model-config" || mode === "title-control" ? join(directory, "native-session.jsonl")
     : mode === "fork-session" ? join(directory, "source-session.jsonl") : join(tmpdir(), "fake-omp-session.jsonl");
   const forkFile = join(directory, "native fork 精确.jsonl");
@@ -111,285 +111,21 @@ async function fakeOmp(
   if (mode === "fork-session" || mode === "model-config" || mode === "title-control") {
     await writeFile(join(directory, "other-session.jsonl"), '{"type":"session","id":"synthetic-other"}\n');
   }
-  const source = `#!/usr/bin/env node
-const readline = require("node:readline");
-const args = process.argv.slice(2);
-if (${JSON.stringify(mode)} === "exit") process.exit(23);
-if (${JSON.stringify(mode)} === "abort-rejected") {
-  require("node:fs").writeFileSync(require("node:path").join(__dirname, "child.pid"), String(process.pid));
-}
-if (${JSON.stringify(mode)} === "ignore-eof") {
-  process.on("SIGTERM", () => {});
-  require("node:fs").writeFileSync(require("node:path").join(__dirname, "child.pid"), String(process.pid));
-  const holdOpen = require("node:net").createServer();
-  holdOpen.listen(0, "127.0.0.1");
-  // Bounds the orphan if the test runner dies before its cleanup runs.
-  setTimeout(() => process.exit(0), 30_000);
-}
-if (args.join(" ") !== "--mode rpc") process.exit(42);
-if (${JSON.stringify(mode)} === "eof") process.stdout.end();
-if (${JSON.stringify(mode)} === "malformed") process.stdout.write("not-json\\n");
-const input = readline.createInterface({ input: process.stdin });
-let currentSession = ${JSON.stringify(mode)} === "fork-session"
-  ? require("node:path").join(__dirname, "other-session.jsonl") : ${JSON.stringify(sessionFile)};
-let forked = false;
-let fixtureReleased = false;
-let heldSwitch;
-let heldPrompt;
-let currentModel = ${JSON.stringify(modelCatalog[0])};
-let modelMutation = false;
-let modelRecovered = false;
-let currentTitle = "Previous user title";
-let goal = null;
-let holdModelType;
-let heldModelResponse;
-const models = ${JSON.stringify(modelCatalog)};
-if (${JSON.stringify(modelCase)} === "rate-limits") currentModel = models[0] = { ...models[0], provider: "anthropic" };
-const emit = (frame) => process.stdout.write(JSON.stringify(frame) + "\\n");
-let planModeEnabled = ${JSON.stringify(modelCase)} === "planning" ? false : undefined;
-let hostTool;
-let hostPrompt;
-if (planModeEnabled !== undefined || ["suggestions", "apps"].includes(${JSON.stringify(modelCase)})) emit({ type: "ready" });
-const availableModels = () => {
-  if (${JSON.stringify(mode)} !== "model-config") return [models[0], models[3]];
-  if (${JSON.stringify(modelCase)} === "empty") return [];
-  if (${JSON.stringify(modelCase)} === "missing-current") return models.slice(1);
-  if (${JSON.stringify(modelCase)} === "conflict" ||
-      (modelMutation && !modelRecovered && ${JSON.stringify(modelCase)} === "post-catalog-conflict")) {
-    return [...models, { provider: "org", id: "branch/leaf", name: "Ambiguous" }];
-  }
-  return models;
-};
-const modelResponse = (command, response) => {
-  if (command.type === holdModelType) {
-    holdModelType = undefined;
-    heldModelResponse = response;
-    process.stderr.write("synthetic-model-held:" + command.type + "\\n");
-  } else response();
-};
-const respond = (command, data, success = true, error) =>
-  process.stdout.write(JSON.stringify({ type: "response", id: command.id, command: command.type, success, data, error }) + "\\n");
-const switchToSource = (command) => {
-  // The selected path is independent fixture state, never an echo of sessionPath.
-  currentSession = !fixtureReleased && ${JSON.stringify(forkCase)} === "wrong-source"
-    ? require("node:path").join(__dirname, "other-session.jsonl") : ${JSON.stringify(sessionFile)};
-  forked = false;
-  respond(command, { cancelled: false });
-};
-input.on("line", (line) => {
-  if (!["serve", "mcp-session", "fork-session", "model-config", "title-control", "notify", "ignore-eof", "abort-rejected"].includes(${JSON.stringify(mode)})) return;
-  const command = JSON.parse(line);
-  if (command.type === "set_subagent_subscription") return respond(command, { level: command.level });
-  if (planModeEnabled !== undefined) {
-    if (command.type === "get_available_commands") return respond(command, { commands: [{ name: "plan", source: "builtin" }] });
-    if (command.type === "prompt" && ["/plan on", "/plan off"].includes(command.message)) {
-      planModeEnabled = command.message === "/plan on";
-      return respond(command, { agentInvoked: false });
-    }
-  }
-  if (command.type === "prompt" && ${JSON.stringify(modelCase)} === "suggestions") {
-    emit({ type: "extension_ui_request", id: "prefill", method: "set_editor_text", text: "  local draft  " });
-    return respond(command, { agentInvoked: false });
-  }
-  if (command.type === "fixture_hold") {
-    holdModelType = command.command;
-    return;
-  }
-  if (command.type === "fixture_recover") {
-    modelRecovered = true;
-    currentSession = ${JSON.stringify(sessionFile)};
-    currentModel = models[0];
-    currentTitle = "Previous user title";
-    process.stderr.write("synthetic-model-recovered\\n");
-    return;
-  }
-  if (command.type === "fixture_release") {
-    fixtureReleased = true;
-    process.stderr.write("synthetic-fixture-released\\n");
-    if (heldModelResponse) {
-      const response = heldModelResponse;
-      heldModelResponse = undefined;
-      response();
-    }
-    if (heldSwitch) { switchToSource(heldSwitch); heldSwitch = undefined; }
-    if (heldPrompt) {
-      process.stdout.write(JSON.stringify({ type: "prompt_result", id: heldPrompt.id, status: "completed", sessionSettled: true }) + "\\n");
-      heldPrompt = undefined;
-    }
-    return;
-  }
-  if (${JSON.stringify(mode)} === "mcp-session" || ${JSON.stringify(mode)} === "fork-session" || ${JSON.stringify(mode)} === "model-config" || ${JSON.stringify(mode)} === "title-control") {
-    require("node:fs").appendFileSync(require("node:path").join(__dirname, "rpc-commands.jsonl"), line + "\\n");
-  }
-  if (${JSON.stringify(modelCase)} === "apps") {
-    if (command.type === "set_host_tools") {
-      hostTool = command.tools[0]?.name;
-      return respond(command, { toolNames: command.tools.map(tool => tool.name) });
-    }
-    if (command.type === "prompt" && hostTool) {
-      hostPrompt = command.id;
-      respond(command, { agentInvoked: true });
-      emit({ type: "agent_start" });
-      emit({ type: "tool_execution_start", toolName: hostTool, toolCallId: "origin", args: { card: 1 } });
-      emit({ type: "extension_ui_request", id: "ui", method: "select", approval: true, toolCallId: "origin",
-        title: "Approve native call?", options: ["Approve Once", "Approve for session", "Deny"] });
-      return;
-    }
-    if (command.type === "extension_ui_response" && command.id === "ui" && command.value === "Approve Once") {
-      emit({ type: "host_tool_call", id: "host", toolName: hostTool, toolCallId: "origin", arguments: { card: 1 } });
-      return;
-    }
-    if (command.type === "host_tool_result" && command.id === "host") {
-      emit({ type: "tool_execution_end", toolCallId: "origin", toolName: hostTool, result: command.result, isError: command.isError });
-      emit({ type: "prompt_result", id: hostPrompt, agentInvoked: true, status: "completed", sessionSettled: true });
-      return;
-    }
-  }
-  if (command.type === "switch_session" && ${JSON.stringify(mode)} === "fork-session") {
-    if (${JSON.stringify(forkCase)} === "hold-switch") {
-      heldSwitch = command;
-      process.stderr.write("synthetic-switch-held\\n");
-    } else switchToSource(command);
-  } else if (command.type === "new_session" || command.type === "switch_session") {
-    respond(command, { cancelled: false });
-  } else if (command.type === "fork") {
-    if (${JSON.stringify(forkCase)} === "busy") respond(command, undefined, false, "synthetic session busy");
-    else if (${JSON.stringify(forkCase)} === "cancelled") respond(command, { cancelled: true });
-    else if (${JSON.stringify(forkCase)} === "invalid-fork") respond(command, { cancelled: "false" });
-    else {
-      forked = true;
-      currentModel = models[3];
-      currentSession = ${JSON.stringify(forkCase)} === "same-file" ? ${JSON.stringify(sessionFile)} : ${JSON.stringify(forkFile)};
-      respond(command, { cancelled: false });
-    }
-  } else if (command.type === "get_available_models") {
-    modelResponse(command, () => {
-      if (${JSON.stringify(mode)} === "model-config" && !modelRecovered && ${JSON.stringify(modelCase)} === "catalog-error")
-        respond(command, undefined, false, "private-catalog-error");
-      else if (${JSON.stringify(mode)} === "model-config" && !modelRecovered && ${JSON.stringify(modelCase)} === "malformed-catalog")
-        respond(command, { models: [{ provider: "", id: "broken", name: "Broken" }] });
-      else respond(command, { models: availableModels() });
-    });
-  } else if (command.type === "set_model") {
-    modelResponse(command, () => {
-      modelMutation = true;
-      const selected = availableModels().find((model) => model.provider === command.provider && model.id === command.modelId);
-      if (!selected || (!modelRecovered && ${JSON.stringify(modelCase)} === "set-error"))
-        respond(command, undefined, false, "private-set-error");
-      else if (!modelRecovered && ${JSON.stringify(modelCase)} === "set-invalid") respond(command, { cancelled: true });
-      else {
-        currentModel = selected;
-        respond(command, !modelRecovered && ${JSON.stringify(modelCase)} === "set-wrong-return" ? models[0] : currentModel);
-      }
-    });
-  } else if (command.type === "get_entries") {
-    respond(command, { entries: [
-      { id: "start", type: "message", parentId: null, message: { role: "user", content: "fixture" } },
-      { id: "visible", type: "message", parentId: "start", message: { role: "assistant", content: "answer" } },
-      { id: "other", type: "message", parentId: "start", message: { role: "assistant", content: "off branch" } },
-    ], leafId: "visible" });
-  } else if (command.type === "goal") {
-    if (command.op === "create") goal = { id: "fixture", objective: command.objective, status: "active",
-      tokensUsed: 0, timeUsedSeconds: 0, createdAt: 12000, updatedAt: 14000 };
-    if (command.op === "pause") goal.status = "paused";
-    if (command.op === "drop") goal = null;
-    respond(command, { goal });
-  } else if (command.type === "set_session_name") {
-    modelResponse(command, () => {
-      const cleaned = command.name.replace(/\\p{Cc}/gu, " ").replace(/ +/g, " ").trim();
-      if (!cleaned) respond(command, undefined, false, "synthetic native rejected empty title");
-      else {
-        currentTitle = cleaned;
-        require("node:fs").appendFileSync(currentSession, JSON.stringify({ type: "synthetic-title-write", title: currentTitle }) + "\\n");
-        respond(command);
-      }
-    });
-  } else if (command.type === "get_session_stats") {
-    modelResponse(command, () => respond(command, {
-      sessionFile: currentSession, sessionId: forked ? "native-fork-id" : "native-source-id",
-      tokens: { input: 900, output: 800 }, cost: 777,
-    }));
-  } else if (command.type === "get_state") {
-    modelResponse(command, () => {
-    if ((forked && ${JSON.stringify(forkCase)} === "state-failure") ||
-        (modelMutation && !modelRecovered && ${JSON.stringify(modelCase)} === "state-error")) {
-      respond(command, undefined, false, "synthetic state unavailable");
-    } else respond(command, {
-      sessionFile: forked && ${JSON.stringify(forkCase)} === "missing-identity" ? undefined
-        : forked && ${JSON.stringify(forkCase)} === "empty-identity" ? ""
-        : modelMutation && !modelRecovered && ${JSON.stringify(modelCase)} === "state-missing" ? undefined
-        : modelMutation && !modelRecovered && ${JSON.stringify(modelCase)} === "state-wrong-file"
-          ? require("node:path").join(__dirname, "other-session.jsonl") : currentSession,
-      sessionId: forked ? "native-fork-id" : "native-source-id",
-      planModeEnabled,
-      goal: goal && { goal },
-      usageLimit: currentModel.provider === "anthropic"
-        ? { stage: "low_priority", resetsAtSec: 2000000000, allowanceLeftPercent: 24, internal: "private" } : undefined,
-      sessionName: ${JSON.stringify(mode)} === "title-control" ? currentTitle : undefined,
-      isStreaming: !fixtureReleased && ((currentSession === ${JSON.stringify(sessionFile)} && ${JSON.stringify(forkCase)} === "streaming") || ${JSON.stringify(modelCase)} === "streaming"),
-      isCompacting: !fixtureReleased && ((currentSession === ${JSON.stringify(sessionFile)} && ${JSON.stringify(forkCase)} === "compacting") || ${JSON.stringify(modelCase)} === "compacting"),
-      isSettled: fixtureReleased || (currentSession !== ${JSON.stringify(sessionFile)} || !["streaming", "compacting", "pending-async", "queued"].includes(${JSON.stringify(forkCase)})) && ${JSON.stringify(modelCase)} !== "unsettled",
-      hasPendingAsyncWork: !fixtureReleased && ((currentSession === ${JSON.stringify(sessionFile)} && ${JSON.stringify(forkCase)} === "pending-async") || ${JSON.stringify(modelCase)} === "pending-async"),
-      queuedMessageCount: !fixtureReleased && ((currentSession === ${JSON.stringify(sessionFile)} && ${JSON.stringify(forkCase)} === "queued") || ${JSON.stringify(modelCase)} === "queued") ? 1 : 0,
-      model: ${JSON.stringify(mode)} === "model-config"
-        ? modelMutation && !modelRecovered && ${JSON.stringify(modelCase)} === "state-mismatch" ? models[0] : currentModel
-        : { provider: "fixture", id: forked ? "fork-model" : "model", name: forked ? "Fork model" : "Fixture", input: ["text", "image"] },
-    });
-    });
-  } else if (command.type === "prompt" && ${JSON.stringify(mode)} === "title-control" && /^\\/rename\\s*$/.test(command.message)) {
-    currentTitle = "Generated fixture title";
-    emit({ type: "session_info_update", title: currentTitle, sessionId: "native-source-id" });
-    respond(command, { agentInvoked: false });
-  } else if (command.type === "prompt" && ${JSON.stringify(mode)} === "notify") {
-    // No ACK or terminal: notification failure must terminate this otherwise-live work.
-    process.stdout.write(JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "synthetic" } }) + "\\n");
-    process.stdout.write(JSON.stringify({ type: "message_end", messageId: "usage-1", message: { role: "assistant", provider: "fixture", model: "model", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 } } }) + "\\n");
-  } else if (command.type === "prompt") {
-    if (${JSON.stringify(mode)} === "fork-session" && ${JSON.stringify(forkCase)} === "hold-prompt") {
-      heldPrompt = command;
-      process.stderr.write("synthetic-prompt-held\\n");
-      respond(command, {});
-      return;
-    }
-    process.stdout.write(JSON.stringify({ type: "response", id: command.id, command: "prompt", success: true }) + "\\n");
-    if (${JSON.stringify(mode)} === "mcp-session" || ${JSON.stringify(mode)} === "fork-session" || ${JSON.stringify(mode)} === "model-config" || ${JSON.stringify(mode)} === "title-control") {
-      if (${JSON.stringify(mode)} === "fork-session") {
-        require("node:fs").appendFileSync(currentSession, JSON.stringify({ type: "synthetic-prompt-write" }) + "\\n");
-        process.stdout.write(JSON.stringify({ type: "message_update", sessionId: forked ? "native-fork-id" : "native-source-id", assistantMessageEvent: { type: "text_delta", delta: "synthetic fork reply" } }) + "\\n");
-      }
-      if (${JSON.stringify(mode)} === "model-config") {
-        emit({ type: "message_update", messageId: "reply-" + command.id, assistantMessageEvent: { type: "text_delta", delta: currentModel.provider + "/" + currentModel.id } });
-        emit({ type: "message_end", messageId: "reply-" + command.id, message: {
-          role: "assistant", provider: currentModel.provider, model: currentModel.id,
-          usage: { input: 3, output: 2, cacheRead: 0, cacheWrite: 0 },
-        } });
-      }
-      if (${JSON.stringify(mode)} === "title-control") {
-        emit({ type: "session_info_update", title: "Unknown native title frame", sessionId: "native-source-id" });
-        emit({ type: "message_update", messageId: "ordinary-" + command.id, assistantMessageEvent: { type: "text_delta", delta: "ordinary native prompt" } });
-      }
-      process.stdout.write(JSON.stringify({ type: "prompt_result", id: command.id, agentInvoked: true, status: "completed", sessionSettled: true }) + "\\n");
-    }
-  } else if (command.type === "abort") {
-    process.stdout.write(JSON.stringify({ type: "response", id: command.id, command: "abort", success: false }) + "\\n");
-  }
-});
-`;
   await Promise.all([
-    writeFile(executable, source, "utf8"),
-    writeFile(join(directory, "omp-runner.cjs"), source, "utf8"),
+    copyFile(new URL("./omp-runner.cjs", import.meta.url), executable),
+    writeFile(join(directory, "scenario.json"), JSON.stringify({ mode, modelCase, forkCase, sessionFile, forkFile, modelCatalog })),
   ]);
-  await chmod(executable, 0o755);
+  if (process.platform !== "win32") await chmod(executable, 0o755);
   return directory;
 }
 
-// Windows fixtures launch Node directly so serve owns the runner PID without a .cmd shell.
+// Controlled children use the same Node executable on every OS. The default
+// spawn tests still resolve omp through PATH on POSIX.
+const runner = process.platform === "win32" ? "omp-runner.cjs" : "omp";
 function syntheticSpawn(directory: string, onSpawn?: (child: ChildProcess) => void): SyntheticSpawn {
   return (command, args, options) => {
     if (command !== "omp") throw new Error(`Expected synthetic OMP command, got ${command}`);
-    const child = process.platform === "win32"
-      ? spawn(process.execPath, [join(directory, "omp-runner.cjs"), ...args], options)
-      : spawn(command, args, options);
+    const child = spawn(process.execPath, [join(directory, runner), ...args], options);
     onSpawn?.(child);
     return child;
   };
@@ -526,9 +262,7 @@ async function closeCauseFixture(
   onOutput: Parameters<typeof harness>[2] = () => {},
 ) {
   const directory = await fakeOmp(mode);
-  const previousPath = process.env.PATH;
   const previousExitCode = process.exitCode;
-  process.env.PATH = [directory, dirname(process.execPath)].join(delimiter);
   process.exitCode = 0;
   const trace: string[] = [];
   const failures: Error[] = [];
@@ -550,7 +284,6 @@ async function closeCauseFixture(
     get child() { return child; },
     async cleanup() {
       const result = await Promise.allSettled([client.close()]);
-      restorePath(previousPath);
       process.exitCode = previousExitCode;
       return result;
     },
@@ -706,7 +439,7 @@ describe("016 ACP close cause", () => {
       releaseWrite.reject(new Error("synthetic late output rejection"));
       await withTimeout(rejected.promise, "016 release rejected output producer", RPC_TIMEOUT_MS);
       // Drain the already-rejected Writable/SDK promise chain, not a wall-clock success delay.
-      await new Promise<void>((resolve) => setImmediate(resolve));
+      await setImmediate();
       expect(fixture.trace.indexOf("sdk-closed")).toBeLessThan(fixture.trace.indexOf("output-write-rejected"));
       expect(fixture.client.inputEvents).toEqual(["eof"]);
       expect(pendingSucceeded).toBe(false);
@@ -723,9 +456,7 @@ describe("016 ACP close cause", () => {
   });
 });
 
-afterEach(async () => {
-  for (const directory of tempDirectories.splice(0)) await rm(directory, { recursive: true, force: true });
-});
+afterEach(() => { vi.unstubAllEnvs(); });
 
 describe.skipIf(process.platform === "win32")("Core title-marker archive over ACP", () => {
   const initial = { protocolVersion: 1, clientCapabilities: {} };
@@ -737,11 +468,10 @@ describe.skipIf(process.platform === "win32")("Core title-marker archive over AC
   const name = (id: string) => "2027-01-01T00-00-00-000Z_" + id + ".jsonl";
   const line = (value: unknown) => Buffer.from(JSON.stringify(value) + "\n");
 
-  afterEach(() => { vi.unstubAllEnvs(); vi.useRealTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
 
   async function fixture(problem = "", version = "19.9.1") {
-    const directory = await realpath(await mkdtemp(join(tmpdir(), "omp-archive-acp-")));
-    tempDirectories.push(directory);
+    const directory = await realpath(await temporaryDirectory("omp-archive-acp-"));
     const target = join(directory, name(targetId));
     const anchor = { sessionId: anchorId, sessionFile: join(directory, name(anchorId)) };
     const log = Buffer.concat([
@@ -958,7 +688,7 @@ describe.skipIf(process.platform === "win32")("native startup fork over ACP", ()
     message: { role: "assistant", content: "response", provider: "fixture", model: "model", timestamp: 2, stopReason: "stop" } };
   const activation = { type: "custom", id: "c", parentId: "a", customType: "session_activation" };
 
-  afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); vi.unstubAllEnvs(); });
+  afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
 
   type LateWork = {
     after: "get_available_models" | "set_model";
@@ -968,8 +698,7 @@ describe.skipIf(process.platform === "win32")("native startup fork over ACP", ()
 
   async function fixture(problem = "", late?: LateWork) {
     vi.stubEnv("ACP_OMP_ARCHIVE", "0");
-    const cwd = await realpath(await mkdtemp(join(tmpdir(), "omp held source ")));
-    tempDirectories.push(cwd);
+    const cwd = await realpath(await temporaryDirectory("omp held source "));
     const source = join(cwd, name(parent));
     const project = problem === "cut" || problem === "earlier" ? process.cwd() : cwd;
     const original = { type: "session", version: 3, id: parent, cwd: project };
@@ -1358,13 +1087,11 @@ describe("Core extensions over ACP", () => {
         await expect(client.request(method, {})).rejects.toMatchObject({ code: -32601 });
       }
       expect(started).toBe(false);
-    } finally { await client.close(); vi.unstubAllEnvs(); }
+    } finally { await client.close(); }
   });
 
   it.each([undefined, 1, 2])("negotiates prompt suggestions with client version %s", async (version) => {
     const directory = await fakeOmp("model-config", "success", "suggestions");
-    const previousPath = process.env.PATH;
-    process.env.PATH = [directory, dirname(process.execPath)].join(delimiter);
     const visible: unknown[] = [];
     const client = harness(syntheticSpawn(directory), undefined, (frame) => {
       if (frame.method) visible.push({ method: frame.method, params: frame.params });
@@ -1381,15 +1108,12 @@ describe("Core extensions over ACP", () => {
         params: { sessionId, suggestionId: "prefill", result: { type: "completed", text: "  local draft  " } },
       }] : []);
     } finally {
-      restorePath(previousPath);
       await client.close();
     }
   });
 
   it("queries rate limits before and after selection and clears the full snapshot on a model change", async () => {
     const directory = await fakeOmp("model-config", "success", "rate-limits");
-    const previousPath = process.env.PATH;
-    process.env.PATH = [directory, dirname(process.execPath)].join(delimiter);
     let child: ChildProcess | undefined;
     const updates: unknown[] = [];
     const client = harness(syntheticSpawn(directory, (value) => { child = value; }), undefined, (frame) => {
@@ -1421,15 +1145,12 @@ describe("Core extensions over ACP", () => {
       await expect(query({})).resolves.toEqual({ rateLimits: [] });
       expect(updates).toEqual([full, { rateLimits: [] }]);
     } finally {
-      restorePath(previousPath);
       await client.close();
     }
   });
 
   it("returns an empty history result after delivering only the selected branch", async () => {
     const directory = await fakeOmp("model-config");
-    const previousPath = process.env.PATH;
-    process.env.PATH = [directory, dirname(process.execPath)].join(delimiter);
     const notifications: unknown[] = [];
     const client = harness(syntheticSpawn(directory), undefined, (frame) => {
       if (frame.method === "session/update") notifications.push(frame.params);
@@ -1446,15 +1167,12 @@ describe("Core extensions over ACP", () => {
         { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { text: "answer" } } },
       ]);
     } finally {
-      restorePath(previousPath);
       await client.close();
     }
   });
 
   it("routes only supported goal actions and publishes verified state on the bound session", async () => {
     const directory = await fakeOmp("model-config");
-    const previousPath = process.env.PATH;
-    process.env.PATH = [directory, dirname(process.execPath)].join(delimiter);
     const updates: unknown[] = [];
     const client = harness(syntheticSpawn(directory), undefined, (frame) => {
       if (frame.method === "session/update") updates.push(frame.params);
@@ -1475,7 +1193,6 @@ describe("Core extensions over ACP", () => {
       await expect(client.request(method, { sessionId, action: "clear" })).resolves.toEqual({ goal: null });
       expect(updates.at(-1)).toMatchObject({ sessionId, update: { sessionUpdate: "session_info_update", _meta: { lody: { goal: null } } } });
     } finally {
-      restorePath(previousPath);
       await client.close();
     }
   });
@@ -1484,8 +1201,6 @@ describe("Core extensions over ACP", () => {
 describe("015 model config ACP consumer", () => {
   it("lists the exact native catalog across providers and slashes on session/new", async () => {
     const directory = await fakeOmp("model-config");
-    const previousPath = process.env.PATH;
-    process.env.PATH = [directory, dirname(process.execPath)].join(delimiter);
     const client = harness(syntheticSpawn(directory));
     try {
       const initialized = await client.request<acp.InitializeResponse>("initialize", {
@@ -1510,7 +1225,6 @@ describe("015 model config ACP consumer", () => {
         ],
       }]);
     } finally {
-      restorePath(previousPath);
       await client.close();
     }
   });
@@ -1522,8 +1236,6 @@ describe("015 model config ACP consumer", () => {
     { clientCapabilities: { session: { configOptions: { boolean: {} } } }, supported: true },
   ])("negotiates boolean plan_mode with $clientCapabilities", async ({ clientCapabilities, supported }) => {
     const directory = await fakeOmp("model-config", "success", "planning");
-    const previousPath = process.env.PATH;
-    process.env.PATH = [directory, dirname(process.execPath)].join(delimiter);
     const client = harness(syntheticSpawn(directory));
     try {
       await client.request("initialize", { protocolVersion: 1, clientCapabilities });
@@ -1540,15 +1252,12 @@ describe("015 model config ACP consumer", () => {
         await expect(choice).rejects.toThrow();
       }
     } finally {
-      restorePath(previousPath);
       await client.close();
     }
   });
 
   it("uses standard set_config_option and the native provider/id pair for A to B to A", async () => {
     const directory = await fakeOmp("model-config");
-    const previousPath = process.env.PATH;
-    process.env.PATH = [directory, dirname(process.execPath)].join(delimiter);
     const notifications: acp.SessionNotification[] = [];
     const sequence: string[] = [];
     const client = harness(syntheticSpawn(directory), undefined, (message) => {
@@ -1580,8 +1289,7 @@ describe("015 model config ACP consumer", () => {
           sessionUpdate: "agent_message_chunk", content: { type: "text", text: value },
         });
       }
-      const commands = (await readFile(join(directory, "rpc-commands.jsonl"), "utf8"))
-        .trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+      const commands = await readCommands(directory);
       expect(commands.filter((command) => command.type === "set_model").map(({ id, ...command }) => command)).toEqual([
         { type: "set_model", provider: "other", modelId: "family/x" },
         { type: "set_model", provider: "org/branch", modelId: "leaf" },
@@ -1589,7 +1297,6 @@ describe("015 model config ACP consumer", () => {
       ]);
       expect(sequence.slice(0, 2)).toEqual(["update", "response"]);
     } finally {
-      restorePath(previousPath);
       await client.close();
     }
   });
@@ -1601,8 +1308,6 @@ describe("015 model config ACP consumer", () => {
     { sessionId: join(tmpdir(), "unprepared-model-session.jsonl"), configId: "model", value: "fixture/model" },
   ])("rejects an unlisted config choice before native mutation: $configId/$value", async (choice) => {
     const directory = await fakeOmp("model-config");
-    const previousPath = process.env.PATH;
-    process.env.PATH = [directory, dirname(process.execPath)].join(delimiter);
     const notifications: unknown[] = [];
     const client = harness(syntheticSpawn(directory), undefined, (message) => {
       if (message.method === "session/update") notifications.push(message.params);
@@ -1610,15 +1315,13 @@ describe("015 model config ACP consumer", () => {
     try {
       const session = await client.request<acp.NewSessionResponse>("session/new", { cwd: directory, mcpServers: [] });
       await expect(client.request("session/set_config_option", { sessionId: session.sessionId, ...choice })).rejects.toThrow();
-      const commands = (await readFile(join(directory, "rpc-commands.jsonl"), "utf8"))
-        .trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+      const commands = await readCommands(directory);
       expect(commands.filter((command) => command.type === "set_model")).toEqual([]);
       expect(notifications).toEqual([]);
       await expect(client.request("session/prompt", {
         sessionId: session.sessionId, prompt: [{ type: "text", text: "validation did not change session" }],
       })).resolves.toEqual({ stopReason: "end_turn" });
     } finally {
-      restorePath(previousPath);
       await client.close();
     }
   });
@@ -1627,19 +1330,15 @@ describe("015 model config ACP consumer", () => {
     "rejects session preparation with an unrepresentable native catalog: %s",
     async (failure) => {
       const directory = await fakeOmp("model-config", "success", failure);
-      const previousPath = process.env.PATH;
-      process.env.PATH = [directory, dirname(process.execPath)].join(delimiter);
       const client = harness(syntheticSpawn(directory));
       try {
         await expect(client.request("session/new", { cwd: directory, mcpServers: [] })).rejects.toThrow();
         await expect(client.request("session/prompt", {
           sessionId: join(directory, "native-session.jsonl"), prompt: [{ type: "text", text: "not prepared" }],
         })).rejects.toThrow();
-        const commands = (await readFile(join(directory, "rpc-commands.jsonl"), "utf8"))
-          .trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+        const commands = await readCommands(directory);
         expect(commands.filter((command) => command.type === "prompt" || command.type === "set_model")).toEqual([]);
       } finally {
-        restorePath(previousPath);
         await client.close();
       }
     },
@@ -1650,8 +1349,6 @@ describe("015 model config ACP consumer", () => {
     "state-missing", "state-wrong-file", "post-catalog-conflict",
   ] satisfies ModelCase[])("invalidates unverified model changes and recovers only by exact preparation: %s", async (failure) => {
     const directory = await fakeOmp("model-config", "success", failure);
-    const previousPath = process.env.PATH;
-    process.env.PATH = [directory, dirname(process.execPath)].join(delimiter);
     const notifications: unknown[] = [];
     const recovered = Promise.withResolvers<void>();
     let child: ChildProcess | undefined;
@@ -1674,8 +1371,7 @@ describe("015 model config ACP consumer", () => {
       await expect(client.request("session/prompt", {
         sessionId: session.sessionId, prompt: [{ type: "text", text: "unverified old identity" }],
       })).rejects.toThrow();
-      const beforeRecovery = (await readFile(join(directory, "rpc-commands.jsonl"), "utf8"))
-        .trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+      const beforeRecovery = await readCommands(directory);
       expect(beforeRecovery.filter((command) => command.type === "set_model")).toHaveLength(1);
       expect(beforeRecovery.filter((command) => command.type === "prompt")).toEqual([]);
       child?.stdin?.write(`${JSON.stringify({ type: "fixture_recover" })}\n`);
@@ -1689,7 +1385,6 @@ describe("015 model config ACP consumer", () => {
         sessionId: session.sessionId, prompt: [{ type: "text", text: "verified recovery" }],
       })).resolves.toEqual({ stopReason: "end_turn" });
     } finally {
-      restorePath(previousPath);
       await client.close();
     }
   });
@@ -1698,80 +1393,78 @@ describe("015 model config ACP consumer", () => {
     "refuses a model mutation when native state reports %s",
     async (busy) => {
       const directory = await fakeOmp("model-config", "success", busy);
-      const previousPath = process.env.PATH;
-      process.env.PATH = [directory, dirname(process.execPath)].join(delimiter);
       const client = harness(syntheticSpawn(directory));
       try {
         const session = await client.request<acp.NewSessionResponse>("session/new", { cwd: directory, mcpServers: [] });
         await expect(client.request("session/set_config_option", {
           sessionId: session.sessionId, configId: "model", value: "other/family/x",
         })).rejects.toThrow();
-        const commands = (await readFile(join(directory, "rpc-commands.jsonl"), "utf8"))
-          .trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+        const commands = await readCommands(directory);
         expect(commands.filter((command) => command.type === "set_model")).toEqual([]);
       } finally {
-        restorePath(previousPath);
         await client.close();
       }
     },
   );
 
-  it.each(["new", "load", "resume", "fork"] as const)(
-    "keeps standard session/%s busy until its independent native catalog response",
-    async (operation) => {
-      const directory = await fakeOmp("model-config");
-      const source = join(directory, "native-session.jsonl");
-      const previousPath = process.env.PATH;
-      process.env.PATH = [directory, dirname(process.execPath)].join(delimiter);
-      const held = Promise.withResolvers<void>();
-      let child: ChildProcess | undefined;
-      const client = harness(syntheticSpawn(directory, (owned) => {
-        child = owned;
-        let stderr = "";
-        owned.stderr?.on("data", (bytes: Buffer) => {
-          stderr += bytes.toString();
-          if (stderr.includes("synthetic-model-held:get_available_models")) held.resolve();
-        });
-        owned.stdin?.write(`${JSON.stringify({ type: "fixture_hold", command: "get_available_models" })}\n`);
-      }));
-      const request = { cwd: directory, sessionId: source, mcpServers: [] };
-      const pending = client.request<acp.NewSessionResponse | acp.LoadSessionResponse>(`session/${operation}`, request);
-      let finished = false;
-      const outcome = pending.then(
-        (value) => { finished = true; return { ok: true as const, value }; },
-        (error: unknown) => { finished = true; return { ok: false as const, error }; },
-      );
-      try {
-        await withTimeout(Promise.race([
-          held.promise,
-          outcome.then(() => { throw new Error("ACP preparation completed before the native catalog response"); }),
-        ]), "015 catalog admission gate", RPC_TIMEOUT_MS);
-        expect(finished).toBe(false);
-        for (const competing of ["new", "load", "resume", "fork"]) {
-          await expect(client.request(`session/${competing}`, request)).rejects.toThrow();
-        }
-        await expect(client.request("session/prompt", {
-          sessionId: source, prompt: [{ type: "text", text: "catalog is not prepared" }],
-        })).rejects.toThrow();
-        await expect(client.request("session/set_config_option", {
-          sessionId: source, configId: "model", value: "other/family/x",
-        })).rejects.toThrow();
-        child?.stdin?.write(`${JSON.stringify({ type: "fixture_release" })}\n`);
-        const result = await withTimeout(pending, "015 complete session preparation", RPC_TIMEOUT_MS);
-        expect(result.configOptions).toEqual([{
-          id: "model", name: expect.any(String), category: "model", type: "select",
-          currentValue: operation === "fork" ? "fixture/fork-model" : "fixture/model",
-          options: modelCatalog.map((model) => ({ value: `${model.provider}/${model.id}`, name: model.name })),
-        }]);
-        if ("sessionId" in result) expect(result.sessionId).toBe(operation === "fork"
-          ? join(directory, "native fork 精确.jsonl") : source);
-      } finally {
-        child?.stdin?.write(`${JSON.stringify({ type: "fixture_release" })}\n`);
-        restorePath(previousPath);
-        await client.close();
+  it.each(["new", "load", "resume", "fork"].flatMap((operation) => [
+    { operation, preselected: false }, { operation, preselected: true },
+  ]))("holds session/$operation until its catalog arrives (preselected=$preselected)", async ({ operation, preselected }) => {
+    const directory = await fakeOmp("model-config");
+    const source = join(directory, "native-session.jsonl");
+    const selectOther = preselected && operation !== "fork";
+    const target = selectOther ? join(directory, "other-session.jsonl") : source;
+    const hold = JSON.stringify({ type: "fixture_hold", command: "get_available_models", selectOther }) + "\n";
+    const held = Promise.withResolvers<void>();
+    let child: ChildProcess | undefined;
+    const client = harness(syntheticSpawn(directory, (owned) => {
+      child = owned;
+      let stderr = "";
+      owned.stderr?.on("data", (bytes: Buffer) => {
+        stderr += bytes.toString();
+        if (stderr.includes("synthetic-model-held:get_available_models")) held.resolve();
+      });
+      if (!preselected) owned.stdin?.write(hold);
+    }));
+    const request = { cwd: directory, sessionId: target, mcpServers: [] };
+    try {
+      if (preselected) {
+        const previous = await client.request<acp.NewSessionResponse>("session/new", { cwd: directory, mcpServers: [] });
+        expect(previous.sessionId).toBe(source);
+        child?.stdin?.write(hold);
       }
-    },
-  );
+      const pending = client.request<acp.NewSessionResponse | acp.LoadSessionResponse>("session/" + operation, request);
+      const premature = () => { throw new Error("ACP preparation completed before the native catalog response"); };
+      await withTimeout(Promise.race([held.promise, pending.then(premature, premature)]),
+        "015 catalog admission gate", RPC_TIMEOUT_MS);
+      for (const competing of ["new", "load", "resume", "fork"]) {
+        await expect(client.request(`session/${competing}`, { ...request, sessionId: competing === "fork" ? source : target })).rejects.toThrow();
+      }
+      await expect(client.request("session/prompt", {
+        sessionId: source, prompt: [{ type: "text", text: "catalog is not prepared" }],
+      })).rejects.toThrow();
+      await expect(client.request("session/set_config_option", {
+        sessionId: source, configId: "model", value: "other/family/x",
+      })).rejects.toThrow();
+      child?.stdin?.write(`${JSON.stringify({ type: "fixture_release" })}\n`);
+      const result = await withTimeout(pending, "015 complete session preparation", RPC_TIMEOUT_MS);
+      expect(result.configOptions).toEqual([{
+        id: "model", name: expect.any(String), category: "model", type: "select",
+        currentValue: operation === "fork" ? "fixture/fork-model" : "fixture/model",
+        options: modelCatalog.map((model) => ({ value: `${model.provider}/${model.id}`, name: model.name })),
+      }]);
+      const selected = operation === "fork" ? join(directory, "native fork 精确.jsonl") : target;
+      if ("sessionId" in result) expect(result.sessionId).toBe(selected);
+      const commands = await readCommands(directory);
+      expect(commands.filter((c) => c.type === "prompt" || c.type === "set_model")).toEqual([]);
+      await expect(client.request("session/prompt", {
+        sessionId: selected, prompt: [{ type: "text", text: "fully prepared" }],
+      })).resolves.toEqual({ stopReason: "end_turn" });
+    } finally {
+      child?.stdin?.write(`${JSON.stringify({ type: "fixture_release" })}\n`);
+      await client.close();
+    }
+  });
 });
 
 describe("OMP ACP server lifecycle", () => {
@@ -1797,8 +1490,6 @@ describe("OMP ACP server lifecycle", () => {
 
   it("keeps the active session usable after invalid ACP paths or unsupported input", async () => {
     const directory = await fakeOmp("mcp-session");
-    const previousPath = process.env.PATH;
-    process.env.PATH = [directory, dirname(process.execPath)].join(delimiter);
     const client = harness(syntheticSpawn(directory));
     try {
       const { sessionId } = await client.request<acp.NewSessionResponse>("session/new", { cwd: directory, mcpServers: [] });
@@ -1817,15 +1508,12 @@ describe("OMP ACP server lifecycle", () => {
       await expect(client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "still usable" }] }))
         .resolves.toEqual({ stopReason: "end_turn" });
     } finally {
-      restorePath(previousPath);
       await client.close();
     }
   });
 
   it("launches OMP with only the supported RPC arguments", async () => {
     const directory = await fakeOmp("serve");
-    const previousPath = process.env.PATH;
-    process.env.PATH = [directory, previousPath ?? ""].join(delimiter);
     const client = harness(process.platform === "win32" ? syntheticSpawn(directory) : undefined);
     try {
       const initialized = await client.request("initialize", {
@@ -1854,7 +1542,6 @@ describe("OMP ACP server lifecycle", () => {
       );
       expect(session.sessionId).toBe(join(tmpdir(), "fake-omp-session.jsonl"));
     } finally {
-      restorePath(previousPath);
       await client.close();
     }
   });
@@ -1877,8 +1564,6 @@ describe("OMP ACP server lifecycle", () => {
 
   it("binds all three MCP Apps methods to the approved, model-visible call over ACP", async () => {
     const directory = await fakeOmp("mcp-session", "success", "apps");
-    const previousPath = process.env.PATH;
-    process.env.PATH = [directory, dirname(process.execPath)].join(delimiter);
     const server = { name: "cards", type: "acp", serverId: "opaque-registration" };
     const sessionId = join(directory, "native-session.jsonl");
     const scope = { sessionId, toolCallId: "origin" };
@@ -1970,7 +1655,6 @@ describe("OMP ACP server lifecycle", () => {
       expect(commands.find((m) => m.type === "host_tool_result")).toEqual({ type: "host_tool_result", id: "host",
         result: { content: [{ type: "text", text: "model info" }], details: {} }, isError: false });
     } finally {
-      restorePath(previousPath);
       await client.close();
     }
   });
@@ -1978,8 +1662,6 @@ describe("OMP ACP server lifecycle", () => {
   it.for(["new", "load", "resume"] as const)("accepts non-empty lody stdio MCP for session/%s without forwarding it", async (operation) => {
     const directory = await fakeOmp("mcp-session");
     const nativeSession = join(directory, "native-session.jsonl");
-    const previousPath = process.env.PATH;
-    process.env.PATH = [directory, dirname(process.execPath)].join(delimiter);
     const client = harness(process.platform === "win32" ? syntheticSpawn(directory) : undefined);
     try {
       await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
@@ -2006,8 +1688,7 @@ describe("OMP ACP server lifecycle", () => {
         "session/prompt",
         RPC_TIMEOUT_MS,
       )).resolves.toEqual({ stopReason: "end_turn" });
-      const commands = (await readFile(join(directory, "rpc-commands.jsonl"), "utf8"))
-        .trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+      const commands = await readCommands(directory);
       expect(commands.map(({ id, ...command }) => command)).toEqual([
         operation === "new" ? { type: "new_session" } : { type: "switch_session", sessionPath: nativeSession },
         { type: "get_state" },
@@ -2016,7 +1697,6 @@ describe("OMP ACP server lifecycle", () => {
         { type: "prompt", message: "synthetic MCP session" },
       ]);
     } finally {
-      restorePath(previousPath);
       await client.close();
     }
   });
@@ -2027,8 +1707,6 @@ describe("OMP ACP server lifecycle", () => {
     const fork = join(directory, "native fork 精确.jsonl");
     const original = await readFile(source, "utf8");
     const notifications: unknown[] = [];
-    const previousPath = process.env.PATH;
-    process.env.PATH = [directory, dirname(process.execPath)].join(delimiter);
     const client = harness(syntheticSpawn(directory), undefined, (message) => {
       if (message.method === "session/update") notifications.push(message.params);
     });
@@ -2060,8 +1738,7 @@ describe("OMP ACP server lifecycle", () => {
       });
       expect(await readFile(source, "utf8")).toBe(original);
       expect(await readFile(fork, "utf8")).toContain("synthetic-prompt-write");
-      const commands = (await readFile(join(directory, "rpc-commands.jsonl"), "utf8"))
-        .trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+      const commands = await readCommands(directory);
       const opened = commands.findIndex((command) => command.type === "switch_session");
       const forked = commands.findIndex((command) => command.type === "fork");
       expect(commands[opened]).toEqual({ id: expect.any(String), type: "switch_session", sessionPath: source });
@@ -2074,7 +1751,6 @@ describe("OMP ACP server lifecycle", () => {
       }
       for (const command of commands) expect(command).not.toHaveProperty("mcpServers");
     } finally {
-      restorePath(previousPath);
       await client.close();
     }
   });
@@ -2087,8 +1763,6 @@ describe("OMP ACP server lifecycle", () => {
     const directory = await fakeOmp("fork-session", failure);
     const source = join(directory, "source-session.jsonl");
     const sourceBytes = failure === "source-missing" ? undefined : await readFile(source, "utf8");
-    const previousPath = process.env.PATH;
-    process.env.PATH = [directory, dirname(process.execPath)].join(delimiter);
     const released = Promise.withResolvers<void>();
     let child: ChildProcess | undefined;
     const client = harness(syntheticSpawn(directory, (owned) => {
@@ -2109,8 +1783,7 @@ describe("OMP ACP server lifecycle", () => {
         (error: unknown) => ({ ok: false as const, error }),
       ), `fork ${failure}`, RPC_TIMEOUT_MS);
       expect(outcome.ok).toBe(false);
-      const commands = (await readFile(join(directory, "rpc-commands.jsonl"), "utf8"))
-        .trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+      const commands = await readCommands(directory);
       if (["source-missing", "source-empty", "wrong-source", "streaming", "compacting", "pending-async", "queued"].includes(failure)) {
         expect(commands.filter((command) => command.type === "fork")).toEqual([]);
       } else {
@@ -2135,7 +1808,6 @@ describe("OMP ACP server lifecycle", () => {
         }), "prompt after failed fork recovery", RPC_TIMEOUT_MS)).resolves.toEqual({ stopReason: "end_turn" });
       }
     } finally {
-      restorePath(previousPath);
       await client.close();
     }
   });
@@ -2145,8 +1817,6 @@ describe("OMP ACP server lifecycle", () => {
     { label: "additional roots", extra: { additionalDirectories: ["/synthetic/extra-root"] } },
   ])("rejects unsupported fork $label instead of silently doing a full fork", async ({ extra }) => {
     const directory = await fakeOmp("fork-session");
-    const previousPath = process.env.PATH;
-    process.env.PATH = [directory, dirname(process.execPath)].join(delimiter);
     const client = harness(syntheticSpawn(directory));
     try {
       const current = await client.request<acp.NewSessionResponse>("session/new", { cwd: directory, mcpServers: [] });
@@ -2156,19 +1826,15 @@ describe("OMP ACP server lifecycle", () => {
       await expect(withTimeout(client.request("session/prompt", {
         sessionId: current.sessionId, prompt: [{ type: "text", text: "still current" }],
       }), "prompt after unsupported fork", RPC_TIMEOUT_MS)).resolves.toEqual({ stopReason: "end_turn" });
-      const commands = (await readFile(join(directory, "rpc-commands.jsonl"), "utf8"))
-        .trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+      const commands = await readCommands(directory);
       expect(commands.filter((command) => command.type === "fork" || command.type === "switch_session")).toEqual([]);
     } finally {
-      restorePath(previousPath);
       await client.close();
     }
   });
 
   it("rejects a warm fork for a different cwd without changing the current session", async () => {
     const directory = await fakeOmp("fork-session");
-    const previousPath = process.env.PATH;
-    process.env.PATH = [directory, dirname(process.execPath)].join(delimiter);
     const client = harness(syntheticSpawn(directory));
     try {
       const current = await client.request<acp.NewSessionResponse>("session/new", { cwd: directory, mcpServers: [] });
@@ -2178,19 +1844,15 @@ describe("OMP ACP server lifecycle", () => {
       await expect(withTimeout(client.request("session/prompt", {
         sessionId: current.sessionId, prompt: [{ type: "text", text: "same cwd" }],
       }), "prompt after cwd rejection", RPC_TIMEOUT_MS)).resolves.toEqual({ stopReason: "end_turn" });
-      const commands = (await readFile(join(directory, "rpc-commands.jsonl"), "utf8"))
-        .trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+      const commands = await readCommands(directory);
       expect(commands.filter((command) => command.type === "fork" || command.type === "switch_session")).toEqual([]);
     } finally {
-      restorePath(previousPath);
       await client.close();
     }
   });
 
   it.each(["hold-prompt", "hold-switch"] as const)("keeps fork mutually exclusive with %s work", async (mode) => {
     const directory = await fakeOmp("fork-session", mode);
-    const previousPath = process.env.PATH;
-    process.env.PATH = [directory, dirname(process.execPath)].join(delimiter);
     const held = Promise.withResolvers<void>();
     let child: ChildProcess | undefined;
     const client = harness(syntheticSpawn(directory, (owned) => {
@@ -2213,19 +1875,15 @@ describe("OMP ACP server lifecycle", () => {
       await expect(client.request("session/fork", request)).rejects.toThrow();
       child?.stdin?.write(`${JSON.stringify({ type: "fixture_release" })}\n`);
       expect(await withTimeout(settled, "release held work", RPC_TIMEOUT_MS)).not.toHaveProperty("error");
-      const commands = (await readFile(join(directory, "rpc-commands.jsonl"), "utf8"))
-        .trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+      const commands = await readCommands(directory);
       expect(commands.filter((command) => command.type === "fork")).toEqual([]);
     } finally {
-      restorePath(previousPath);
       await client.close();
     }
   });
 
   it("blocks prompts and competing session changes until fork preparation completes", async () => {
     const directory = await fakeOmp("fork-session", "hold-switch");
-    const previousPath = process.env.PATH;
-    process.env.PATH = [directory, dirname(process.execPath)].join(delimiter);
     const held = Promise.withResolvers<void>();
     let child: ChildProcess | undefined;
     const client = harness(syntheticSpawn(directory, (owned) => {
@@ -2259,15 +1917,12 @@ describe("OMP ACP server lifecycle", () => {
         value: { sessionId: join(directory, "native fork 精确.jsonl") },
       });
     } finally {
-      restorePath(previousPath);
       await client.close();
     }
   });
 
   it("routes image-only ACP prompts without advertising image support or fetching uri", async () => {
     const directory = await fakeOmp("mcp-session");
-    const previousPath = process.env.PATH;
-    process.env.PATH = [directory, dirname(process.execPath)].join(delimiter);
     const client = harness(syntheticSpawn(directory));
     try {
       const current = await client.request<acp.NewSessionResponse>("session/new", { cwd: directory, mcpServers: [] });
@@ -2275,14 +1930,12 @@ describe("OMP ACP server lifecycle", () => {
         sessionId: current.sessionId,
         prompt: [{ type: "image", data: "AAECA/8=", mimeType: "image/x-synthetic", uri: "file:///not-a-real-image" }],
       }), "image-only ACP prompt", RPC_TIMEOUT_MS)).resolves.toEqual({ stopReason: "end_turn" });
-      const commands = (await readFile(join(directory, "rpc-commands.jsonl"), "utf8"))
-        .trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+      const commands = await readCommands(directory);
       expect(commands.find((command) => command.type === "prompt")).toEqual({
         id: expect.any(String), type: "prompt", message: "",
         images: [{ type: "image", data: "AAECA/8=", mimeType: "image/x-synthetic" }],
       });
     } finally {
-      restorePath(previousPath);
       await client.close();
     }
   });
@@ -2291,10 +1944,8 @@ describe("OMP ACP server lifecycle", () => {
     // A live Node process cannot EOF its stdout on Windows: libuv duplicates the stdio pipe handle and never closes fds 0-2.
     if (mode === "eof" && process.platform === "win32") skip();
     const directory = await fakeOmp(mode);
-    const previousPath = process.env.PATH;
     const previousExitCode = process.exitCode;
     // Keep "missing" free of any directory that could hold a real omp.
-    process.env.PATH = mode === "missing" ? directory : [directory, dirname(process.execPath)].join(delimiter);
     const client = harness(mode === "missing" || process.platform !== "win32" ? undefined : syntheticSpawn(directory));
     try {
       await client.request<{ agentInfo: { name: string } }>("initialize", {
@@ -2308,7 +1959,6 @@ describe("OMP ACP server lifecycle", () => {
       expect(client.isClosed()).toBe(true);
       expect(process.exitCode).toBe(1);
     } finally {
-      restorePath(previousPath);
       process.exitCode = previousExitCode;
       await client.close();
     }
@@ -2317,9 +1967,7 @@ describe("OMP ACP server lifecycle", () => {
     "closes ACP and reaps OMP after SDK notification %s without a terminal",
     async (mode) => {
       const directory = await fakeOmp("notify");
-      const previousPath = process.env.PATH;
       const previousExitCode = process.exitCode;
-      process.env.PATH = [directory, dirname(process.execPath)].join(delimiter);
       let child: ChildProcess | undefined;
       const exited = Promise.withResolvers<void>();
       const responses: { id?: number; method?: string; result?: unknown }[] = [];
@@ -2358,7 +2006,6 @@ describe("OMP ACP server lifecycle", () => {
         expect(child?.pid).toBeDefined();
         expect(processExists(child!.pid!)).toBe(false);
       } finally {
-        restorePath(previousPath);
         try {
           await client.close();
         } finally {
@@ -2371,11 +2018,9 @@ describe("OMP ACP server lifecycle", () => {
 
   it("closes ACP and reaps the OMP child when abort is rejected during a prompt", async () => {
     const directory = await fakeOmp("abort-rejected");
-    const previousPath = process.env.PATH;
     const previousExitCode = process.exitCode;
     let ownedChild: ChildProcess | undefined;
     const failures: Error[] = [];
-    process.env.PATH = [directory, dirname(process.execPath)].join(delimiter);
     const client = harness(syntheticSpawn(directory, (child) => { ownedChild = child; }), (error) => { failures.push(error); });
     try {
       await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
@@ -2396,7 +2041,6 @@ describe("OMP ACP server lifecycle", () => {
       expect(pid).toBe(ownedChild?.pid);
       expect(processExists(pid)).toBe(false);
     } finally {
-      restorePath(previousPath);
       process.exitCode = previousExitCode;
       await client.close();
     }
@@ -2405,11 +2049,9 @@ describe("OMP ACP server lifecycle", () => {
   it("force-terminates an OMP child that ignores stdin EOF", async () => {
     const previousExitCode = process.exitCode;
     const directory = await fakeOmp("ignore-eof");
-    const previousPath = process.env.PATH;
     let fixturePid: number | undefined;
     let ownedChild: ChildProcess | undefined;
     const spawnProcess = syntheticSpawn(directory, (child) => { ownedChild = child; });
-    process.env.PATH = [directory, dirname(process.execPath), previousPath ?? ""].join(delimiter);
     const client = harness(spawnProcess);
     try {
       await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
@@ -2427,7 +2069,6 @@ describe("OMP ACP server lifecycle", () => {
       expect(child.exitCode !== null || child.signalCode !== null).toBe(true);
       expect(processExists(fixturePid)).toBe(false);
     } finally {
-      restorePath(previousPath);
       try {
         await client.close();
       } finally {
@@ -2742,9 +2383,7 @@ describe("OMP ACP server lifecycle", () => {
   }, 3 * FORCED_CLOSE_TIMEOUT_MS);
   it.each(["SIGTERM", "SIGINT", "SIGHUP"] as const)("reaps OMP before re-raising %s", async (signal) => {
     const directory = await fakeOmp("serve");
-    const previousPath = process.env.PATH;
     let ownedChild: ChildProcess | undefined;
-    process.env.PATH = [directory, dirname(process.execPath), previousPath ?? ""].join(delimiter);
     const client = harness(syntheticSpawn(directory, (child) => { ownedChild = child; }));
     const target = Object.assign(new EventEmitter(), { pid: 4242, kill: vi.fn(() => true), exit: vi.fn() });
     try {
@@ -2764,7 +2403,6 @@ describe("OMP ACP server lifecycle", () => {
       expect(target.kill).toHaveBeenCalledExactlyOnceWith(4242, signal);
       expect(target.listenerCount(signal)).toBe(0);
     } finally {
-      restorePath(previousPath);
       await client.close();
       if (ownedChild && ownedChild.exitCode === null && ownedChild.signalCode === null) ownedChild.kill("SIGKILL");
     }
@@ -2899,8 +2537,7 @@ describe("015 explicit title ACP consumer", () => {
       }]);
       expect(order).toEqual(["session_info_update", "agent_message_chunk", "stop:end_turn"]);
       expect(usage).toEqual([]);
-      const commands = (await readFile(join(fixture.directory, "rpc-commands.jsonl"), "utf8"))
-        .trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+      const commands = await readCommands(fixture.directory);
       expect(commands.filter((command) => command.type === "set_session_name").map(({ id, ...command }) => command)).toEqual([
         { type: "set_session_name", name: "用户 标题 / A" },
       ]);
@@ -2951,8 +2588,7 @@ describe("015 explicit title ACP consumer", () => {
           content: { type: "text", text: `Session renamed to "${expected}".` },
         },
       }]);
-      const commands = (await readFile(join(fixture.directory, "rpc-commands.jsonl"), "utf8"))
-        .trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+      const commands = await readCommands(fixture.directory);
       expect(commands.filter((command) => command.type === "set_session_name").map((command) => command.name)).toEqual([raw]);
       expect(commands.filter((command) => command.type === "prompt")).toEqual([]);
       expect((await readFile(session.sessionId, "utf8")).split("\n").filter(Boolean)
@@ -2977,8 +2613,7 @@ describe("015 explicit title ACP consumer", () => {
         sessionId: session.sessionId, prompt: [{ type: "text", text }],
       })).resolves.toEqual({ stopReason: "end_turn" });
       expect(updates.filter((notification) => notification.update.sessionUpdate === "session_info_update")).toEqual([]);
-      const commands = (await readFile(join(fixture.directory, "rpc-commands.jsonl"), "utf8"))
-        .trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+      const commands = await readCommands(fixture.directory);
       expect(commands.filter((command) => command.type === "set_session_name")).toEqual([]);
       expect(commands.filter((command) => command.type === "prompt")).toEqual([{
         id: expect.any(String), type: "prompt", message: text,
@@ -2989,14 +2624,21 @@ describe("015 explicit title ACP consumer", () => {
     expect(cleanup[0]?.status).toBe("fulfilled");
   });
 
-  it("fails and reaps the actual connection when the explicit title output write rejects", async () => {
+  it.each([
+    { rejectedUpdate: "session_info_update", deliveredBefore: [] },
+    { rejectedUpdate: "agent_message_chunk", deliveredBefore: ["session_info_update"] },
+  ])("fails and reaps the actual connection when /rename loses $rejectedUpdate", async ({ rejectedUpdate, deliveredBefore }) => {
     const rejected = Promise.withResolvers<void>();
     const successfulResponses: unknown[] = [];
+    const delivered: string[] = [];
     const fixture = await closeCauseFixture("title-control", (message) => {
       const notification = message.params as acp.SessionNotification | undefined;
-      if (message.method === "session/update" && notification?.update.sessionUpdate === "session_info_update") {
-        rejected.resolve();
-        throw new Error("synthetic title output failure");
+      if (message.method === "session/update" && notification) {
+        if (notification.update.sessionUpdate === rejectedUpdate) {
+          rejected.resolve();
+          throw new Error("synthetic rename output failure");
+        }
+        delivered.push(notification.update.sessionUpdate);
       }
       if (message.id !== undefined && message.result !== undefined) successfulResponses.push(message.result);
     });
@@ -3012,55 +2654,11 @@ describe("015 explicit title ACP consumer", () => {
       const outcome = pending.then((value) => ({ value }), (error: unknown) => ({ error }));
       await withTimeout(Promise.race([
         rejected.promise,
-        outcome.then(() => { throw new Error("Explicit title did not reach its real failing output sink"); }),
-      ]), "015 title output rejection", RPC_TIMEOUT_MS);
-      await withTimeout(fixture.client.closed, "015 title failed SDK close", RPC_TIMEOUT_MS);
-      await withTimeout(fixture.exited, "015 title owned group cleanup", FORCED_CLOSE_TIMEOUT_MS);
-      expect(successfulResponses).toHaveLength(successfulBefore);
-      expect(fixture.failures).toHaveLength(1);
-      expect(process.exitCode).toBe(1);
-      expect(fixture.child?.pid).toBeDefined();
-      expect(processExists(fixture.child!.pid!)).toBe(false);
-      if (process.platform !== "win32") expect(processExists(-fixture.child!.pid!)).toBe(false);
-    } finally {
-      cleanup = await fixture.cleanup();
-    }
-    expect(cleanup[0]?.status).toBe("fulfilled");
-  });
-
-  it("fails and reaps the actual connection when the rename confirmation output write rejects", async () => {
-    const rejected = Promise.withResolvers<void>();
-    const successfulResponses: unknown[] = [];
-    const delivered: string[] = [];
-    const fixture = await closeCauseFixture("title-control", (message) => {
-      const notification = message.params as acp.SessionNotification | undefined;
-      if (message.method === "session/update" && notification) {
-        if (notification.update.sessionUpdate === "agent_message_chunk") {
-          rejected.resolve();
-          throw new Error("synthetic rename confirmation output failure");
-        }
-        delivered.push(notification.update.sessionUpdate);
-      }
-      if (message.id !== undefined && message.result !== undefined) successfulResponses.push(message.result);
-    });
-    let cleanup: PromiseSettledResult<void>[] = [];
-    try {
-      const session = await fixture.client.request<acp.NewSessionResponse>("session/new", {
-        cwd: fixture.directory, mcpServers: [],
-      });
-      const successfulBefore = successfulResponses.length;
-      const pending = fixture.client.request("session/prompt", {
-        sessionId: session.sessionId, prompt: [{ type: "text", text: "/rename Title lands but no success" }],
-      });
-      const outcome = pending.then((value) => ({ value }), (error: unknown) => ({ error }));
-      await withTimeout(Promise.race([
-        rejected.promise,
-        outcome.then(() => { throw new Error("Rename confirmation did not reach its real failing output sink"); }),
-      ]), "020 rename confirmation output rejection", RPC_TIMEOUT_MS);
-      await withTimeout(fixture.client.closed, "020 rename confirmation failed SDK close", RPC_TIMEOUT_MS);
-      await withTimeout(fixture.exited, "020 rename confirmation owned group cleanup", FORCED_CLOSE_TIMEOUT_MS);
-      // The title was already delivered; the prompt still must not report success.
-      expect(delivered).toEqual(["session_info_update"]);
+        outcome.then(() => { throw new Error("Rename update did not reach its real failing output sink"); }),
+      ]), "rename output rejection", RPC_TIMEOUT_MS);
+      await withTimeout(fixture.client.closed, "rename failed SDK close", RPC_TIMEOUT_MS);
+      await withTimeout(fixture.exited, "rename owned group cleanup", FORCED_CLOSE_TIMEOUT_MS);
+      expect(delivered).toEqual(deliveredBefore);
       // The rejected write also breaks the SDK output stream, so no response could be written either way.
       // This case proves close and reaping; the connection-level "send rejects" case proves the prompt itself fails.
       expect(successfulResponses).toHaveLength(successfulBefore);
