@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| **状态** | 已核对 |
+| **状态** | 已实现 |
 | **锚点日期** | 2027-01-01 |
 | **规格核对** | 2027-01-01，独立 reviewer `snapshot_review` 两轮核对，允许实现 044。 |
 | **相关** | [所有者分叉](../024-native-fork/000-plan.md)、[持久切点](../028-history-cuts/000-plan.md)、[独立能力探针](../../scripts/capability-probe.mjs)、[整合](../043-core-integration/000-plan.md) |

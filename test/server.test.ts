@@ -949,7 +949,13 @@ describe.skipIf(process.platform === "win32")("native startup fork over ACP", ()
 
   afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); vi.unstubAllEnvs(); });
 
-  async function fixture(problem = "") {
+  type LateWork = {
+    after: "get_available_models" | "set_model";
+    state?: Record<string, unknown>;
+    event?: Record<string, unknown>;
+  };
+
+  async function fixture(problem = "", late?: LateWork) {
     vi.stubEnv("ACP_OMP_ARCHIVE", "0");
     const cwd = await realpath(await mkdtemp(join(tmpdir(), "omp held source ")));
     tempDirectories.push(cwd);
@@ -959,6 +965,13 @@ describe.skipIf(process.platform === "win32")("native startup fork over ACP", ()
     const header = problem === "extra root" ? { ...original, additionalDirectories: [cwd] }
       : problem === "wrong project" ? { ...original, cwd: dirname(cwd) } : original;
     const png = Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), Buffer.alloc(1024)]);
+    const digest = "blob:sha256:" + createHash("sha256").update(png).digest("hex");
+    const generated = (data: string, result = data) => ({ ...answer, message: { ...answer.message,
+      api: "openai-responses", responseId: "response-1",
+      content: [{ type: "image", mimeType: "image/png", data }],
+      providerPayload: { type: "openaiResponsesHistory", provider: "fixture",
+        items: [{ type: "image_generation_call", status: "completed", id: "g", result }] },
+    } });
     const picture = (data: string) => ({ ...user, message: { ...user.message,
       content: [{ type: "text", text: "hello" }, { type: "image", mimeType: "image/png", data }] } });
     const scheduled = { type: "custom", customType: "scheduled_prompts", id: "s", parentId: null,
@@ -966,7 +979,8 @@ describe.skipIf(process.platform === "win32")("native startup fork over ACP", ()
     const rows = problem === "partial" ? [user] : problem === "sibling" ? [user, { ...answer, id: "old" }, answer]
       : problem === "goal" ? [user, { type: "mode_change", id: "mode", parentId: "u", mode: "goal" }, { ...answer, parentId: "mode" }]
       : problem === "scheduled" ? [scheduled, { ...user, parentId: "s" }, answer]
-      : problem.startsWith("image") ? [picture("blob:sha256:" + createHash("sha256").update(png).digest("hex")), answer]
+      : problem.startsWith("image") ? [picture(digest), answer]
+      : problem.startsWith("generated") ? [user, generated(digest)]
       : problem === "earlier" ? [user, answer, { ...user, id: "u2", parentId: "a", message: { ...user.message, timestamp: 3 } },
         { ...answer, id: "a2", parentId: "u2", message: { ...answer.message, timestamp: 4 } }]
       : [user, answer];
@@ -1031,6 +1045,11 @@ describe.skipIf(process.platform === "win32")("native startup fork over ACP", ()
             if (problem === "exit") { child.emit("exit", 2, null); return; }
             if (problem === "child") return reply({ ...state, sessionId: anchor });
             if (problem === "busy") return reply({ ...state, isStreaming: true });
+            if (late && commands.includes(late.after)) {
+              const response = { id: command.id, type: "response", command: command.type, success: true,
+                data: { ...state, ...late.state } };
+              return stdout.write(line(response) + (late.event ? line(late.event) : ""));
+            }
           }
           return reply(state);
         }
@@ -1038,7 +1057,9 @@ describe.skipIf(process.platform === "win32")("native startup fork over ACP", ()
           if (problem === "copy timeout") { stalled.resolve(); return; }
           if (problem === "changed") await writeFile(source, bytes + line(activation));
           const imageBytes = problem === "image changed" ? Buffer.concat([png, Buffer.from([1])]) : png;
-          const entries = problem.startsWith("image") ? [picture(imageBytes.toString("base64")), answer, activation]
+          const image = imageBytes.toString("base64");
+          const entries = problem.startsWith("image") ? [picture(image), answer, activation]
+            : problem.startsWith("generated") ? [user, generated(image, problem === "generated changed" ? "AAAA" : image), activation]
             : problem === "rpc" ? [user, { ...answer, message: { ...answer.message, content: "unrelated" } }, activation]
             : problem === "extra" ? [...records, { ...activation, id: "extra", parentId: "c", customType: "other" }] : records;
           return reply({ entries, leafId: entries.at(-1)?.id });
@@ -1154,8 +1175,8 @@ describe.skipIf(process.platform === "win32")("native startup fork over ACP", ()
       } finally { await f.client.close(); }
     });
 
-  it("verifies an inline image against the exact blob digest persisted by OMP", async () => {
-    const f = await fixture("image");
+  it.each(["image", "generated"])("verifies the persisted digest of an inline %s block", async (mode) => {
+    const f = await fixture(mode);
     try {
       const fork = await f.fork();
       expect(fork.sessionId).toBe(f.target());
@@ -1164,7 +1185,7 @@ describe.skipIf(process.platform === "win32")("native startup fork over ACP", ()
     } finally { await f.client.close(); }
   });
 
-  it.each(["parent", "storage", "rpc", "extra", "child", "changed", "busy", "image changed"])(
+  it.each(["parent", "storage", "rpc", "extra", "child", "changed", "busy", "image changed", "generated changed"])(
     "does not publish a fork with inconsistent %s evidence", async (problem) => {
       const f = await fixture(problem);
       try {
@@ -1178,6 +1199,50 @@ describe.skipIf(process.platform === "win32")("native startup fork over ACP", ()
         await expect(f.client.request("session/prompt", { sessionId: f.target(), prompt: [{ type: "text", text: "no" }] })).rejects.toThrow();
       } finally { await f.client.close(); }
     });
+
+  it.each([
+    { isStreaming: true }, { isCompacting: true }, { isSettled: false }, { queuedMessageCount: 1 },
+    { hasPendingAsyncWork: true }, { hasPendingAsyncWork: undefined }, { goal: { status: "active" } },
+    { queuedMessages: { steering: ["still pending"], followUp: [], liveSteered: 0 } },
+  ])("refuses a fork that no longer has a verified idle state after model discovery (%j)", async (state) => {
+    const f = await fixture("", { after: "get_available_models", state });
+    try {
+      await expect(f.fork()).rejects.toThrow();
+      expect(f.output).toEqual([]);
+      expect(f.processes[1].exitCode).toBe(0);
+      expect(f.errors).toEqual([]);
+    } finally { await f.client.close(); }
+  });
+
+  it.each([
+    { after: "get_available_models", state: { goal: { status: "active" } } },
+    { after: "get_available_models", event: { type: "agent_start" } },
+    { after: "set_model", state: { isStreaming: true } },
+    { after: "set_model", state: { queuedMessageCount: undefined } },
+    { after: "set_model", event: { type: "agent_start" } },
+    { after: "set_model", event: { type: "goal_updated", goal: { status: "active" } } },
+    { after: "set_model", event: { type: "queue_update", steering: [], followUp: ["later"], liveSteered: 0 } },
+  ] satisfies LateWork[])("rejects late work during fork configuration (%j)", async (late) => {
+    const f = await fixture("", late);
+    try {
+      await expect(f.fork({ sessionConfig: { version: 1, modelId: "other/family/x" } })).rejects.toThrow();
+      expect(f.commands.includes("set_model")).toBe(late.after === "set_model");
+      expect(f.output).toEqual([]);
+      expect(f.processes[1].exitCode).toBe(0);
+      expect(f.errors).toEqual([]);
+    } finally { await f.client.close(); }
+  });
+
+  it("accepts a verified empty queue at the final binding", async () => {
+    const empty = { steering: [], followUp: [], liveSteered: 0 };
+    const f = await fixture("", { after: "get_available_models", state: { queuedMessages: empty },
+      event: { type: "queue_update", ...empty } });
+    try {
+      const next = await f.fork();
+      expect(next.sessionId).toBe(f.target());
+      expect(f.output).toEqual([]);
+    } finally { await f.client.close(); }
+  });
 
   it("keeps work out during retirement and refuses a changed source before spawning", async () => {
     const f = await fixture("wait");
