@@ -19,8 +19,9 @@ import { formHost } from "./elicitation.js";
 import { goalCapability, goalRequest } from "./goals.js";
 import packageJson from "../package.json" with { type: "json" };
 
-import { isAbsolutePath, OmpRpcConnection } from "./connection.js";
+import { isAbsolutePath, OmpRpcConnection, type StartupFork } from "./connection.js";
 
+const FORK_STARTUP_MS = 30_000;
 const SHUTDOWN_GRACE_MS = 1_000;
 const SHUTDOWN_POLL_MS = 25;
 
@@ -144,6 +145,8 @@ export function serve(stream: Stream, options: ServeOptions) {
   let cwd: string | undefined;
   let capabilities: ClientCapabilities | undefined;
   let closing: Promise<void> | undefined;
+  let retiring: Promise<void> | undefined;
+  let handingOff = false;
   let parentFailed = false;
   let closeRequested = false;
   const parentAbort = new AbortController();
@@ -172,13 +175,16 @@ export function serve(stream: Stream, options: ServeOptions) {
     void close(true).catch(() => undefined);
   };
 
-  const close = (failure = false): Promise<void> => {
-    if (!failure) closeRequested = true;
-    if (closing) return closing;
-    closing = (async () => {
+  // Close and a native startup fork join the same bounded retirement. Keep the
+  // process group reachable by forceKill until termination has been confirmed.
+  const retire = (): Promise<void> => {
+    if (retiring) return retiring;
+    const owned = child;
+    const previous = runtime;
+    runtime = undefined;
+    retiring = (async () => {
       archive?.close();
-      runtime?.close();
-      const owned = child;
+      previous?.close();
       if (!owned?.pid) return;
       const pid = owned.pid;
       const posix = process.platform !== "win32";
@@ -237,12 +243,21 @@ export function serve(stream: Stream, options: ServeOptions) {
         owned.stdout?.destroy();
         owned.stderr?.destroy();
       }
-    })().catch((error: unknown) => {
+    })().then(() => {
+      owned?.stderr?.unpipe(process.stderr);
+      child = undefined;
+      retiring = undefined;
+    }, (error: unknown) => {
       const failure = error instanceof Error ? error : new Error(String(error));
       reportParentFailure(failure);
       throw failure;
     });
-    return closing;
+    return retiring;
+  };
+
+  const close = (failure = false): Promise<void> => {
+    if (!failure) closeRequested = true;
+    return closing ??= retire();
   };
 
   void stream.readable.pipeTo(parentInput.writable, { signal: parentAbort.signal }).catch((error: unknown) => {
@@ -261,25 +276,14 @@ export function serve(stream: Stream, options: ServeOptions) {
       [methods.subagentEvent]: send(methods.subagentEvent),
     } satisfies { [K in keyof LodyExtensionNotificationMap]: (value: LodyExtensionNotificationMap[K]) => Promise<void> };
 
-    const get = async (directory?: string, sessionFile?: string) => {
-      if (closing) throw new Error("ACP connection closed");
-      if (directory !== undefined && !isAbsolutePath(directory)) {
-        throw RequestError.invalidParams(undefined, "Expected an absolute working directory");
-      }
-      if (sessionFile !== undefined && !isAbsolutePath(sessionFile)) {
-        throw RequestError.invalidParams(undefined, "Expected an absolute OMP session file");
-      }
-      if (runtime) {
-        if (directory && directory !== cwd) {
-          throw RequestError.invalidRequest(undefined, "Use another ACP connection for a different working directory");
-        }
-        return runtime;
-      }
-      if (!directory) throw RequestError.invalidRequest(undefined, "Create or resume a session first");
+    const start = (directory: string, snapshot?: StartupFork["snapshot"]) => {
+      if (closing || closeRequested || parentFailed || child || retiring) throw new Error("OMP process unavailable");
       cwd = directory;
       capabilities ??= {};
       const nonce = archiveOptIn ? randomUUID() : undefined;
-      child = (options.spawnProcess ?? spawn)("omp", ["--mode", "rpc"], {
+      const args = ["--mode", "rpc"];
+      if (snapshot) args.push("--fork", snapshot.file, "--session-id", snapshot.targetId);
+      const owned = child = (options.spawnProcess ?? spawn)("omp", args, {
         cwd,
         env: nonce ? { ...process.env, ACP_OMP_ARCHIVE_CHANNEL: nonce } : process.env,
         stdio: nonce ? ["pipe", "pipe", "pipe", "pipe"] : ["pipe", "pipe", "pipe"],
@@ -287,13 +291,12 @@ export function serve(stream: Stream, options: ServeOptions) {
       });
       if (nonce && child.stdio[3] instanceof Duplex) archive = new ArchiveChannel(child.stdio[3], nonce, abortParent);
       child.stderr!.pipe(process.stderr, { end: false });
-      child.once("error", (error) => {
-        abortParent(error instanceof Error ? error : new Error(String(error)));
-      });
+      const onFailure = (error: Error) => {
+        if (child === owned && runtime) abortParent(error);
+      };
+      child.once("error", (error) => onFailure(error instanceof Error ? error : new Error(String(error))));
       child.once("exit", (code, signal) => {
-        if (!closeRequested) {
-          abortParent(new Error(`OMP RPC process exited (${signal ?? code ?? "unknown"})`));
-        }
+        onFailure(new Error(`OMP RPC process exited (${signal ?? code ?? "unknown"})`));
       });
       runtime = new OmpRpcConnection(
         {
@@ -315,10 +318,54 @@ export function serve(stream: Stream, options: ServeOptions) {
           activity: notifications[methods.sessionActivityUpdate],
           suggestion: supportsLodyPromptSuggestions(capabilities) ? notifications[methods.sessionPromptSuggestion] : undefined,
           subagentEvent: supportsLodySubagentEvents(capabilities) ? notifications[methods.subagentEvent] : undefined,
-          failure: abortParent,
+          failure: onFailure,
         }
       );
       return runtime;
+    };
+    const get = async (directory?: string, sessionFile?: string) => {
+      if (closing || closeRequested || parentFailed || handingOff) throw new Error("ACP connection closed");
+      if (directory !== undefined && !isAbsolutePath(directory)) {
+        throw RequestError.invalidParams(undefined, "Expected an absolute working directory");
+      }
+      if (sessionFile !== undefined && !isAbsolutePath(sessionFile)) {
+        throw RequestError.invalidParams(undefined, "Expected an absolute OMP session file");
+      }
+      if (directory && cwd && directory !== cwd) {
+        throw RequestError.invalidRequest(undefined, "Use another ACP connection for a different working directory");
+      }
+      if (runtime) return runtime;
+      if (!directory) throw RequestError.invalidRequest(undefined, "Create or resume a session first");
+      return start(directory);
+    };
+    const launch = async (owner: OmpRpcConnection, plan: StartupFork) => {
+      if (closing || closeRequested || parentFailed || handingOff || !cwd || runtime !== owner) {
+        throw RequestError.invalidRequest();
+      }
+      handingOff = true;
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await retire();
+        if (closing || closeRequested || parentFailed) throw RequestError.invalidRequest();
+        const { snapshot } = plan;
+        await plan.project?.verify({ sessionFile: snapshot.file, sessionId: snapshot.parentId });
+        await snapshot.sameSource();
+        const candidate = start(cwd, snapshot);
+        const result = await Promise.race([
+          candidate.adoptStartupFork(plan),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error("OMP fork timed out")), FORK_STARTUP_MS);
+          }),
+        ]);
+        if (closing || closeRequested || parentFailed || runtime !== candidate) throw RequestError.invalidRequest();
+        return result;
+      } catch {
+        await retire();
+        throw RequestError.invalidRequest(undefined, "OMP could not verify the native fork");
+      } finally {
+        clearTimeout(timer);
+        handingOff = false;
+      }
     };
     const changeArchive = async (action: ArchiveAction, params: unknown) => {
       if (!runtime || !archive?.identity) throw RequestError.invalidRequest();
@@ -423,6 +470,7 @@ export function serve(stream: Stream, options: ServeOptions) {
       },
       extMethod: async (method, params) => {
         if (!accepts(method)) throw RequestError.methodNotFound(method);
+        if (handingOff || closing || parentFailed || closeRequested) throw RequestError.invalidRequest();
         return requests[method](params);
       },
       authenticate: async () => {
@@ -438,7 +486,8 @@ export function serve(stream: Stream, options: ServeOptions) {
         return (await get(request.cwd, request.sessionId)).loadSession(request);
       },
       unstable_forkSession: async (request) => {
-        return (await get(request.cwd, request.sessionId)).forkSession(request);
+        const owner = await get(request.cwd, request.sessionId);
+        return owner.forkSession(request, projectSupported && !archiveOptIn ? (plan) => launch(owner, plan) : undefined);
       },
       setSessionConfigOption: async (request) => (await get()).setSessionConfigOption(request),
       prompt: async (request) => (await get()).prompt(request),

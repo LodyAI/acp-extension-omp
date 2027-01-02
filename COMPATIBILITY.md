@@ -19,7 +19,7 @@ Status: repository candidate; no production OMP version is declared supported ye
 | `subagents` | 原生名单和运行身份经核对后，支持列出、取消和读取输出 | [#56](https://github.com/LodyAI/acp-extension-omp/pull/56) |
 | `subagentEvents` | 双端协商后订阅子运行的快照、进度和输出 | [#57](https://github.com/LodyAI/acp-extension-omp/pull/57) |
 | `sessionHistory` | 当前分支回放，新连接可只读同项目的本地 v3 文件 | [#58](https://github.com/LodyAI/acp-extension-omp/pull/58) |
-| `forkAtTurn` | 只接受可复核的轮次切点。源文件由其他进程持有时拒绝 | [#51](https://github.com/LodyAI/acp-extension-omp/pull/51)、[#59](https://github.com/LodyAI/acp-extension-omp/pull/59) |
+| `forkAtTurn` | 只接受可复核的轮次切点。其他进程持有源时限于已落盘的末轮 | [#51](https://github.com/LodyAI/acp-extension-omp/pull/51)、[#59](https://github.com/LodyAI/acp-extension-omp/pull/59)、[#77](https://github.com/LodyAI/acp-extension-omp/pull/77) |
 | `tasks` | 后台命令和定时提示登记。未确认触发、调度或唤醒 | [#60](https://github.com/LodyAI/acp-extension-omp/pull/60)、[#73](https://github.com/LodyAI/acp-extension-omp/pull/73) |
 | `sessionActivity` | 运行、等待交互、空闲以及可唤醒的后台任务数 | [#61](https://github.com/LodyAI/acp-extension-omp/pull/61) |
 | `steering` | 对当前轮使用请求通道，插入纯文本并在原生应用后确认 | [#62](https://github.com/LodyAI/acp-extension-omp/pull/62) |
@@ -54,8 +54,9 @@ Status: repository candidate; no production OMP version is declared supported ye
 | 18.18.0 | 历史，原 Previous stable 目标（2026-11-09） | 同一 V1 套件 | [官方发布](https://github.com/can1357/oh-my-pi/releases/tag/v18.18.0)，2026-11-07T01:49:16Z 发布，非 draft/prerelease。官方 `omp-darwin-arm64` 资产：220,479,632 字节，SHA-256 `0adae2a341a1e6840b00c96ce0b1c9d2e0257b1ea6782e4302e17b717a6ffb0a`。未安装、未测试；该历史回归行保持不完整 |
 | 18.20.2 | 历史证据，原 Latest stable 目标（2026-11-15） | 同一 V1 套件及 schema/behavior 差异核对 | 截至 2026-11-15 为 18.20.2（[官方发布](https://github.com/can1357/oh-my-pi/releases/tag/v18.20.2)，2026-11-14T20:08:51Z 发布，非 draft/prerelease）。Homebrew 字节与官方 `omp-darwin-arm64` 一致：224,277,648 字节，SHA-256 `e2de0974ce581bfcf2044ea795c712fa240fdf8304f7bdb4b3d81b154d2b57fc`。提交 `d6362de` 的干净导出经独立安装的 npm 归档在 macOS arm64 / Node 26.13.0 上通过 smoke、contract 和 `scripts/capability-probe.mjs`；18.18.1→18.20.2 只做了 RPC 合同文件子集的静态比对，尚无独立 reviewer 核对。源码身份和证据边界见 `TESTING.md` 的 18.20.2 记录。不是干净 tag 或完整平台矩阵 |
 | 18.20.1 | 历史证据，原 Previous stable 目标（2026-11-15） | 同一 V1 套件 | 截至 2026-11-15 为 18.20.1（[官方发布](https://github.com/can1357/oh-my-pi/releases/tag/v18.20.1)，2026-11-14T17:29:17Z 发布，非 draft/prerelease）。官方 `omp-darwin-arm64` 资产：224,046,224 字节，SHA-256 `2a080bfd790309001ea001140382a5850be284e984c2f8678a81a41a37e77490`。官方资产下载到隔离目录并核对摘要后，同一提交 `d6362de` 的归档在 macOS arm64 / Node 26.13.0 上通过 smoke、contract 和能力探针；见 `TESTING.md`。其他平台未验证 |
-| [19.9.1](https://github.com/can1357/oh-my-pi/releases/tag/v19.9.1) | Latest stable 开发验证（2027-01-01） | 同一 V1 套件及独立能力探针 | macOS arm64 上 smoke 和 contract 通过，跨进程活动源分叉未通过。尚未完成发布验收 |
-| [19.9.0](https://github.com/can1357/oh-my-pi/releases/tag/v19.9.0) | Previous stable 开发验证（2027-01-01） | 同一 V1 套件及独立能力探针 | 同上，版本与验证条件见 [测试记录](TESTING.md) |
+| [19.9.2](https://github.com/can1357/oh-my-pi/releases/tag/v19.9.2) | Latest stable 开发验证（2027-01-02） | 同一 V1 套件及独立能力探针 | macOS arm64 上 smoke、contract 和跨进程分叉探针通过。未验证可选归档，尚未完成发布验收。见[复核记录](TESTING.md#跨进程分叉交付前复核2027-01-02) |
+| [19.9.1](https://github.com/can1357/oh-my-pi/releases/tag/v19.9.1) | Previous stable 开发验证（2027-01-02） | 同一 V1 套件及独立能力探针 | macOS arm64 上 smoke、contract 和跨进程分叉探针通过。见[复核记录](TESTING.md#跨进程分叉交付前复核2027-01-02) |
+| [19.9.0](https://github.com/can1357/oh-my-pi/releases/tag/v19.9.0) | 历史版本复核（2027-01-02） | 同一 V1 套件及独立能力探针 | 同上 |
 | Unknown/future | Probe only | Base RPC schema and each optional primitive | Do not infer compatibility from a higher version number |
 
 ## Runtime and release policy
@@ -72,9 +73,12 @@ evidence for that version. The current evidence for these advertisements is a si
 toolchain on macOS arm64 (see `TESTING.md`); whether that is enough to release
 is a maintainer decision at the release gate.
 
-OMP 19.9.0、19.9.1 上的分叉有连接限制。持有源文件的连接可以直接分叉，其他连接须等源文件释放。
-原能力探针要求从另一连接对仍占用的源文件分叉，继续判为失败。当前上游 `switch_session`
-在激活时会写入记录，不能用它对正在使用的文件做只读快照。
+OMP 19.9.0、19.9.1、19.9.2 可从新连接分叉仍被持有的源。需要原生 RPC v2 分帧、
+精确租约和下述独立历史读取条件。Windows 和启用了归档通道的连接不走此路径。
+原生 `--fork` 复制整份历史，故只接受完整、单链、末轮已结束的快照。目标模式记录、
+未结清或损坏的定时登记、分支歧义及更早的切点均拒绝。新进程核验上限为 30 秒。
+适配器不能锁住源进程。快照检查发现源变化就拒绝交付，原生端可能已经创建分支文件。
+后续写入互相独立。未持久化的工作不会随快照迁移。
 
 `worktreeProject` 要求可核验文件所有者且能拒绝跟随链接的本地文件后端，Windows 不宣告。
 OMP 19.9.0、19.9.1 默认按仓库显示不同工作树相同相对路径的会话。
